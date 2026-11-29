@@ -2279,7 +2279,8 @@ def monitor(duration, verbose, db, no_db):
             await asyncio.sleep(3540)
 
     async def softener_salt_loop():
-        """Every hour, push a reminder if it's time to add water softener salt."""
+        """Every hour, push a reminder if it's time to add water softener salt, or to
+        check its level (every 30 days)."""
         from smart_home import softener as _softener
         while True:
             await asyncio.sleep(90)
@@ -2288,11 +2289,11 @@ def monitor(duration, verbose, db, no_db):
                     def _check():
                         c = open_db(db)
                         try:
-                            return _softener.check_reminder(c)
+                            return [r for r in (_softener.check_reminder(c),
+                                                _softener.check_level_reminder(c)) if r]
                         finally:
                             c.close()
-                    result = await asyncio.to_thread(_check)
-                    if result:
+                    for result in await asyncio.to_thread(_check):
                         ts = datetime.datetime.now().strftime("%H:%M:%S")
                         click.echo(f"[{ts}] Softener salt: {result}")
                 except Exception as e:

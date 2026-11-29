@@ -316,6 +316,32 @@ def open_db(path: str) -> sqlite3.Connection:
             sent_at     TEXT NOT NULL
         )
     """)
+    try:  # 40 lb bags put in at that refill
+        conn.execute("ALTER TABLE softener_salt_additions ADD COLUMN bags REAL NOT NULL DEFAULT 1")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    # Salt level readings: inches from the top of the salt down to the top of
+    # the brine well tube (bigger = less salt). A reading taken just before or
+    # just after a refill has addition_id set and phase 'before' or 'after';
+    # a routine check has neither.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS softener_salt_levels (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            day         TEXT NOT NULL,
+            inches      REAL NOT NULL,
+            addition_id INTEGER,
+            phase       TEXT,
+            note        TEXT,
+            created_at  TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS softener_level_reminders (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            sent_at TEXT NOT NULL
+        )
+    """)
     # Receipts photographed in the iOS app and read by a local vision model. status is
     # 'processing', 'done' or 'error'; purchase_date falls back to the upload
     # date in summaries when the receipt doesn't print one.

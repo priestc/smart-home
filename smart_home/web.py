@@ -12195,29 +12195,45 @@ def gas_page():
 
 @app.get("/api/softener")
 def api_softener():
-    """Salt additions, the learned refill interval, when salt is next due, and
-    softener salt bought (from receipts)."""
+    """Salt additions, the learned refill interval, when salt is next due,
+    salt level readings with the usage rate and inches per bag, when the next
+    level check is due, and softener salt bought (from receipts)."""
     from smart_home import softener as _softener
     with _conn() as conn:
         st = _softener.status(conn)
+        st['level'] = _softener.level_stats(conn, st['additions'])
+        st['level_check'] = _softener.level_check_status(conn)
         st['purchases'] = _softener.purchases(conn)
     return jsonify(st)
 
 
+def _softener_day(body) -> str:
+    day = str(body.get('day') or datetime.date.today().isoformat())
+    if datetime.date.fromisoformat(day) > datetime.date.today():
+        raise ValueError('That day is in the future')
+    return day
+
+
+def _opt_inches(v):
+    return None if v in (None, '') else float(v)
+
+
 @app.post("/api/softener/additions")
 def api_softener_add():
-    """Record salt added: {day: 'YYYY-MM-DD', days_late: int (negative = early), note}."""
+    """Record salt added: {day: 'YYYY-MM-DD', days_late: int (negative = early),
+    bags, inches_before, inches_after (salt top to tube top, optional), note}."""
     from smart_home import softener as _softener
     body = request.get_json(silent=True) or {}
     try:
-        day = str(body.get('day') or datetime.date.today().isoformat())
+        day = _softener_day(body)
         days_late = int(body.get('days_late') or 0)
-        if datetime.date.fromisoformat(day) > datetime.date.today():
-            return jsonify({'error': 'That day is in the future'}), 400
+        bags = float(body.get('bags') or 1)
+        before, after = _opt_inches(body.get('inches_before')), _opt_inches(body.get('inches_after'))
+        with _conn() as conn:
+            aid = _softener.add(conn, day, days_late, (body.get('note') or '').strip(),
+                                bags=bags, inches_before=before, inches_after=after)
     except (TypeError, ValueError) as e:
-        return jsonify({'error': f'Bad day or days_late: {e}'}), 400
-    with _conn() as conn:
-        aid = _softener.add(conn, day, days_late, (body.get('note') or '').strip())
+        return jsonify({'error': str(e)}), 400
     return jsonify({'id': aid})
 
 
@@ -12226,9 +12242,36 @@ def api_softener_delete(aid: int):
     with _conn() as conn:
         n = conn.execute("DELETE FROM softener_salt_additions WHERE id=?", (aid,)).rowcount
         conn.execute("DELETE FROM softener_reminders WHERE addition_id=?", (aid,))
+        conn.execute("DELETE FROM softener_salt_levels WHERE addition_id=?", (aid,))
         conn.commit()
     if not n:
         return jsonify({'error': 'No such addition'}), 404
+    return jsonify({'ok': True})
+
+
+@app.post("/api/softener/levels")
+def api_softener_level_add():
+    """Record a salt level check: {day, inches (salt top to tube top), note}."""
+    from smart_home import softener as _softener
+    body = request.get_json(silent=True) or {}
+    try:
+        day = _softener_day(body)
+        if body.get('inches') in (None, ''):
+            raise ValueError('Enter the inches from the top of the salt to the top of the tube')
+        with _conn() as conn:
+            lid = _softener.add_level(conn, day, float(body['inches']), (body.get('note') or '').strip())
+    except (TypeError, ValueError) as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'id': lid})
+
+
+@app.delete("/api/softener/levels/<int:lid>")
+def api_softener_level_delete(lid: int):
+    with _conn() as conn:
+        n = conn.execute("DELETE FROM softener_salt_levels WHERE id=?", (lid,)).rowcount
+        conn.commit()
+    if not n:
+        return jsonify({'error': 'No such reading'}), 404
     return jsonify({'ok': True})
 
 
@@ -12275,6 +12318,20 @@ _SOFTENER_PAGE = r"""<!DOCTYPE html>
 
   <div class="card" id="status-card"><div class="section-title">Next refill</div><div class="big unknown">Loading&hellip;</div></div>
 
+  <div class="card" id="level-card"><div class="section-title">Salt level</div><div class="big unknown">Loading&hellip;</div></div>
+
+  <div class="card">
+    <div class="section-title">I checked the level</div>
+    <form id="level-form">
+      <label>Day <input type="date" id="l-day" required></label>
+      <label>Salt top to tube top <span style="display:flex;align-items:center;gap:.3rem"><input type="number" id="l-inches" min="0" max="99" step="0.25" required> in</span></label>
+      <label style="flex:1;min-width:12rem">Note <input type="text" id="l-note" placeholder="optional"></label>
+      <button class="btn" id="l-submit" type="submit">Save</button>
+      <span id="level-msg"></span>
+    </form>
+    <div class="muted">Measure from the top edge of the brine well tube down to the top of the salt. The number gets bigger as salt is used. A reminder to check comes 30 days after the last reading or refill.</div>
+  </div>
+
   <div class="card">
     <div class="section-title">I added salt</div>
     <form id="add-form">
@@ -12287,16 +12344,24 @@ _SOFTENER_PAGE = r"""<!DOCTYPE html>
         </select>
       </label>
       <label id="f-days-wrap" style="display:none">By how many days <input type="number" id="f-days" min="1" value="30"></label>
-      <label style="flex:1;min-width:12rem">Note <input type="text" id="f-note" placeholder="optional, e.g. 2 bags"></label>
+      <label>40 lb bags <input type="number" id="f-bags" min="0.25" step="0.25" value="1"></label>
+      <label>Level before <span style="display:flex;align-items:center;gap:.3rem"><input type="number" id="f-before" min="0" max="99" step="0.25" placeholder="opt."> in</span></label>
+      <label>Level after <span style="display:flex;align-items:center;gap:.3rem"><input type="number" id="f-after" min="0" max="99" step="0.25" placeholder="opt."> in</span></label>
+      <label style="flex:1;min-width:12rem">Note <input type="text" id="f-note" placeholder="optional"></label>
       <button class="btn" id="f-submit" type="submit">Save</button>
       <span id="form-msg"></span>
     </form>
-    <div class="muted">“Too late” corrects the learned interval: if two refills were 200 days apart but the second was a month late, the tank lasts about 170 days.</div>
+    <div class="muted">Levels are inches from the tube top down to the salt, measured just before and just after pouring; they show how many inches a bag adds. “Too late” corrects the learned interval: if two refills were 200 days apart but the second was a month late, the tank lasts about 170 days.</div>
   </div>
 
   <div class="card">
     <div class="section-title">History</div>
     <div id="history"></div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Level readings</div>
+    <div id="levels"></div>
   </div>
 
   <div class="card">
@@ -12339,14 +12404,60 @@ function renderStatus(st) {
   el.innerHTML = `<div class="section-title">Next refill</div><div class="big ${cls}">${big}</div><div class="sub">${sub}</div>${rem}`;
 }
 
+const inch = v => `${Number(v).toFixed(2).replace(/\.?0+$/, '')}&Prime;`;
+
+function renderLevel(lv, chk) {
+  const el = document.getElementById('level-card');
+  let big, cls = 'unknown', sub = '';
+  if (!lv.last_level) {
+    big = 'No readings yet';
+    sub = 'Measure from the top of the brine well tube down to the salt and record it below.';
+  } else {
+    const l = lv.last_level;
+    big = `${inch(l.inches)} below the tube top`; cls = '';
+    sub = `Measured ${fmtDay(l.day)}`;
+    if (lv.inches_per_30_days != null)
+      sub += ` &middot; salt drops about <b>${inch(lv.inches_per_30_days)} a month</b> (${(lv.inches_per_day).toFixed(3)}&Prime;/day over ${lv.rate_days} days)`;
+    else
+      sub += ' &middot; two readings at least a day apart, with no refill between, give the usage rate';
+  }
+  const bag = lv.inches_per_bag != null
+    ? `<div class="sub">A 40 lb bag adds about <b>${inch(lv.inches_per_bag)}</b> (from ${lv.fills.filter(f => f.inches > 0).length} refill${lv.fills.length === 1 ? '' : 's'})</div>`
+    : '<div class="muted">Record the level just before and after a refill to learn how many inches a bag adds.</div>';
+  let check = '';
+  if (chk.next_check) {
+    const d = chk.days_until_check;
+    const c = d <= 0 ? 'due' : d <= 5 ? 'soon' : 'ok';
+    check = `<div class="sub">Next check: <span class="${c}">${d < 0 ? `overdue by ${-d} day${d === -1 ? '' : 's'}` : d === 0 ? 'today' : `in ${d} day${d === 1 ? '' : 's'}`}</span> (${fmtDay(chk.next_check)})</div>`;
+  }
+  el.innerHTML = `<div class="section-title">Salt level</div><div class="big ${cls}">${big}</div><div class="sub">${sub}</div>${bag}${check}`;
+}
+
+function renderLevels(lvs, adds) {
+  const el = document.getElementById('levels');
+  if (!lvs.length) { el.innerHTML = '<div class="muted">No readings yet.</div>'; return; }
+  const rows = lvs.slice().reverse();
+  el.innerHTML = `<table><thead><tr><th>Day</th><th class="num">Salt top to tube top</th><th class="num">Change</th><th>When</th><th>Note</th><th></th></tr></thead><tbody>` +
+    rows.map((l, i) => {
+      const prev = rows[i + 1];
+      const ch = prev && prev.segment === l.segment ? l.inches - prev.inches : null;
+      const when = l.phase === 'before' ? 'just before refill' : l.phase === 'after' ? 'just after refill' : 'check';
+      return `<tr><td>${fmtDay(l.day)}</td><td class="num">${inch(l.inches)}</td>
+        <td class="num">${ch == null ? '&mdash;' : (ch >= 0 ? '+' : '&minus;') + inch(Math.abs(ch))}</td>
+        <td>${when}</td><td>${esc(l.note)}</td>
+        <td class="num"><button class="btn-del" data-level="${l.id}">Delete</button></td></tr>`;
+    }).join('') + '</tbody></table>';
+}
+
 function renderHistory(adds) {
   const el = document.getElementById('history');
   if (!adds.length) { el.innerHTML = '<div class="muted">Nothing recorded yet.</div>'; return; }
   const timing = n => n > 0 ? `<span class="due">${n} days late</span>` : n < 0 ? `<span class="soon">${-n} days early</span>` : 'on time';
-  el.innerHTML = `<table><thead><tr><th>Day</th><th class="num">Since previous</th><th>Timing</th><th class="num">Ideal interval</th><th>Note</th><th></th></tr></thead><tbody>` +
+  el.innerHTML = `<table><thead><tr><th>Day</th><th class="num">Since previous</th><th>Timing</th><th class="num">Bags</th><th class="num">Ideal interval</th><th>Note</th><th></th></tr></thead><tbody>` +
     adds.slice().reverse().map(a => `<tr><td>${fmtDay(a.day)}</td>
       <td class="num">${a.gap_days == null ? '&mdash;' : a.gap_days + ' days'}</td>
       <td>${timing(a.days_late)}</td>
+      <td class="num">${a.bags}</td>
       <td class="num">${a.ideal_days == null ? '&mdash;' : a.ideal_days + ' days'}</td>
       <td>${esc(a.note)}</td>
       <td class="num"><button class="btn-del" data-id="${a.id}">Delete</button></td></tr>`).join('') + '</tbody></table>';
@@ -12365,14 +12476,41 @@ async function load() {
     const st = await api('/api/softener');
     showError('');
     renderStatus(st); renderHistory(st.additions); renderPurchases(st.purchases);
+    renderLevel(st.level, st.level_check); renderLevels(st.level.levels, st.additions);
   } catch (e) {
     showError('Couldn’t load softener data: ' + e.message);
     document.getElementById('status-card').innerHTML = `<div class="section-title">Next refill</div><div class="big due">Error</div><div class="sub">${esc(e.message)}</div>`;
+    document.getElementById('level-card').innerHTML = `<div class="section-title">Salt level</div><div class="big due">Error</div><div class="sub">${esc(e.message)}</div>`;
   }
 }
 
 document.getElementById('f-day').value = todayStr();
 document.getElementById('f-day').max = todayStr();
+document.getElementById('l-day').value = todayStr();
+document.getElementById('l-day').max = todayStr();
+document.getElementById('level-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const btn = document.getElementById('l-submit'), msg = document.getElementById('level-msg');
+  btn.disabled = true; msg.textContent = ''; msg.className = '';
+  try {
+    await api('/api/softener/levels', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({day: document.getElementById('l-day').value, inches: document.getElementById('l-inches').value,
+                            note: document.getElementById('l-note').value})});
+    msg.textContent = 'Saved'; msg.className = 'ok';
+    document.getElementById('l-inches').value = ''; document.getElementById('l-note').value = '';
+    await load();
+  } catch (err) {
+    msg.textContent = 'Couldn’t save: ' + err.message; msg.className = 'due';
+  } finally { btn.disabled = false; }
+});
+document.getElementById('levels').addEventListener('click', async e => {
+  const b = e.target.closest('.btn-del');
+  if (!b) return;
+  if (!b.classList.contains('confirm')) { b.classList.add('confirm'); b.textContent = 'Confirm'; return; }
+  b.disabled = true;
+  try { await api(`/api/softener/levels/${b.dataset.level}`, {method: 'DELETE'}); await load(); }
+  catch (err) { showError('Couldn’t delete: ' + err.message); b.disabled = false; }
+});
 document.getElementById('f-timing').addEventListener('change', e => {
   document.getElementById('f-days-wrap').style.display = e.target.value === 'ontime' ? 'none' : '';
 });
@@ -12385,9 +12523,12 @@ document.getElementById('add-form').addEventListener('submit', async e => {
   btn.disabled = true; msg.textContent = ''; msg.className = '';
   try {
     await api('/api/softener/additions', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({day: document.getElementById('f-day').value, days_late, note: document.getElementById('f-note').value})});
+      body: JSON.stringify({day: document.getElementById('f-day').value, days_late, note: document.getElementById('f-note').value,
+        bags: document.getElementById('f-bags').value, inches_before: document.getElementById('f-before').value,
+        inches_after: document.getElementById('f-after').value})});
     msg.textContent = 'Saved'; msg.className = 'ok';
-    document.getElementById('f-note').value = '';
+    for (const id of ['f-note', 'f-before', 'f-after']) document.getElementById(id).value = '';
+    document.getElementById('f-bags').value = '1';
     document.getElementById('f-timing').value = 'ontime';
     document.getElementById('f-days-wrap').style.display = 'none';
     await load();
