@@ -422,9 +422,12 @@ def open_db(path: str) -> sqlite3.Connection:
     # and lease_fee an annual tank lease charged on the bill, reconnect_fee a
     # tank reconnection charge; all are part of total (as is tax, which a
     # propane bill may print).
+    # pdf_path is a bill's PDF fetched through its email's link (see
+    # epe_bill.py), whose charges are the bill's receipt_items; pdf_error is
+    # why the PDF couldn't be fetched or read.
     for col in ("kind TEXT NOT NULL DEFAULT 'receipt'", "utility TEXT", "usage_amount REAL",
                 "usage_unit TEXT", "due_date TEXT", "source TEXT", "email_id TEXT", "period_months INTEGER",
-                "unit_price REAL", "lease_fee REAL", "reconnect_fee REAL"):
+                "unit_price REAL", "lease_fee REAL", "reconnect_fee REAL", "pdf_path TEXT", "pdf_error TEXT"):
         try:
             conn.execute(f"ALTER TABLE receipts ADD COLUMN {col}")
             conn.commit()

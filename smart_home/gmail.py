@@ -41,7 +41,7 @@ from pathlib import Path
 
 import httpx
 
-from smart_home import delegated, receipts
+from smart_home import delegated, epe_bill, receipts
 
 CONFIG_PATH = Path(os.path.expanduser("~/.config/smart-home/gmail.json"))
 SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
@@ -250,6 +250,15 @@ def _parts(payload: dict):
         yield from _parts(p)
 
 
+def message_html(msg: dict) -> str | None:
+    """The raw HTML part of a message from messages.get?format=full (with its links)."""
+    for p in _parts(msg.get("payload") or {}):
+        data = (p.get("body") or {}).get("data")
+        if data and p.get("mimeType") == "text/html":
+            return _decode(data)
+    return None
+
+
 def message_text(msg: dict) -> tuple[dict, str]:
     """(headers, body text) of a message from messages.get?format=full. The
     HTML part is preferred: some senders' plain-text part leaves out the amounts."""
@@ -331,6 +340,50 @@ def _now() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _pdf_dir(conn: sqlite3.Connection) -> str:
+    db_file = next(r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main")
+    d = os.path.join(os.path.dirname(os.path.abspath(db_file)), "bill-pdfs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def read_bill_pdf(conn: sqlite3.Connection, rid: int) -> None:
+    """Fetch the PDF linked from an El Paso Electric bill email, keep it, and
+    make its charges the bill's items; the printed current charges and kWh
+    replace what the model read from the email (which can give the account
+    balance, including an unpaid previous bill). A failure is recorded in
+    pdf_error and leaves the bill as the email had it."""
+    row = conn.execute("SELECT email_id, utility, raw_json FROM receipts WHERE id=?", (rid,)).fetchone()
+    try:
+        cfg = load_config()
+        if not cfg:
+            raise GmailError("Gmail isn't connected")
+        html = message_html(_api(cfg, f"/messages/{row['email_id']}", format="full"))
+        if not html:
+            raise epe_bill.BillPDFError("The bill email has no HTML part to find the PDF link in")
+        pdf = epe_bill.fetch_pdf(html)
+        bill = epe_bill.parse_pdf(pdf)
+        path = os.path.join(_pdf_dir(conn), f"{rid}.pdf")
+        with open(path, "wb") as f:
+            f.write(pdf)
+    except Exception as e:
+        msg = str(e) if isinstance(e, (GmailError, epe_bill.BillPDFError)) else f"{type(e).__name__}: {e}"
+        conn.execute("UPDATE receipts SET pdf_error=? WHERE id=?", (f"Couldn't read the bill PDF: {msg}", rid))
+        return
+    conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
+    for pos, item in enumerate(bill["items"]):
+        conn.execute("INSERT INTO receipt_items (receipt_id, position, description, total_price, category, raw_text) "
+                     "VALUES (?, ?, ?, ?, ?, ?)",
+                     (rid, pos, item["description"], item["amount"], row["utility"] or "Other", item["raw_text"]))
+    raw = json.loads(row["raw_json"] or "{}")
+    raw["pdf"] = bill
+    fields = {"pdf_path": path, "pdf_error": None, "total": bill["current_charges"] or bill["total"],
+              "raw_json": json.dumps(raw)}
+    if bill["kwh_delivered"] is not None:
+        fields.update(usage_amount=bill["kwh_delivered"], usage_unit="kWh")
+    conn.execute(f"UPDATE receipts SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), rid))
+
+
 def read_email(conn: sqlite3.Connection, message_id: str) -> None:
     """Read one stored email and record the outcome on its email_bills row,
     adding or updating its bill in receipts. Raises on failure (also recorded)."""
@@ -365,6 +418,7 @@ def read_email(conn: sqlite3.Connection, message_id: str) -> None:
         if outcome != "imported":
             # Read again and it's no longer a bill: drop the one it made before
             if rid is not None:
+                conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
                 conn.execute("DELETE FROM receipts WHERE id=?", (rid,))
                 rid = None
         else:
@@ -383,6 +437,8 @@ def read_email(conn: sqlite3.Connection, message_id: str) -> None:
             else:
                 conn.execute(f"UPDATE receipts SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?",
                              (*fields.values(), rid))
+            if epe_bill.is_bill_email(em["sender"], em["subject"]):
+                read_bill_pdf(conn, rid)
         conn.execute(
             "UPDATE email_bills SET status=?, reason=?, email_type=?, receipt_id=?, processed_at=? "
             "WHERE message_id=?",

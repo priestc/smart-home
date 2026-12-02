@@ -13113,7 +13113,8 @@ setInterval(refresh, 60 * 1000);
 # and email_id the archived message.
 _RECEIPT_COLS = ("id, uploaded_at, status, error, processed_at, merchant, purchase_date, "
                  "subtotal, tax, total, notes, image_path = '' AND email_id IS NULL AS manual, "
-                 "kind, utility, usage_amount, usage_unit, source, email_id, period_months, unit_price, lease_fee, reconnect_fee")
+                 "kind, utility, usage_amount, usage_unit, source, email_id, period_months, unit_price, lease_fee, reconnect_fee, "
+                 "COALESCE(pdf_path, '') != '' AS has_pdf, pdf_error")
 
 
 def _receipt_json(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -13428,6 +13429,23 @@ def api_receipt_image(rid):
         return jsonify({'error': f'Image file missing: {e}'}), 500
 
 
+@app.get("/api/receipts/<int:rid>/pdf")
+def api_receipt_pdf(rid):
+    """A bill's PDF, fetched through its email's link (see epe_bill.py)."""
+    with _conn() as conn:
+        row = conn.execute("SELECT pdf_path FROM receipts WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return jsonify({'error': 'Receipt not found'}), 404
+    if not row['pdf_path']:
+        return jsonify({'error': 'This bill has no PDF'}), 404
+    try:
+        with open(row['pdf_path'], 'rb') as f:
+            return Response(f.read(), mimetype='application/pdf',
+                            headers={'Content-Disposition': f'inline; filename="bill-{rid}.pdf"'})
+    except OSError as e:
+        return jsonify({'error': f'PDF file missing: {e}'}), 500
+
+
 @app.post("/api/receipts/<int:rid>/retry")
 def api_receipt_retry(rid):
     from smart_home import receipts as _receipts
@@ -13463,7 +13481,7 @@ def api_receipt_retry(rid):
 def api_receipt_delete(rid):
     import os
     with _conn() as conn:
-        row = conn.execute("SELECT image_path FROM receipts WHERE id=?", (rid,)).fetchone()
+        row = conn.execute("SELECT image_path, pdf_path FROM receipts WHERE id=?", (rid,)).fetchone()
         if row is None:
             return jsonify({'error': 'Receipt not found'}), 404
         conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
@@ -13472,12 +13490,13 @@ def api_receipt_delete(rid):
         # The email stays seen, so the next Gmail check doesn't bring it back
         conn.execute("UPDATE email_bills SET status='skipped', reason='Bill deleted by hand', receipt_id=NULL "
                      "WHERE receipt_id=?", (rid,))
-    if not row['image_path']:
-        return jsonify({'ok': True})
-    try:
-        os.remove(row['image_path'])
-    except FileNotFoundError:
-        pass  # already gone; the DB rows were the important part
+    for path in (row['image_path'], row['pdf_path']):
+        if not path:
+            continue
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass  # already gone; the DB rows were the important part
     return jsonify({'ok': True})
 
 
@@ -16055,6 +16074,12 @@ _UTILITY_BILL_PAGE = """\\
     .photo { position: sticky; top: 1rem; }
     .photo img { width: 100%; border-radius: 8px; display: block; cursor: zoom-in; }
     .email-body { white-space: pre-wrap; font: .82rem/1.45 inherit; max-height: 70vh; overflow: auto; margin: .6rem 0 0; color: #2c3e50; }
+    .charges-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+    .charges { width: 100%; border-collapse: collapse; font-size: .88rem; }
+    .charges td { padding: .4rem .3rem; border-bottom: 1px solid #f0f4f8; vertical-align: top; }
+    .charges td.amt { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .charges .detail { font-size: .76rem; color: #7a90a8; }
+    .charges tr.total td { font-weight: 700; border-bottom: none; border-top: 2px solid #e8eef4; }
   </style>
 </head>
 <body>
@@ -16067,6 +16092,10 @@ _UTILITY_BILL_PAGE = """\\
         <div class="company" id="company"></div>
         <div class="figures" id="figures"></div>
         <div class="compare" id="compare"></div>
+      </div>
+      <div class="card" id="charges-card" style="display:none">
+        <div class="charges-head"><h2>Charges</h2><a id="pdf-link" target="_blank" style="display:none">View the bill PDF</a></div>
+        <table class="charges" id="charges"></table>
       </div>
       <div class="card" id="edit-card">
         <h2>Correct the bill</h2>
@@ -16157,6 +16186,7 @@ function render() {
   let banners = '';
   if (reading) banners += '<div class="warn">The photo is being read. This page will update when it\\u2019s done.</div>';
   if (b.status === 'error') banners += `<div class="warn err">Couldn\\u2019t read this bill: ${esc(b.error)}</div>`;
+  if (b.status === 'done' && b.pdf_error) banners += `<div class="warn err">${esc(b.pdf_error)}. The amount is from the email.</div>`;
   document.getElementById('banners').innerHTML = banners;
   document.getElementById('bill-card').style.display = document.getElementById('edit-card').style.display =
     b.status === 'done' ? '' : 'none';
@@ -16197,11 +16227,28 @@ function render() {
       <div class="l">A month</div><div class="s">Covers ${b.period_months} months</div></div>`);
   figures.push(`<div class="figure"><div class="v">${esc(b.purchase_date || '\\u2014')}</div><div class="l">Billing date</div></div>`);
   document.getElementById('figures').innerHTML = figures.join('');
+  renderCharges();
   FIELDS.forEach(k => { const el = document.getElementById(k); el.value = fieldValue(k); el.classList.remove('dirty'); });
   setPropane();
   document.getElementById('save').disabled = true;
   document.getElementById('notes').textContent = !b.notes ? '' : b.manual ? b.notes : 'Note from the reader: ' + b.notes;
   renderCompare();
+}
+
+// The line items printed on the bill (read from its PDF). raw_text is
+// "name  408 kWh @ $0.05816  23.73"; the middle part is shown under the name.
+function renderCharges() {
+  const b = bill, items = b.items || [];
+  document.getElementById('charges-card').style.display = items.length || b.has_pdf ? '' : 'none';
+  const link = document.getElementById('pdf-link');
+  link.style.display = b.has_pdf ? '' : 'none';
+  link.href = `/api/receipts/${RID}/pdf`;
+  const sum = items.reduce((a, i) => a + i.total_price, 0);
+  document.getElementById('charges').innerHTML = items.map(i => {
+    const parts = (i.raw_text || '').split('  '), detail = parts.length === 3 ? parts[1] : '';
+    return `<tr><td>${esc(i.description)}${detail ? `<div class="detail">${esc(detail)}</div>` : ''}</td>
+      <td class="amt">${money(i.total_price)}</td></tr>`;
+  }).join('') + (items.length ? `<tr class="total"><td>Total</td><td class="amt">${money(sum)}</td></tr>` : '');
 }
 
 async function load() {
