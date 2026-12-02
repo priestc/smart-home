@@ -12654,7 +12654,7 @@ def api_solar_day():
         return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
     with _conn() as conn:
         rows = conn.execute(
-            "SELECT ts, production_w, consumption_w, net_w FROM solar_readings "
+            "SELECT ts, production_w, consumption_w, net_w, source FROM solar_readings "
             "WHERE ts >= ? AND ts < date(?, '+1 day') ORDER BY ts", (day, day)).fetchall()
     return jsonify({'date': day, 'readings': [dict(r) for r in rows]})
 
@@ -12893,9 +12893,11 @@ async function loadDay() {
   const ds = [{label: 'Solar production', data: pts('production_w'), borderColor: C.prod, backgroundColor: C.prod + '33', fill: 'origin'}];
   if (cons) ds.push({label: 'House usage', data: pts('consumption_w'), borderColor: C.cons, backgroundColor: C.cons});
   if (net) ds.push({label: 'Grid (+ import / − export)', data: pts('net_w'), borderColor: C.grid, backgroundColor: C.grid, borderDash: [5, 3]});
-  for (const d of ds) Object.assign(d, {borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.2, spanGaps: 10 * 60 * 1000});
+  for (const d of ds) Object.assign(d, {borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.2, spanGaps: 20 * 60 * 1000});
   const start = new Date(day + 'T00:00:00'), end = new Date(start); end.setDate(end.getDate() + 1);
-  document.getElementById('day-note').textContent = rs.length ? `${rs.length} readings, one a minute.` : 'No readings this day.';
+  const nCloud = rs.filter(r => r.source === 'enlighten').length, nGw = rs.length - nCloud;
+  document.getElementById('day-note').textContent = !rs.length ? 'No readings this day.'
+    : [nGw ? `${nGw} readings from the gateway, one a minute` : '', nCloud ? `${nCloud} 15-minute averages from Enlighten (before the gateway was connected)` : ''].filter(Boolean).join(' · ') + '.';
   if (dayChart) dayChart.destroy();
   dayChart = new Chart(document.getElementById('day-chart'), {
     type: 'line', data: {datasets: ds},

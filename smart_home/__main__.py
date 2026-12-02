@@ -708,6 +708,28 @@ def relay_log(db):
         click.echo("\033[0m", nl=False)  # reset any partial ANSI colour sequence
 
 
+@main.command("solar-backfill")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--start", required=True, help="First day, YYYY-MM-DD.")
+@click.option("--end", default=None, help="Last day, YYYY-MM-DD (default today).")
+def solar_backfill(db, start, end):
+    """Fill the time before the Enphase gateway was connected with
+    Enlighten's 15-minute production. Safe to re-run."""
+    from smart_home import enphase as _enphase
+    cfg = _enphase.load_config()
+    if not cfg:
+        raise click.ClickException("Solar isn't set up; connect the gateway on /solar first")
+    conn = open_db(db)
+    try:
+        r = _enphase.backfill(conn, cfg, start, end or datetime.date.today().isoformat())
+    except _enphase.EnphaseError as e:
+        raise click.ClickException(str(e))
+    finally:
+        conn.close()
+    click.echo(f"Enlighten system {r['system_id']}: {r['n_rows']} readings, {r['kwh']} kWh, "
+               f"{r['first']} to {r['last']} (gateway readings start {r['gateway_from']})")
+
+
 @main.command("fetch-gas-prices")
 @click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
 def fetch_gas_prices(db):

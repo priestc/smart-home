@@ -84,20 +84,27 @@ def token_expiry(token: str) -> int | None:
         return None
 
 
+def _enlighten_login(c: httpx.Client, email: str, password: str) -> dict:
+    """Log in to Enlighten; c keeps the session cookies. Returns the login
+    response (session_id, system_id)."""
+    try:
+        r = c.post(LOGIN_URL, data={"user[email]": email, "user[password]": password})
+    except httpx.HTTPError as e:
+        raise EnphaseError(f"Couldn't reach Enlighten to log in: {e}") from e
+    try:
+        login = r.json()
+    except ValueError:
+        login = {}
+    if r.status_code != 200 or login.get("message") != "success" or not login.get("session_id"):
+        msg = login.get("message") or f"HTTP {r.status_code}"
+        raise EnphaseError(f"Enlighten login failed: {msg}")
+    return login
+
+
 def fetch_token(email: str, password: str, serial: str) -> str:
     """An owner token for the gateway, from Enphase's cloud."""
     with httpx.Client(timeout=30) as c:
-        try:
-            r = c.post(LOGIN_URL, data={"user[email]": email, "user[password]": password})
-        except httpx.HTTPError as e:
-            raise EnphaseError(f"Couldn't reach Enlighten to log in: {e}") from e
-        try:
-            login = r.json()
-        except ValueError:
-            login = {}
-        if r.status_code != 200 or login.get("message") != "success" or not login.get("session_id"):
-            msg = login.get("message") or f"HTTP {r.status_code}"
-            raise EnphaseError(f"Enlighten login failed: {msg}")
+        login = _enlighten_login(c, email, password)
         try:
             r = c.post(TOKEN_URL, json={"session_id": login["session_id"], "serial_num": serial,
                                         "username": email})
@@ -214,6 +221,62 @@ def record_error(conn: sqlite3.Connection, err: str) -> None:
         (_now(), err),
     )
     conn.commit()
+
+
+# ── Backfill from Enlighten ───────────────────────────────────────────────
+
+def backfill(conn: sqlite3.Connection, cfg: dict, start_day: str, end_day: str) -> dict:
+    """Fill the time before the first gateway reading with Enlighten's
+    15-minute production (source 'enlighten'). Each interval becomes a row at
+    its end time with its average power; production_wh is counted back from
+    the first gateway reading's meter counter, so daily totals line up.
+    Re-running replaces earlier backfilled rows."""
+    if not (cfg.get("email") and cfg.get("password")):
+        raise EnphaseError("Backfilling needs the Enlighten login saved on the Solar page")
+    first = conn.execute(
+        "SELECT ts, production_wh FROM solar_readings WHERE source IS NULL AND production_wh IS NOT NULL "
+        "ORDER BY ts LIMIT 1").fetchone()
+    if first is None:
+        raise EnphaseError("No gateway readings yet to line the backfill up with")
+    first_ts, counter = first[0], first[1]
+    first_t = datetime.datetime.fromisoformat(first_ts).timestamp()
+
+    with httpx.Client(timeout=60, follow_redirects=True) as c:
+        login = _enlighten_login(c, cfg["email"], cfg["password"])
+        sid = login.get("system_id")
+        if not sid:
+            raise EnphaseError(f"Enlighten login didn't say which system is yours: {list(login)}")
+        url = f"https://enlighten.enphaseenergy.com/pv/systems/{sid}/daily_energy"
+        try:
+            r = c.get(url, params={"start_date": start_day, "end_date": end_day},
+                      headers={"Accept": "application/json"})
+            r.raise_for_status()
+            data = r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            raise EnphaseError(f"Couldn't read Enlighten's daily energy: {e}") from e
+
+    intervals = []  # (end unix time, Wh)
+    for day in data.get("stats") or []:
+        t0, step = int(day["start_time"]), int(day.get("interval_length") or 900)
+        for i, wh in enumerate(day.get("production") or []):
+            end = t0 + (i + 1) * step
+            if wh is not None and end <= first_t:
+                intervals.append((end, float(wh), step))
+    intervals.sort()
+
+    conn.execute("DELETE FROM solar_readings WHERE source = 'enlighten'")
+    after = sum(wh for _, wh, _ in intervals)  # energy between each row and the first gateway reading
+    rows = []
+    for end, wh, step in intervals:
+        after -= wh
+        ts = datetime.datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M:%S")
+        rows.append((ts, wh * 3600 / step, counter - after, "enlighten"))
+    conn.executemany(
+        "INSERT INTO solar_readings (ts, production_w, production_wh, source) VALUES (?,?,?,?)", rows)
+    conn.commit()
+    return {"system_id": sid, "n_rows": len(rows), "kwh": round(sum(wh for _, wh, _ in intervals) / 1000, 3),
+            "first": rows[0][0] if rows else None, "last": rows[-1][0] if rows else None,
+            "gateway_from": first_ts}
 
 
 # ── Summaries for the web page ────────────────────────────────────────────

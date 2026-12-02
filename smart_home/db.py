@@ -351,6 +351,11 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS solar_readings_ts ON solar_readings (ts)")
+    try:  # 'enlighten' for 15-minute rows backfilled from the cloud; NULL from the gateway
+        conn.execute("ALTER TABLE solar_readings ADD COLUMN source TEXT")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
     conn.execute("""
         CREATE TABLE IF NOT EXISTS solar_inverter_readings (
             serial    TEXT NOT NULL,
