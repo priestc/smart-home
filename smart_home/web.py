@@ -3147,10 +3147,11 @@ const solarBands = {
       if (!(pts[i].w > 0)) continue;
       const next = pts[i + 1] && pts[i + 1].t - pts[i].t <= Math.max(2 * solar.bucket_ms, 20 * 60000)
         ? pts[i + 1].t : pts[i].t + solar.bucket_ms;
-      const x0 = x.getPixelForValue(pts[i].t), x1 = x.getPixelForValue(next);
-      if (x1 < a.left || x0 > a.right) continue;
+      // whole pixels, so neighbouring columns meet without overlapping (no darker seams)
+      const x0 = Math.round(x.getPixelForValue(pts[i].t)), x1 = Math.round(x.getPixelForValue(next));
+      if (x1 < a.left || x0 > a.right || x1 <= x0) continue;
       ctx.fillStyle = `rgba(242,166,0,${(SOLAR_ALPHA * Math.min(1, pts[i].w / solar.max_w)).toFixed(3)})`;
-      ctx.fillRect(x0, a.top, Math.max(1, x1 - x0 + 0.5), a.bottom - a.top);
+      ctx.fillRect(x0, a.top, x1 - x0, a.bottom - a.top);
     }
     ctx.restore();
   },
