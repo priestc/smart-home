@@ -37,6 +37,7 @@ SENDERS = ("myaccount.epelectric.com",)
 TIMEOUT = 60
 # The portal answers in about a second
 ANSWER_TIMEOUT = 20
+PDF_ATTEMPTS = 4
 
 
 class BillPDFError(Exception):
@@ -140,14 +141,19 @@ def fetch_pdf(html: str) -> bytes:
     doc_token = urllib.parse.parse_qs(urllib.parse.urlparse(doc).query).get("token")
     if not doc_token:
         raise BillPDFError(f"The bill's document address has no token: {doc[:200]}")
-    try:
-        resp = httpx.get(DOC_HANDLER, params={"token": doc_token[0]}, timeout=TIMEOUT, follow_redirects=True)
-    except httpx.HTTPError as e:
-        raise BillPDFError(f"Could not download the bill PDF: {e}")
-    if resp.status_code != 200 or not resp.content.startswith(b"%PDF"):
-        raise BillPDFError(f"Downloading the bill PDF gave HTTP {resp.status_code} "
-                           f"{resp.headers.get('content-type', '')} instead of a PDF")
-    return resp.content
+    # The document service now and then answers "Failed to render the
+    # document" (as application/pdf) and works when asked again
+    for attempt in range(PDF_ATTEMPTS):
+        if attempt:
+            time.sleep(3)
+        try:
+            resp = httpx.get(DOC_HANDLER, params={"token": doc_token[0]}, timeout=TIMEOUT, follow_redirects=True)
+        except httpx.HTTPError as e:
+            raise BillPDFError(f"Could not download the bill PDF: {e}")
+        if resp.status_code == 200 and resp.content.startswith(b"%PDF"):
+            return resp.content
+    raise BillPDFError(f"Downloading the bill PDF gave HTTP {resp.status_code} instead of a PDF "
+                       f"{PDF_ATTEMPTS} times: {resp.content[:100].decode(errors='replace')!r}")
 
 
 # ---- Parsing ---------------------------------------------------------------------
