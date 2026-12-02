@@ -4118,6 +4118,9 @@ _ENERGY_PAGE = """\
   </div>
   <div class="chart-wrap"><h2 id="daily-chart-title">Daily Energy (kWh) &mdash; device accumulator</h2><canvas id="chart-daily" height="80"></canvas></div>
   <div class="chart-wrap"><h2>Daily On-Time (hours)</h2><canvas id="chart-ontime" height="80"></canvas></div>
+  <div class="chart-wrap"><h2>Billed Energy per Month (kWh) &mdash; electric bills</h2>
+    <div id="billed-msg" style="font-size:.85rem;color:#7a90a8;"></div>
+    <canvas id="chart-billed" height="80"></canvas></div>
 <script>
 function showNetworkError(msg) {
   let el = document.getElementById('_net_err');
@@ -4546,9 +4549,85 @@ fetchJSON('/api/energy-cost').then(d => {
 }).catch(() => {});
 loadChart();
 setInterval(loadChart, 30000);
+
+// One bar per electric bill, in the month most of its service period fell in
+let billedChart = null;
+async function loadBilled() {
+  const msg = document.getElementById('billed-msg');
+  let bills;
+  try {
+    bills = (await fetchJSON('/api/energy/billed')).bills;
+  } catch (e) {
+    msg.innerHTML = '<span style="color:#b00">Could not load electric bills: ' + e.message + '</span>';
+    return;
+  }
+  msg.textContent = bills.length ? '' : 'No electric bills with kWh usage yet.';
+  const fmtDay = d => new Date(d + 'T00:00').toLocaleDateString(undefined, {month: 'short', day: 'numeric', year: 'numeric'});
+  const data = {
+    labels: bills.map(b => new Date(b.month + '-01T00:00').toLocaleDateString(undefined, {month: 'short', year: 'numeric'})),
+    datasets: [{label: 'Billed', data: bills.map(b => b.kwh), backgroundColor: '#e0a800', borderRadius: 3}],
+  };
+  if (billedChart) { billedChart.data = data; billedChart.update(); return; }
+  billedChart = new Chart(document.getElementById('chart-billed'), {
+    type: 'bar', data,
+    options: {
+      animation: false,
+      onClick: (ev, els) => { if (els.length) location.href = '/utilities/' + bills[els[0].index].id; },
+      onHover: (ev, els) => { ev.native.target.style.cursor = els.length ? 'pointer' : 'default'; },
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: {
+          title: items => {
+            const b = bills[items[0].dataIndex];
+            return b.period_start ? fmtDay(b.period_start) + ' to ' + fmtDay(b.period_end) : 'Billed ' + fmtDay(b.billing_date);
+          },
+          label: item => item.raw.toLocaleString() + ' kWh',
+          afterLabel: item => {
+            const b = bills[item.dataIndex];
+            return b.amount == null ? '' : '$' + b.amount.toFixed(2) + ' (' + (100 * b.amount / b.kwh).toFixed(1) + ' cents/kWh)';
+          },
+        } },
+      },
+      scales: {
+        x: { ticks: { color: '#7a90a8' }, grid: { display: false } },
+        y: { min: 0, ticks: { color: '#7a90a8', callback: v => v + ' kWh' }, grid: { color: '#e8eef4' } },
+      },
+    },
+  });
+}
+loadBilled();
 </script>
 </body>
 </html>"""
+
+
+@app.get("/api/energy/billed")
+def api_energy_billed():
+    """kWh on each electric bill, oldest first. month (YYYY-MM) is the month
+    the middle of its service period falls in (the period comes from the
+    bill's PDF; without one, the month it was billed)."""
+    bills = []
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, purchase_date, total, usage_amount, raw_json FROM receipts "
+            "WHERE kind='bill' AND status='done' AND utility='Electricity' AND usage_amount IS NOT NULL "
+            "AND lower(usage_unit)='kwh' ORDER BY purchase_date").fetchall()
+    for r in rows:
+        try:
+            pdf = (json.loads(r['raw_json'] or '{}') or {}).get('pdf') or {}
+        except json.JSONDecodeError:
+            pdf = {}
+        start, end = pdf.get('period_start'), pdf.get('period_end')
+        if start and end:
+            a, b = datetime.date.fromisoformat(start), datetime.date.fromisoformat(end)
+            month = (a + (b - a) / 2).strftime('%Y-%m')
+        else:
+            month = (r['purchase_date'] or '')[:7]
+        bills.append({'id': r['id'], 'billing_date': pdf.get('billing_date') or r['purchase_date'],
+                      'period_start': start, 'period_end': end, 'month': month,
+                      'kwh': r['usage_amount'], 'amount': r['total']})
+    bills.sort(key=lambda b: (b['month'], b['billing_date'] or ''))
+    return jsonify({'bills': bills})
 
 
 @app.get("/api/energy-cost")
