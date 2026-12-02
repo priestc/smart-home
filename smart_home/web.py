@@ -12635,7 +12635,8 @@ def api_solar_setup():
         cfg = {'host': host, 'serial': info['serial'], 'firmware': info['firmware'],
                'email': email or None, 'password': password or None,
                'token': token, 'token_expires': _enphase.token_expiry(token)}
-        data, cfg = _enphase._get({**cfg, 'password': None}, "/production.json?details=1")
+        # Test with the new token only (no renewal), then save cfg as entered — login included
+        data, _ = _enphase._get({**cfg, 'password': None}, "/production.json?details=1")
         reading = _enphase.parse_production(data)
     except _enphase.EnphaseError as e:
         return jsonify({'error': str(e)}), 400
