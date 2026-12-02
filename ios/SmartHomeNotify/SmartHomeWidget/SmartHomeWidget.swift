@@ -12,6 +12,16 @@ struct SensorReading: Codable, Identifiable {
     let ts: String?
 }
 
+// /api/solar/status (only the fields the widget shows)
+struct SolarStatus: Codable {
+    struct Latest: Codable { let ts: String?; let production_w: Double? }
+    struct Today: Codable { let production_kwh: Double? }
+    let configured: Bool
+    let latest: Latest?
+    let today: Today?
+    let last_error: String?
+}
+
 // Matches the OFFLINE_MS threshold used by the web dashboard (smart_home/web.py).
 private let offlineThreshold: TimeInterval = 10 * 60
 
@@ -49,6 +59,8 @@ struct SmartHomeEntry: TimelineEntry {
     let sensors: [SensorReading]
     let error: String?
     let debugURL: String?
+    var solar: SolarStatus? = nil
+    var solarError: String? = nil
 }
 
 // MARK: - Provider
@@ -108,12 +120,28 @@ struct SmartHomeProvider: TimelineProvider {
                     continue
                 }
                 let sensors = try JSONDecoder().decode([SensorReading].self, from: data)
-                return SmartHomeEntry(date: Date(), sensors: sensors.filter(isOnline), error: nil, debugURL: nil)
+                let (solar, solarError) = await fetchSolar(base: base, timeout: timeout)
+                return SmartHomeEntry(date: Date(), sensors: sensors.filter(isOnline), error: nil, debugURL: nil,
+                                      solar: solar, solarError: solarError)
             } catch {
                 failures.append("\(urlString): \(error.localizedDescription)")
             }
         }
         return SmartHomeEntry(date: Date(), sensors: [], error: "Could not reach server", debugURL: failures.joined(separator: "\n"))
+    }
+
+    /// Solar production from the same server; a failure shows on the widget's solar row
+    /// rather than hiding the temperatures.
+    private func fetchSolar(base: String, timeout: TimeInterval) async -> (SolarStatus?, String?) {
+        guard let url = URL(string: base + "/api/solar/status") else { return (nil, "invalid URL") }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: timeout))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else { return (nil, "HTTP \(status)") }
+            return (try JSONDecoder().decode(SolarStatus.self, from: data), nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
     }
 
     private func normalizeURL(_ raw: String) -> String? {
@@ -193,12 +221,62 @@ struct SmartHomeWidgetView: View {
                             }
                         }
                     }
+                    solarRow
                     Spacer()
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         }
+    }
+}
+
+// MARK: - Solar row
+
+private let solarColor = Color(red: 0.824, green: 0.557, blue: 0.020)  // #d28e05
+
+extension SmartHomeWidgetView {
+    @ViewBuilder var solarRow: some View {
+        if let err = entry.solarError {
+            divider.frame(height: 1).padding(.vertical, 6)
+            Text("SOLAR: \(err)")
+                .font(.system(size: 10))
+                .foregroundColor(.red)
+                .lineLimit(2)
+        } else if let solar = entry.solar, solar.configured {
+            divider.frame(height: 1).padding(.vertical, 6)
+            HStack(alignment: .center) {
+                Text("SOLAR")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(muted)
+                if solar.last_error != nil {
+                    Text("⚠︎ poll failing")
+                        .font(.system(size: 10))
+                        .foregroundColor(.red)
+                }
+                Spacer()
+                if let w = solar.latest?.production_w, isFresh(solar.latest?.ts) {
+                    Text(String(format: "%.2f kW", w / 1000))
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(solarColor)
+                } else {
+                    Text("no reading")
+                        .font(.system(size: 12))
+                        .foregroundColor(muted)
+                }
+                if let kwh = solar.today?.production_kwh {
+                    Text(String(format: "%.1f kWh today", kwh))
+                        .font(.system(size: 12))
+                        .foregroundColor(muted)
+                        .padding(.leading, 10)
+                }
+            }
+        }
+    }
+
+    private func isFresh(_ ts: String?) -> Bool {
+        guard let ts, let date = parseSensorTimestamp(ts) else { return false }
+        return Date().timeIntervalSince(date) < offlineThreshold
     }
 }
 
@@ -213,7 +291,7 @@ struct SmartHomeWidget: Widget {
                 .containerBackground(Color(red: 0.941, green: 0.957, blue: 0.973), for: .widget)
         }
         .configurationDisplayName("Smart Home")
-        .description("Current temperature and humidity for all sensors.")
+        .description("Current temperature and humidity for all sensors, and solar production.")
         .supportedFamilies([.systemMedium, .systemLarge])
     }
 }

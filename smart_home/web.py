@@ -2605,6 +2605,7 @@ _TEMP_PAGE = """\
       <button onclick="setSensorMode('outside-sun', this)" id="btn-outside-sun">Outside (sun)</button>
       <button onclick="setSensorMode('outside-shade', this)" id="btn-outside-shade" class="active">Outside (shade)</button>
       <button onclick="setSensorMode('indoor-avg', this)" id="btn-indoor-avg" class="active">Indoor average</button>
+      <button onclick="setSensorMode('solar', this)" id="btn-solar" class="active" title="Shade the chart by how hard the sun is hitting the solar panels">&#9728; Solar</button>
     </div>
   </div>
   <div class="btn-group">
@@ -2653,7 +2654,12 @@ _TEMP_PAGE = """\
       <button id="day-go-btn" onclick="applyDay()">Go</button>
     </div>
   </div>
-  <div class="chart-wrap"><h2>Temperature (&deg;F)</h2><canvas id="chart" height="120"></canvas></div>
+  <div class="chart-wrap"><h2>Temperature (&deg;F)</h2><canvas id="chart" height="120"></canvas>
+    <div id="solar-key" style="display:none;align-items:center;gap:.5rem;font-size:.75rem;color:#4a6080;margin-top:.6rem">
+      <span style="font-weight:600;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em">Solar intensity</span>
+      <span>0</span><span style="display:inline-block;width:9rem;height:.7rem;border-radius:3px;border:1px solid #e3eaf1;background:linear-gradient(to right, rgba(242,166,0,0), rgba(242,166,0,.45))"></span>
+      <span id="solar-key-max"></span><span id="solar-key-note" style="color:#7a90a8"></span>
+    </div></div>
 <script>
 function showNetworkError(msg) {
   let el = document.getElementById('_net_err');
@@ -2684,7 +2690,7 @@ async function fetchJSON(url, opts) {
 const COLORS = ["#e07820","#2e7dd4","#2a9d6e","#9b4dca","#c0392b","#16a085","#d35400","#8e44ad","#27ae60","#2980b9","#e74c3c","#f39c12"];
 const colorMap = {};
 function labelColor(lbl) { return colorMap[lbl] ?? COLORS[0]; }
-const SENSOR_COLORS = { 'outside-sun': '#e07820', 'outside-shade': '#2e7dd4', 'indoor-avg': '#2a9d6e' };
+const SENSOR_COLORS = { 'outside-sun': '#e07820', 'outside-shade': '#2e7dd4', 'indoor-avg': '#2a9d6e', 'solar': '#f2a600' };
 function modeColor(m) { return SENSOR_COLORS[m] ?? colorMap[m] ?? COLORS[0]; }
 function hexToRgb(hex) { return [parseInt(hex.slice(1,3),16),parseInt(hex.slice(3,5),16),parseInt(hex.slice(5,7),16)]; }
 function applyBtnColor(btn, color, active) {
@@ -2717,7 +2723,7 @@ function getBucket() {
   return BUCKETS[mode][resolution];
 }
 // Sensor view mode: which of the 4 buttons are active (multi-select)
-const activeModes = new Set(['outside-shade', 'indoor-avg']);
+const activeModes = new Set(['outside-shade', 'indoor-avg', 'solar']);
 const poolLabels = new Set();
 function setSensorMode(mode, btn) {
   if (activeModes.has(mode)) {
@@ -3044,7 +3050,7 @@ async function loadColors() {
   }
 
   // Apply colors to static sensor buttons
-  [['btn-outside-sun','outside-sun'],['btn-outside-shade','outside-shade'],['btn-indoor-avg','indoor-avg']].forEach(([id,m]) => {
+  [['btn-outside-sun','outside-sun'],['btn-outside-shade','outside-shade'],['btn-indoor-avg','indoor-avg'],['btn-solar','solar']].forEach(([id,m]) => {
     const btn = document.getElementById(id);
     if (btn) applyBtnColor(btn, modeColor(m), activeModes.has(m));
   });
@@ -3116,8 +3122,61 @@ Chart.Interaction.modes.nearestXPerDataset = function(chart, e, options, useFina
   return items;
 };
 
+// Solar intensity: each bucket of solar production is a column shaded behind
+// the temperature lines, darker the closer it is to the highest ever recorded.
+let solar = null;  // {points: [{t, w}], max_w, bucket_ms} or null when hidden
+const SOLAR_ALPHA = 0.45;
+function solarAt(t) {
+  if (!solar || !solar.points.length) return null;
+  let best = null;
+  for (const p of solar.points) {
+    if (p.t <= t && t - p.t < Math.max(solar.bucket_ms, 15 * 60000)) best = p;
+    if (p.t > t) break;
+  }
+  return best;
+}
+const solarBands = {
+  id: 'solarBands',
+  beforeDatasetsDraw(chart) {
+    if (!solar || !solar.max_w) return;
+    const { ctx, chartArea: a, scales: { x } } = chart;
+    const pts = solar.points;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(a.left, a.top, a.right - a.left, a.bottom - a.top); ctx.clip();
+    for (let i = 0; i < pts.length; i++) {
+      if (!(pts[i].w > 0)) continue;
+      const next = pts[i + 1] && pts[i + 1].t - pts[i].t <= Math.max(2 * solar.bucket_ms, 20 * 60000)
+        ? pts[i + 1].t : pts[i].t + solar.bucket_ms;
+      const x0 = x.getPixelForValue(pts[i].t), x1 = x.getPixelForValue(next);
+      if (x1 < a.left || x0 > a.right) continue;
+      ctx.fillStyle = `rgba(242,166,0,${(SOLAR_ALPHA * Math.min(1, pts[i].w / solar.max_w)).toFixed(3)})`;
+      ctx.fillRect(x0, a.top, Math.max(1, x1 - x0 + 0.5), a.bottom - a.top);
+    }
+    ctx.restore();
+  },
+};
+function renderSolarKey(note) {
+  const key = document.getElementById('solar-key');
+  key.style.display = solar || note ? 'flex' : 'none';
+  document.getElementById('solar-key-max').textContent = solar && solar.max_w ? (solar.max_w / 1000).toFixed(1) + ' kW (highest recorded)' : '';
+  document.getElementById('solar-key-note').textContent = note || '';
+}
+async function loadSolar(xMin, xMax) {
+  if (!activeModes.has('solar')) { solar = null; renderSolarKey(''); return 0; }
+  try {
+    const r = await fetchJSONBytes(`/api/solar/intensity?start=${localISO(xMin)}&end=${localISO(xMax)}&bucket_minutes=${Math.max(getBucket(), 5)}`);
+    solar = { points: r.data.points.map(p => ({ t: +new Date(p.ts), w: p.w })), max_w: r.data.max_w, bucket_ms: r.data.bucket_minutes * 60000 };
+    renderSolarKey(solar.points.length ? '' : '· no solar readings in this range (recording began Nov 30, 2026)');
+    return r.bytes;
+  } catch (e) {
+    solar = null;
+    renderSolarKey('· couldn’t load solar data: ' + e.message);
+    return 0;
+  }
+}
+
 const chart = new Chart(document.getElementById("chart"), {
-  type: "line", data: { datasets: [] },
+  type: "line", data: { datasets: [] }, plugins: [solarBands],
   options: {
     animation: false, parsing: false,
     interaction: { mode: "nearestXPerDataset", intersect: false },
@@ -3150,6 +3209,10 @@ const chart = new Chart(document.getElementById("chart"), {
             const color = item.dataset.borderColor || '#ccc';
             const lbl = (item.dataset.label || '') + ': ' + Math.abs(raw.y).toFixed(1) + '\\u00b0F';
             html += '<div style="display:flex;align-items:center;gap:5px;"><span style="display:inline-block;width:10px;height:10px;background:' + color + ';border:1px solid ' + color + ';flex-shrink:0;"></span><span>' + lbl + '</span></div>';
+          }
+          const sp = solar && tooltip.dataPoints && tooltip.dataPoints.length ? solarAt(tooltip.dataPoints[0].parsed.x) : null;
+          if (sp) {
+            html += '<div style="display:flex;align-items:center;gap:5px;"><span style="display:inline-block;width:10px;height:10px;background:#f2a600;border:1px solid #f2a600;flex-shrink:0;"></span><span>Solar: ' + (sp.w / 1000).toFixed(2) + ' kW (' + Math.round(100 * sp.w / solar.max_w) + '%)</span></div>';
           }
           el.innerHTML = html;
           el.style.display = 'block';
@@ -3197,7 +3260,7 @@ async function loadChart() {
       fetchJSONBytes(`/api/history?${params}`),
       fetchJSONBytes(`/api/events?start=${localISO(xMin)}&end=${localISO(xMax)}&limit=200`),
     ]);
-    totalBytes = hist.bytes + evts.bytes;
+    totalBytes = hist.bytes + evts.bytes + await loadSolar(xMin, xMax);
     chart.data.datasets = buildSensorDatasets(hist.data, evts.data, false);
     chart.options.scales.x.min = xMin;
     chart.options.scales.x.max = xMax;
@@ -3215,6 +3278,7 @@ async function loadChart() {
     document.getElementById('btn-prev').disabled = peek.length === 0;
     document.getElementById('btn-next').disabled = offsetMs >= 0;
   } else if (mode === "month") {
+    solar = null; renderSolarKey(activeModes.has('solar') ? '· shown for recent ranges and single days, not month overlays' : '');
     const { data, bytes } = await fetchJSONBytes(`/api/history/month?month=${activeMonth}&bucket_minutes=${getBucket()}`);
     totalBytes = bytes;
     chart.data.datasets = buildSensorDatasets(data, [], true);
@@ -3231,13 +3295,14 @@ async function loadChart() {
       fetchJSONBytes(`/api/history?start=${localISO(xMin)}&end=${localISO(xMax)}&bucket_minutes=${getBucket()}`),
       fetchJSONBytes(`/api/events?start=${localISO(xMin)}&end=${localISO(xMax)}&limit=200`),
     ]);
-    totalBytes = hist.bytes + evts.bytes;
+    totalBytes = hist.bytes + evts.bytes + await loadSolar(xMin, xMax);
     chart.data.datasets = buildSensorDatasets(hist.data, evts.data, false);
     chart.options.scales.x.min = xMin;
     chart.options.scales.x.max = xMax;
     chart.options.scales.x.time.unit = "hour";
     chart.options.scales.x.ticks.stepSize = 1;
   } else {
+    solar = null; renderSolarKey(activeModes.has('solar') ? '· shown for recent ranges and single days, not month overlays' : '');
     const { data, bytes } = await fetchJSONBytes(`/api/history/year?bucket_minutes=${getBucket()}`);
     totalBytes = bytes;
     chart.data.datasets = buildSensorDatasets(data, [], true);
@@ -12672,6 +12737,30 @@ def api_solar_daily():
     with _conn() as conn:
         totals = _enphase.daily_totals(conn, start.isoformat(), end.isoformat())
     return jsonify({'start': start.isoformat(), 'end': end.isoformat(), 'days': totals})
+
+
+@app.get("/api/solar/intensity")
+def api_solar_intensity():
+    """Average solar production per bucket between ?start= and ?end=
+    (?bucket_minutes=, default 10), and the highest production ever recorded
+    (max_w), for shading the temperature chart by sun intensity."""
+    start, end = _arg_ts('start'), _arg_ts('end')
+    if not start or not end:
+        return jsonify({'error': 'start and end are required'}), 400
+    try:
+        bucket = max(1, int(request.args.get('bucket_minutes', 10))) * 60
+    except ValueError:
+        return jsonify({'error': 'bucket_minutes must be a number'}), 400
+    with _conn() as conn:
+        rows = conn.execute(
+            # strftime('%s') reads the naive local ts as if UTC and 'unixepoch' turns
+            # it back the same way, so the bucket stays in local time
+            "SELECT datetime((CAST(strftime('%s', ts) AS INTEGER) / ?) * ?, 'unixepoch') AS b, "
+            "AVG(production_w) FROM solar_readings WHERE ts >= ? AND ts <= ? AND production_w IS NOT NULL "
+            "GROUP BY b ORDER BY b", (bucket, bucket, start, end)).fetchall()
+        max_w = conn.execute("SELECT MAX(production_w) FROM solar_readings").fetchone()[0]
+    return jsonify({'bucket_minutes': bucket // 60, 'max_w': max_w,
+                    'points': [{'ts': b, 'w': round(w, 1)} for b, w in rows]})
 
 
 @app.get("/api/solar/inverters")
