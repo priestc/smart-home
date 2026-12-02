@@ -94,6 +94,7 @@ _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/map-settings": ("Settings", "/map"),
     "/gas": ("Gas Prices", "/"),
     "/softener": ("Water Softener Salt", "/"),
+    "/solar": ("Solar", "/"),
     "/presence": ("Presence", "/"),
     "/chart/temperature": ("Temperature", "/"),
     "/chart/typical-day": ("Typical Day", "/chart/temperature"),
@@ -5454,7 +5455,7 @@ def index():
 <body>
   <div id="error-bar"></div>
   <div id="ble-bar" style="display:none;background:#fde8e8;color:#c0392b;border-radius:8px;padding:.6rem 1rem;margin-bottom:1rem;font-size:.85rem;font-weight:500"></div>
-  <h1>Smart Home &nbsp;<a href="/trends" style="font-size:.85rem;font-weight:500;color:#2e7dd4;text-decoration:none;">Trends &rarr;</a>&nbsp;<a href="/devices" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Devices &#9881;</a>&nbsp;<a href="/zones" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Zones</a>&nbsp;<a href="/map" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Map</a>&nbsp;<a href="/gas" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Gas</a>&nbsp;<a href="/softener" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Salt</a></h1>
+  <h1>Smart Home &nbsp;<a href="/trends" style="font-size:.85rem;font-weight:500;color:#2e7dd4;text-decoration:none;">Trends &rarr;</a>&nbsp;<a href="/devices" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Devices &#9881;</a>&nbsp;<a href="/zones" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Zones</a>&nbsp;<a href="/map" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Map</a>&nbsp;<a href="/gas" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Gas</a>&nbsp;<a href="/softener" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Salt</a>&nbsp;<a href="/solar" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Solar</a></h1>
 
   <div style="display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:2rem">
     <div class="cards" id="cards" style="margin-bottom:0;flex-wrap:wrap;display:flex;gap:1rem"></div>
@@ -5462,6 +5463,7 @@ def index():
     <div class="garage-cards" id="garage-cards" style="margin-bottom:0"></div>
     <div id="gas-widget"></div>
     <div id="salt-widget"></div>
+    <div id="solar-widget"></div>
     <div id="disk-widget"></div>
   </div>
   <div class="pool-cards"    id="pool-cards"></div>
@@ -5478,11 +5480,13 @@ const WIDGET_STANDINS = {
     <div class="gas-cmp">&#9660; $0.00 vs 30-day avg $0.00</div><div class="ts">Cheapest $0.00 &middot; Station name</div></a>`,
   'salt-widget': `<a class="card gas-card"><div class="label">Softener Salt</div><div class="gas-price">00 days</div>
     <div class="ts">Due Jan 1, 2026</div></a>`,
+  'solar-widget': `<a class="card gas-card"><div class="label">Solar</div><div class="gas-price">0.00 kW</div>
+    <div class="ts">00.0 kWh today</div></a>`,
   'disk-widget': `<div class="card disk-card"><div class="label">Storage</div>` + Array.from({length: N_DRIVES}, () =>
     `<div class="disk"><div class="disk-head"><span>Drive name</span><span class="disk-pct">00%</span></div>
      <div class="disk-bar"><div class="disk-fill" style="width:50%"></div></div><div class="disk-sub">000 GB free of 0.00 TB</div></div>`).join('') + `</div>`,
 };
-for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-widget', 'disk-widget', 'pool-cards']) {
+for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-widget', 'solar-widget', 'disk-widget', 'pool-cards']) {
   let html = null;
   try { html = localStorage.getItem(WIDGET_KEY + id); } catch (e) {}
   if (html == null) html = WIDGET_STANDINS[id] || '';
@@ -5508,6 +5512,7 @@ for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-wid
     <a href="/garage"            class="chart-link"><span class="cl-title">Garage Door</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/cost-of-living"    class="chart-link"><span class="cl-title">Cost of Living</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/email-archive"     class="chart-link"><span class="cl-title">Email Archive</span><span class="cl-arrow">&#8594;</span></a>
+    <a href="/solar"             class="chart-link"><span class="cl-title">Solar</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/gpu"               class="chart-link"><span class="cl-title">GPU Temperatures</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/water-chemistry"   class="chart-link" id="pool-link" style="display:none"><span class="cl-title">Water Chemistry</span><span class="cl-arrow">&#8594;</span></a>
     <script>try { if (localStorage.getItem('home-widget:pool-link') === '1') document.getElementById('pool-link').style.display = ''; } catch (e) {}</script>
@@ -5834,6 +5839,33 @@ async function loadSalt() {
   setWidget('salt-widget', `<a class="card gas-card" href="/softener"><div class="label">Softener Salt</div>
     <div class="gas-price" style="color:${color}">${esc(big)}</div><div class="ts">${sub}</div></a>`);
 }
+async function loadSolar() {
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  let st;
+  try {
+    const r = await fetch('/api/solar/status');
+    st = await r.json();
+    if (!r.ok) throw new Error(st.error || 'HTTP ' + r.status);
+  } catch (e) {
+    showError('solar');
+    widgetError('solar-widget', 'Solar', e.message);
+    return;
+  }
+  if (!st.configured) {
+    setWidget('solar-widget', `<a class="card gas-card" href="/solar"><div class="label">Solar</div>
+      <div class="gas-price" style="color:#7a90a8">Not set up</div><div class="ts">Connect the Enphase gateway</div></a>`);
+    return;
+  }
+  const kw = w => w == null ? '&mdash;' : (w / 1000).toFixed(2) + ' kW';
+  const l = st.latest, t = st.today;
+  const stale = !l || (Date.now() - new Date(l.ts)) > 10 * 60 * 1000;
+  const warn = st.last_error ? `<div class="ts" style="color:#c0392b">&#9888; ${esc(st.last_error)}</div>`
+             : stale ? `<div class="ts" style="color:#d4760a">&#9888; No reading for over 10 minutes</div>` : '';
+  const sub = t && t.production_kwh != null ? `${t.production_kwh.toFixed(1)} kWh today` : 'No readings today';
+  const use = l && l.consumption_w != null ? ` &middot; using ${kw(l.consumption_w)}` : '';
+  setWidget('solar-widget', `<a class="card gas-card" href="/solar"><div class="label">Solar</div>
+    <div class="gas-price">${l ? kw(l.production_w) : '&mdash;'}</div><div class="ts">${sub}${use}</div>${warn}</a>`);
+}
 async function loadDisks() {
   const el = document.getElementById('disk-widget');
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -5884,6 +5916,8 @@ loadGas();
 setInterval(loadGas, 15 * 60 * 1000);
 loadSalt();
 setInterval(loadSalt, 60 * 60 * 1000);
+loadSolar();
+setInterval(loadSolar, 60 * 1000);
 setInterval(loadCurrent, 30000);
 setInterval(loadEvents, 60000);
 setInterval(loadGarage, 15000);
@@ -12545,6 +12579,433 @@ document.getElementById('history').addEventListener('click', async e => {
   catch (err) { showError('Couldn’t delete: ' + err.message); b.disabled = false; }
 });
 load();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/api/solar/status")
+def api_solar_status():
+    """Whether the Enphase gateway is set up, the outcome of the last poll,
+    the latest reading and today's totals."""
+    from smart_home import enphase as _enphase
+    cfg = _enphase.load_config()
+    if not cfg:
+        return jsonify({'configured': False, 'default_host': 'envoy.local'})
+    with _conn() as conn:
+        status = conn.execute("SELECT last_attempt, last_ok, last_error FROM solar_status WHERE id=1").fetchone()
+        latest = conn.execute(
+            "SELECT ts, production_w, consumption_w, net_w, inverters_active FROM solar_readings "
+            "ORDER BY ts DESC LIMIT 1").fetchone()
+        today = datetime.date.today().isoformat()
+        totals = _enphase.daily_totals(conn, today, today)
+        first = conn.execute("SELECT MIN(ts) FROM solar_readings").fetchone()[0]
+    return jsonify({
+        'configured': True,
+        'host': cfg.get('host'), 'serial': cfg.get('serial'), 'email': cfg.get('email'),
+        'auto_renew': bool(cfg.get('password')),
+        'token_expires': cfg.get('token_expires'),
+        **(dict(status) if status else {'last_attempt': None, 'last_ok': None, 'last_error': None}),
+        'latest': dict(latest) if latest else None,
+        'today': totals[0] if totals else None,
+        'first_reading': first,
+    })
+
+
+@app.post("/api/solar/setup")
+def api_solar_setup():
+    """Connect to the gateway: {host, email, password} (the token is fetched
+    from Enphase and renewed automatically) or {host, token}. The gateway is
+    read once to check it works before anything is saved."""
+    from smart_home import enphase as _enphase
+    body = request.get_json(silent=True) or {}
+    host = (body.get('host') or 'envoy.local').strip()
+    email, password = (body.get('email') or '').strip(), body.get('password') or ''
+    token = (body.get('token') or '').strip()
+    old = _enphase.load_config() or {}
+    if not token and email and not password and old.get('email') == email:
+        password = old.get('password') or ''  # re-saving with the stored login
+    if not token and not (email and password):
+        return jsonify({'error': 'Enter your Enlighten email and password, or paste a token'}), 400
+    try:
+        info = _enphase.gateway_info(host)
+        if not token:
+            token = _enphase.fetch_token(email, password, info['serial'])
+        cfg = {'host': host, 'serial': info['serial'], 'firmware': info['firmware'],
+               'email': email or None, 'password': password or None,
+               'token': token, 'token_expires': _enphase.token_expiry(token)}
+        data, cfg = _enphase._get({**cfg, 'password': None}, "/production.json?details=1")
+        reading = _enphase.parse_production(data)
+    except _enphase.EnphaseError as e:
+        return jsonify({'error': str(e)}), 400
+    _enphase.save_config(cfg)
+    return jsonify({'ok': True, 'serial': cfg['serial'], 'reading': reading})
+
+
+@app.get("/api/solar/day")
+def api_solar_day():
+    """Every reading on one local day (?date=YYYY-MM-DD, default today)."""
+    day = request.args.get('date') or datetime.date.today().isoformat()
+    try:
+        datetime.date.fromisoformat(day)
+    except ValueError:
+        return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT ts, production_w, consumption_w, net_w FROM solar_readings "
+            "WHERE ts >= ? AND ts < date(?, '+1 day') ORDER BY ts", (day, day)).fetchall()
+    return jsonify({'date': day, 'readings': [dict(r) for r in rows]})
+
+
+@app.get("/api/solar/daily")
+def api_solar_daily():
+    """kWh per day for the last ?days= days (default 30)."""
+    from smart_home import enphase as _enphase
+    try:
+        days = max(1, min(int(request.args.get('days', 30)), 3660))
+    except ValueError:
+        return jsonify({'error': 'days must be a number'}), 400
+    end = datetime.date.today()
+    start = end - datetime.timedelta(days=days - 1)
+    with _conn() as conn:
+        totals = _enphase.daily_totals(conn, start.isoformat(), end.isoformat())
+    return jsonify({'start': start.isoformat(), 'end': end.isoformat(), 'days': totals})
+
+
+@app.get("/api/solar/inverters")
+def api_solar_inverters():
+    """Each microinverter's latest report and today's peak."""
+    from smart_home import enphase as _enphase
+    with _conn() as conn:
+        return jsonify({'inverters': _enphase.latest_inverters(conn)})
+
+
+@app.get("/solar")
+def solar_page():
+    return Response(_SOLAR_PAGE, mimetype="text/html")
+
+
+_SOLAR_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Solar — Smart Home</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root { --prod: #f47230; --cons: #257de0; --grid: #00b894; }
+    body { font-family: system-ui, sans-serif; background: #f0f4f8; color: #1a2535; padding: 1.5rem; max-width: 1100px; }
+    h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: 1rem; letter-spacing: -.02em; }
+    .card { background: #fff; border-radius: 12px; padding: 1.25rem 1.5rem; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); margin-bottom: 1.5rem; }
+    .section-title { font-size: .75rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; margin-bottom: .75rem; display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+    .tiles { display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem; }
+    .tile { background: #fff; border-radius: 12px; padding: 1rem 1.25rem; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); min-width: 10rem; flex: 1; }
+    .tile .lbl { font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; display: flex; align-items: center; gap: .4rem; }
+    .tile .val { font-size: 1.8rem; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: .2rem; }
+    .tile .sub { font-size: .8rem; color: #4a5d72; margin-top: .2rem; }
+    .swatch { display: inline-block; width: .7rem; height: .7rem; border-radius: 3px; }
+    .muted { font-size: .8rem; color: #7a90a8; margin-top: .6rem; }
+    .chart-box { position: relative; height: 340px; }
+    form { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: flex-end; }
+    label { display: flex; flex-direction: column; gap: .3rem; font-size: .8rem; color: #4a5d72; font-weight: 600; }
+    input { padding: .45rem .6rem; border-radius: 8px; border: 1px solid #dde4ec; font-size: .9rem; background: #fff; color: #1a2535; font-family: inherit; }
+    .btn { padding: .5rem 1.1rem; border-radius: 8px; font-size: .88rem; font-weight: 600; border: none; cursor: pointer; background: #2e7dd4; color: #fff; }
+    .btn:disabled { opacity: .5; cursor: default; }
+    .btn-sm { padding: .25rem .65rem; border-radius: 6px; font-size: .8rem; border: 1px solid #dde4ec; background: #fff; color: #1a2535; cursor: pointer; text-transform: none; letter-spacing: 0; font-weight: 500; }
+    .btn-sm:disabled { opacity: .4; cursor: default; }
+    .seg button.on { background: #1a2535; color: #fff; border-color: #1a2535; }
+    table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+    th { text-align: left; font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .05em; padding: .4rem .5rem; border-bottom: 1px solid #e3eaf1; }
+    td { padding: .45rem .5rem; border-bottom: 1px solid #f0f4f8; font-variant-numeric: tabular-nums; }
+    td.num, th.num { text-align: right; }
+    .ok { color: #2a9d6e; } .warn { color: #d4760a; } .bad { color: #c0392b; }
+    #error-bar { display: none; background: #fde8e8; color: #c0392b; border-radius: 8px; padding: .6rem 1rem; margin-bottom: 1rem; font-size: .85rem; font-weight: 500; }
+    .panels { display: grid; grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr)); gap: .5rem; }
+    .panel { border: 1px solid #e3eaf1; border-radius: 8px; padding: .5rem .6rem; font-size: .75rem; color: #4a5d72; }
+    .panel .w { font-size: 1.1rem; font-weight: 700; color: #1a2535; font-variant-numeric: tabular-nums; }
+    .panel .bar { height: 4px; background: #f0f4f8; border-radius: 2px; margin-top: .35rem; overflow: hidden; }
+    .panel .bar div { height: 100%; background: var(--prod); border-radius: 2px; }
+    details summary { cursor: pointer; font-size: .8rem; color: #2e7dd4; margin-top: .75rem; }
+  </style>
+</head>
+<body>
+  <h1>Solar</h1>
+  <div id="error-bar"></div>
+
+  <div id="setup-card" class="card" style="display:none">
+    <div class="section-title">Connect the Enphase gateway</div>
+    <form id="setup-form">
+      <label>Gateway address <input id="s-host" value="envoy.local" required></label>
+      <label>Enlighten email <input id="s-email" type="email" autocomplete="username"></label>
+      <label>Enlighten password <input id="s-password" type="password" autocomplete="current-password"></label>
+      <button class="btn" id="s-submit" type="submit">Connect</button>
+      <span id="setup-msg"></span>
+    </form>
+    <details><summary>Or paste a token instead</summary>
+      <form id="token-form" style="margin-top:.6rem">
+        <label style="flex:1;min-width:20rem">Owner token (from entrez.enphaseenergy.com) <input id="t-token"></label>
+        <button class="btn" type="submit">Connect</button>
+      </form>
+    </details>
+    <div class="muted">The gateway only answers with an owner token from Enphase. With your Enlighten login the token is fetched now and renewed automatically each year; the login is kept on the server in <code>~/.config/smart-home/enphase.json</code> (readable only by you). A pasted token works until it expires (a year), then needs replacing.</div>
+  </div>
+
+  <div id="main" style="display:none">
+    <div class="tiles" id="tiles"></div>
+
+    <div class="card">
+      <div class="section-title">
+        <span>Power</span>
+        <button class="btn-sm" id="day-prev">&larr;</button>
+        <input type="date" id="day-pick" style="padding:.2rem .4rem;font-size:.8rem">
+        <button class="btn-sm" id="day-next">&rarr;</button>
+        <button class="btn-sm" id="day-today">Today</button>
+      </div>
+      <div class="chart-box"><canvas id="day-chart"></canvas></div>
+      <div class="muted" id="day-note"></div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span>Energy per day</span>
+        <span class="seg"><button class="btn-sm on" data-days="30">30 days</button> <button class="btn-sm" data-days="90">90 days</button> <button class="btn-sm" data-days="365">Year</button></span>
+      </div>
+      <div class="chart-box" style="height:280px"><canvas id="daily-chart"></canvas></div>
+      <details><summary>Table</summary><div id="daily-table" style="margin-top:.6rem"></div></details>
+    </div>
+
+    <div class="card">
+      <div class="section-title">Panels <span id="panels-sub" style="text-transform:none;letter-spacing:0;font-weight:400"></span></div>
+      <div id="panels"></div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">Gateway</div>
+      <div id="gateway"></div>
+      <details><summary>Change login or token</summary><div id="setup-slot"></div></details>
+    </div>
+  </div>
+
+<script>
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const C = { prod: css('--prod'), cons: css('--cons'), grid: css('--grid') };
+const kw = w => w == null ? '—' : (w / 1000).toFixed(2) + ' kW';
+const kwh = v => v == null ? '—' : v.toFixed(1) + ' kWh';
+const ymd = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const fmtDay = d => new Date(d + 'T12:00:00').toLocaleDateString(undefined, {weekday: 'short', month: 'short', day: 'numeric'});
+const ago = ts => { const m = Math.round((Date.now() - new Date(ts)) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m/60)} hr ago` : `${Math.round(m/1440)} days ago`; };
+const errors = new Map();
+function setError(key, msg) {
+  if (msg) errors.set(key, msg); else errors.delete(key);
+  const b = document.getElementById('error-bar');
+  b.textContent = [...errors.values()].join(' · ');
+  b.style.display = errors.size ? '' : 'none';
+}
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+  return data;
+}
+
+let status = null;
+let hasCons = false;
+let day = ymd(new Date());
+let dailyDays = 30;
+let dayChart = null, dailyChart = null;
+
+Chart.defaults.font.family = 'system-ui, sans-serif';
+Chart.defaults.color = '#4a5d72';
+const gridColor = '#eef2f6';
+
+function tile(label, val, sub, color) {
+  const sw = color ? `<span class="swatch" style="background:${color}"></span>` : '';
+  return `<div class="tile"><div class="lbl">${sw}${label}</div><div class="val">${val}</div><div class="sub">${sub || ''}</div></div>`;
+}
+
+function renderTiles(st) {
+  const l = st.latest, t = st.today || {};
+  hasCons = !!(l && l.consumption_w != null);
+  let html = tile('Producing', l ? kw(l.production_w) : '—', `${kwh(t.production_kwh)} today` + (t.peak_w ? ` · peak ${kw(t.peak_w)}` : ''), C.prod);
+  if (hasCons) {
+    html += tile('Using', kw(l.consumption_w), `${kwh(t.consumption_kwh)} today`, C.cons);
+    const n = l.net_w;
+    const gridVal = n == null ? '—' : n < 0 ? `${kw(-n)}` : kw(n);
+    const gridLbl = n == null ? 'Grid' : n < 0 ? 'Exporting' : 'Importing';
+    html += tile(gridLbl, gridVal, `${kwh(t.export_kwh)} out · ${kwh(t.import_kwh)} in today`, C.grid);
+    if (t.consumption_kwh) {
+      const self = t.production_kwh != null && t.export_kwh != null ? Math.max(0, t.production_kwh - t.export_kwh) : null;
+      if (self != null) html += tile('Solar share today', Math.round(100 * self / t.consumption_kwh) + '%', 'of what the house used came from the panels');
+    }
+  }
+  document.getElementById('tiles').innerHTML = html;
+}
+
+function renderGateway(st) {
+  const exp = st.token_expires ? new Date(st.token_expires * 1000) : null;
+  const days = exp ? Math.round((exp - Date.now()) / 86400000) : null;
+  const renew = st.auto_renew ? `renewed automatically with ${esc(st.email)}` : '<span class="warn">pasted token, not renewed automatically</span>';
+  const poll = st.last_error ? `<span class="bad">&#9888; Last poll failed ${ago(st.last_attempt)}: ${esc(st.last_error)}</span>`
+             : st.last_ok ? `<span class="ok">Last read ${ago(st.last_ok)}</span>` : '<span class="warn">Not polled yet — the monitor reads it every minute</span>';
+  document.getElementById('gateway').innerHTML = `<table><tbody>
+    <tr><td>Address</td><td>${esc(st.host)}</td></tr>
+    <tr><td>Serial</td><td>${esc(st.serial)}</td></tr>
+    <tr><td>Status</td><td>${poll}</td></tr>
+    <tr><td>Token</td><td>${exp ? `expires ${exp.toLocaleDateString()} (${days} days)` : 'unknown expiry'} · ${renew}</td></tr>
+    <tr><td>Recording since</td><td>${st.first_reading ? new Date(st.first_reading).toLocaleString() : '—'}</td></tr>
+  </tbody></table>`;
+  if (st.last_error) setError('poll', 'Solar poll failed: ' + st.last_error); else setError('poll', null);
+}
+
+async function loadStatus() {
+  try {
+    status = await api('/api/solar/status');
+    setError('status', null);
+  } catch (e) { setError('status', 'Couldn’t load solar status: ' + e.message); return false; }
+  if (!status.configured) {
+    document.getElementById('setup-card').style.display = '';
+    document.getElementById('main').style.display = 'none';
+    return false;
+  }
+  document.getElementById('setup-card').style.display = 'none';
+  document.getElementById('main').style.display = '';
+  renderTiles(status); renderGateway(status);
+  return true;
+}
+
+const tooltipKw = { callbacks: { label: c => `${c.dataset.label}: ${c.parsed.y == null ? '—' : c.parsed.y.toFixed(2) + ' kW'}` } };
+
+async function loadDay() {
+  document.getElementById('day-pick').value = day;
+  document.getElementById('day-next').disabled = day >= ymd(new Date());
+  let data;
+  try { data = await api('/api/solar/day?date=' + day); setError('day', null); }
+  catch (e) { setError('day', 'Couldn’t load the day’s readings: ' + e.message); return; }
+  const rs = data.readings;
+  const pts = k => rs.map(r => ({x: new Date(r.ts), y: r[k] == null ? null : r[k] / 1000}));
+  const cons = rs.some(r => r.consumption_w != null), net = rs.some(r => r.net_w != null);
+  const ds = [{label: 'Solar production', data: pts('production_w'), borderColor: C.prod, backgroundColor: C.prod + '33', fill: 'origin'}];
+  if (cons) ds.push({label: 'House usage', data: pts('consumption_w'), borderColor: C.cons, backgroundColor: C.cons});
+  if (net) ds.push({label: 'Grid (+ import / − export)', data: pts('net_w'), borderColor: C.grid, backgroundColor: C.grid, borderDash: [5, 3]});
+  for (const d of ds) Object.assign(d, {borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.2, spanGaps: 10 * 60 * 1000});
+  const start = new Date(day + 'T00:00:00'), end = new Date(start); end.setDate(end.getDate() + 1);
+  document.getElementById('day-note').textContent = rs.length ? `${rs.length} readings, one a minute.` : 'No readings this day.';
+  if (dayChart) dayChart.destroy();
+  dayChart = new Chart(document.getElementById('day-chart'), {
+    type: 'line', data: {datasets: ds},
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: {mode: 'index', intersect: false},
+      plugins: {legend: {display: ds.length > 1, position: 'top', align: 'start', labels: {boxWidth: 12, boxHeight: 12}}, tooltip: tooltipKw},
+      scales: {
+        x: {type: 'time', min: start, max: end, time: {unit: 'hour', displayFormats: {hour: 'ha'}, tooltipFormat: 'h:mm a'}, grid: {color: gridColor}},
+        y: {title: {display: true, text: 'kW'}, grid: {color: gridColor}},
+      },
+    },
+  });
+}
+
+async function loadDaily() {
+  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', +b.dataset.days === dailyDays));
+  let data;
+  try { data = await api('/api/solar/daily?days=' + dailyDays); setError('daily', null); }
+  catch (e) { setError('daily', 'Couldn’t load daily totals: ' + e.message); return; }
+  const byDay = Object.fromEntries(data.days.map(d => [d.day, d]));
+  // every day in range, so days with no readings show as gaps
+  const days = [];
+  for (let d = new Date(data.start + 'T12:00:00'); ymd(d) <= data.end; d.setDate(d.getDate() + 1)) days.push(ymd(d));
+  const first = data.days.length ? data.days[0].day : data.end;
+  const shown = days.filter(d => d >= first);
+  const val = (d, k) => byDay[d] ? byDay[d][k] : null;
+  const cons = data.days.some(d => d.consumption_kwh != null);
+  const ds = [{label: 'Produced', data: shown.map(d => val(d, 'production_kwh')), backgroundColor: C.prod}];
+  if (cons) ds.push({label: 'Used', data: shown.map(d => val(d, 'consumption_kwh')), backgroundColor: C.cons});
+  for (const d of ds) Object.assign(d, {borderRadius: {topLeft: 4, topRight: 4}, borderSkipped: 'bottom', maxBarThickness: 28, borderColor: '#fff', borderWidth: {left: 1, right: 1}});
+  if (dailyChart) dailyChart.destroy();
+  dailyChart = new Chart(document.getElementById('daily-chart'), {
+    type: 'bar', data: {labels: shown.map(fmtDay), datasets: ds},
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: {mode: 'index', intersect: false},
+      onClick: (e, els) => { if (els.length) { day = shown[els[0].index]; loadDay(); document.getElementById('day-chart').scrollIntoView({behavior: 'smooth', block: 'center'}); } },
+      plugins: {legend: {display: ds.length > 1, position: 'top', align: 'start', labels: {boxWidth: 12, boxHeight: 12}},
+                tooltip: {callbacks: {label: c => `${c.dataset.label}: ${c.parsed.y == null ? '—' : c.parsed.y.toFixed(1) + ' kWh'}`,
+                                      footer: () => 'Click to see that day'}}},
+      scales: {x: {grid: {display: false}}, y: {title: {display: true, text: 'kWh'}, grid: {color: gridColor}, beginAtZero: true}},
+    },
+  });
+  const rows = data.days.slice().reverse();
+  document.getElementById('daily-table').innerHTML = rows.length ? `<table><thead><tr><th>Day</th><th class="num">Produced</th>
+    ${cons ? '<th class="num">Used</th><th class="num">Exported</th><th class="num">Imported</th>' : ''}<th class="num">Peak</th></tr></thead><tbody>` +
+    rows.map(d => `<tr><td>${fmtDay(d.day)}</td><td class="num">${kwh(d.production_kwh)}</td>
+      ${cons ? `<td class="num">${kwh(d.consumption_kwh)}</td><td class="num">${kwh(d.export_kwh)}</td><td class="num">${kwh(d.import_kwh)}</td>` : ''}
+      <td class="num">${kw(d.peak_w)}</td></tr>`).join('') + '</tbody></table>' : '<div class="muted">No readings yet.</div>';
+}
+
+async function loadPanels() {
+  let data;
+  try { data = await api('/api/solar/inverters'); setError('panels', null); }
+  catch (e) { setError('panels', 'Couldn’t load panels: ' + e.message); return; }
+  const inv = data.inverters, el = document.getElementById('panels');
+  if (!inv.length) { el.innerHTML = '<div class="muted">No microinverter reports yet (they’re read every 5 minutes).</div>'; return; }
+  const max = Math.max(...inv.map(i => i.max_watts || 0), 1);
+  const total = inv.reduce((s, i) => s + (i.watts || 0), 0);
+  const latest = inv.reduce((m, i) => i.report_ts > m ? i.report_ts : m, '');
+  document.getElementById('panels-sub').textContent = `· ${inv.length} microinverters · ${total} W · reported ${ago(latest)}`;
+  el.innerHTML = '<div class="panels">' + inv.map(i => `<div class="panel" title="Serial ${esc(i.serial)} · reported ${new Date(i.report_ts).toLocaleString()} · max ever ${i.max_watts} W">
+    <div class="w">${i.watts ?? '—'} W</div><div>…${esc(String(i.serial).slice(-4))} · peak today ${i.peak_today_w ?? '—'} W</div>
+    <div class="bar"><div style="width:${Math.max(0, Math.min(100, 100 * (i.watts || 0) / max))}%"></div></div></div>`).join('') + '</div>';
+}
+
+async function submitSetup(body, msgEl, btn) {
+  if (btn) btn.disabled = true;
+  msgEl.textContent = 'Connecting…'; msgEl.className = '';
+  try {
+    const r = await api('/api/solar/setup', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    msgEl.textContent = `Connected to gateway ${r.serial}: producing ${kw(r.reading.production_w)}. Readings start within a minute.`; msgEl.className = 'ok';
+    document.getElementById('s-password').value = '';
+    await refresh();
+  } catch (e) {
+    msgEl.textContent = 'Couldn’t connect: ' + e.message; msgEl.className = 'bad';
+  } finally { if (btn) btn.disabled = false; }
+}
+document.getElementById('setup-form').addEventListener('submit', e => {
+  e.preventDefault();
+  submitSetup({host: document.getElementById('s-host').value, email: document.getElementById('s-email').value,
+               password: document.getElementById('s-password').value}, document.getElementById('setup-msg'), document.getElementById('s-submit'));
+});
+document.getElementById('token-form').addEventListener('submit', e => {
+  e.preventDefault();
+  submitSetup({host: document.getElementById('s-host').value, token: document.getElementById('t-token').value}, document.getElementById('setup-msg'));
+});
+
+document.getElementById('day-prev').onclick = () => { const d = new Date(day + 'T12:00:00'); d.setDate(d.getDate() - 1); day = ymd(d); loadDay(); };
+document.getElementById('day-next').onclick = () => { const d = new Date(day + 'T12:00:00'); d.setDate(d.getDate() + 1); day = ymd(d); loadDay(); };
+document.getElementById('day-today').onclick = () => { day = ymd(new Date()); loadDay(); };
+document.getElementById('day-pick').onchange = e => { if (e.target.value) { day = e.target.value; loadDay(); } };
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => { dailyDays = +b.dataset.days; loadDaily(); });
+
+let movedSetup = false;
+async function refresh() {
+  const ok = await loadStatus();
+  if (!ok) return;
+  if (!movedSetup) {  // the setup form lives under "Change login or token" once connected
+    const card = document.getElementById('setup-card');
+    document.getElementById('setup-slot').append(...[...card.children].filter(c => !c.classList.contains('section-title')));
+    if (status.email) document.getElementById('s-email').value = status.email;
+    document.getElementById('s-host').value = status.host;
+    movedSetup = true;
+  }
+  const today = ymd(new Date());
+  await Promise.all([day === today ? loadDay() : null, loadDaily(), loadPanels()]);
+}
+refresh();
+setInterval(refresh, 60 * 1000);
 </script>
 </body>
 </html>

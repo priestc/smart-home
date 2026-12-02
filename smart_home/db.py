@@ -336,6 +336,38 @@ def open_db(path: str) -> sqlite3.Connection:
             created_at  TEXT NOT NULL
         )
     """)
+    # Enphase solar (see enphase.py): one row a minute from the gateway.
+    # *_wh are the meters' lifetime counters; net_w > 0 is importing from the grid.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS solar_readings (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts               TEXT NOT NULL,
+            production_w     REAL,
+            consumption_w    REAL,
+            net_w            REAL,
+            production_wh    REAL,
+            consumption_wh   REAL,
+            inverters_active INTEGER
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS solar_readings_ts ON solar_readings (ts)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS solar_inverter_readings (
+            serial    TEXT NOT NULL,
+            report_ts TEXT NOT NULL,
+            watts     REAL,
+            max_watts REAL,
+            PRIMARY KEY (serial, report_ts)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS solar_status (
+            id           INTEGER PRIMARY KEY CHECK (id = 1),
+            last_attempt TEXT,
+            last_ok      TEXT,
+            last_error   TEXT
+        )
+    """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS softener_level_reminders (
             id      INTEGER PRIMARY KEY AUTOINCREMENT,

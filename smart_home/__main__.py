@@ -2301,6 +2301,37 @@ def monitor(duration, verbose, db, no_db):
                     click.echo(f"[{ts}] Softener salt reminder check failed: {e}")
             await asyncio.sleep(3510)
 
+    async def solar_loop():
+        """Every minute, read the Enphase gateway (once it's set up on /solar).
+        The config is re-read each time, so setting it up needs no restart."""
+        from smart_home import enphase as _enphase
+        n = 0
+        last_err = None
+        while True:
+            cfg = _enphase.load_config()
+            if cfg and cfg.get("token") and conn:
+                def _poll(with_inv):
+                    c = open_db(db)
+                    try:
+                        try:
+                            return _enphase.poll(c, cfg, with_inv)[0]
+                        except Exception as e:
+                            _enphase.record_error(c, str(e))
+                            raise
+                    finally:
+                        c.close()
+                try:
+                    await asyncio.to_thread(_poll, n % _enphase.INVERTER_EVERY == 0)
+                    if last_err:
+                        click.echo(f"[{datetime.datetime.now():%H:%M:%S}] Solar: polling again")
+                    last_err = None
+                    n += 1
+                except Exception as e:
+                    if str(e) != last_err:  # don't repeat the same failure every minute
+                        click.echo(f"[{datetime.datetime.now():%H:%M:%S}] Solar poll failed: {e}")
+                    last_err = str(e)
+            await asyncio.sleep(_enphase.POLL_SECONDS)
+
     async def gmail_bill_loop():
         """Every hour, read new bill emails from Gmail (if it's connected)."""
         from smart_home import gmail as _gmail
@@ -2851,7 +2882,7 @@ def monitor(duration, verbose, db, no_db):
 
     click.echo("Monitoring BLE devices... (Ctrl+C to stop)")
     try:
-        extra = [snapshot_loop(), check_events_loop(), process_stats_loop(), garage_door_loop(), db_size_loop(), gas_price_loop(), gmail_bill_loop(), softener_salt_loop(), email_archive_loop(), check_iphone_network(), check_iphone_bluetooth(), check_iphone_presence(), ble_watchdog_loop()]
+        extra = [snapshot_loop(), check_events_loop(), process_stats_loop(), garage_door_loop(), db_size_loop(), gas_price_loop(), gmail_bill_loop(), softener_salt_loop(), solar_loop(), email_archive_loop(), check_iphone_network(), check_iphone_bluetooth(), check_iphone_presence(), ble_watchdog_loop()]
         if cameras_cfg:
             extra.append(camera_watch_loop())
             extra.append(camera_vitals_loop())
