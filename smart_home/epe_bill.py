@@ -239,6 +239,15 @@ def parse_text(text: str) -> dict:
     out = {"items": items, "total": total}
     m = re.search(rf"Current Billing Charges\s+({_AMOUNT})", text)
     out["current_charges"] = _money(m[1]) if m else None
+    # A credit or fee on the account outside the charges (e.g. (7.83) on the
+    # September 2026 bill): it's part of what this bill cost, so it's added
+    # as a line and to amount
+    m = re.search(rf"Adjustments(?:/Misc Fees)?\s+({_AMOUNT})", text)
+    out["adjustments"] = _money(m[1]) if m else 0.0
+    if out["adjustments"]:
+        items.append({"description": "Adjustments", "quantity": None, "rate": None,
+                      "amount": out["adjustments"], "raw_text": f"Adjustments  {out['adjustments']:.2f}"})
+    out["amount"] = round((out["current_charges"] or total) + out["adjustments"], 2)
     m = re.search(rf"Billing Date\s*:?\s+({_DATE})", text, re.I)
     out["billing_date"] = _iso(m[1]) if m else None
     m = re.search(r"Start Date", text, re.I)

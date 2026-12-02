@@ -349,9 +349,9 @@ def _pdf_dir(conn: sqlite3.Connection) -> str:
 
 def read_bill_pdf(conn: sqlite3.Connection, rid: int) -> None:
     """Fetch the PDF linked from an El Paso Electric bill email, keep it, and
-    make its charges the bill's items; the printed current charges and kWh
-    replace what the model read from the email (which can give the account
-    balance, including an unpaid previous bill). A failure is recorded in
+    make its charges the bill's items; the printed current charges (plus any
+    adjustment) and kWh replace what the model read from the email (which can
+    give the account balance, including an unpaid previous bill). A failure is recorded in
     pdf_error and leaves the bill as the email had it."""
     row = conn.execute("SELECT email_id, utility, raw_json FROM receipts WHERE id=?", (rid,)).fetchone()
     try:
@@ -377,7 +377,7 @@ def read_bill_pdf(conn: sqlite3.Connection, rid: int) -> None:
                      (rid, pos, item["description"], item["amount"], row["utility"] or "Other", item["raw_text"]))
     raw = json.loads(row["raw_json"] or "{}")
     raw["pdf"] = bill
-    fields = {"pdf_path": path, "pdf_error": None, "total": bill["current_charges"] or bill["total"],
+    fields = {"pdf_path": path, "pdf_error": None, "total": bill["amount"],
               "raw_json": json.dumps(raw)}
     if bill["kwh_delivered"] is not None:
         fields.update(usage_amount=bill["kwh_delivered"], usage_unit="kWh")
