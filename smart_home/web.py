@@ -16531,6 +16531,12 @@ _PRODUCT_PAGE = r"""<!DOCTYPE html>
     .photo img { width: 100%; border-radius: 10px; display: block; background: #f0f4f8; }
     .no-photo { aspect-ratio: 4 / 3; border-radius: 10px; background: #eef2f6; display: flex; align-items: center; justify-content: center; color: #7a90a8; font-size: .85rem; text-align: center; padding: 1rem; }
     h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -.02em; margin-bottom: .2rem; }
+    .name-row { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; margin-bottom: .2rem; }
+    .name-row h1 { margin-bottom: 0; }
+    .name-row button { background: none; border: 1px solid #d0dce8; border-radius: 6px; padding: .2rem .6rem; font-size: .8rem; color: #4a6080; cursor: pointer; }
+    .name-row button.primary { background: #2e7dd4; border-color: #2e7dd4; color: #fff; }
+    .name-row button:disabled { opacity: .5; cursor: default; }
+    #name-input { font-size: 1.3rem; font-weight: 700; padding: .2rem .45rem; border: 1.5px solid #2e7dd4; border-radius: 6px; min-width: min(30rem, 100%); flex: 1; }
     .sub { color: #4a6080; font-size: .9rem; margin-bottom: .9rem; }
     .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .9rem; font-size: .9rem; }
     .facts dt { color: #7a90a8; }
@@ -16629,7 +16635,7 @@ function render(d) {
       : '<div class="no-photo">No picture yet. Products bought in the last two weeks without one are listed in the app\u2019s Products tab.</div>'}
       ${p.photo_id ? readBox(p) : ''}${gallery(d.photos, p.photo_id)}</div>
     <div>
-      <h1>${esc(p.name)}</h1>
+      <div class="name-row" id="name-row">${nameHTML(p)}</div>
       <div class="sub zone-row">${zoneSelect(p)}${categorySelect(p)}
         <span>${p.amazon_category ? esc(p.amazon_category.join(' \u203a ')) : '<span class="muted">No Amazon category yet</span>'}</span></div>
       ${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`
@@ -16679,6 +16685,50 @@ function render(d) {
         <th class="num">Quantity</th><th class="num">Price</th><th class="num">Unit price</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
         : '<div class="muted">No purchases on scanned receipts.</div>'}</div>`;
 }
+
+// The product's name, with Rename: renames it on every receipt line too
+let editingName = false;
+function nameHTML(p) {
+  if (!editingName) return `<h1>${esc(p.name)}</h1><button id="rename" title="Rename this product (and its lines on every receipt)">Rename</button>`;
+  return `<input id="name-input" value="${esc(p.name)}" aria-label="Product name">
+    <button class="primary" id="rename-save">Save</button><button id="rename-cancel">Cancel</button>`;
+}
+function showName() {
+  document.getElementById('name-row').innerHTML = nameHTML(DETAIL.product);
+  const input = document.getElementById('name-input');
+  if (input) { input.focus(); input.select(); }
+}
+async function saveName() {
+  const input = document.getElementById('name-input'), btn = document.getElementById('rename-save');
+  const name = input.value.trim();
+  if (!name) { showNetworkError('A product needs a name'); return; }
+  if (name === DETAIL.product.name) { editingName = false; showName(); return; }
+  btn.disabled = input.disabled = true;
+  try {
+    const r = await fetch(`/api/products/${PID}`, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+                                                  body: JSON.stringify({name})});
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    editingName = false;
+    await loadProduct();
+  } catch (err) {
+    showNetworkError('Could not rename the product: ' + err.message);
+    btn.disabled = input.disabled = false;
+  }
+}
+document.addEventListener('click', e => {
+  if (e.target.id === 'rename' || e.target.id === 'rename-cancel') {
+    editingName = e.target.id === 'rename';
+    showName();
+  } else if (e.target.id === 'rename-save') {
+    saveName();
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.target.id !== 'name-input') return;
+  if (e.key === 'Enter') saveName();
+  if (e.key === 'Escape') { editingName = false; showName(); }
+});
 
 // Every photo of the product other than the picture shown above it
 const KIND = {front: 'Label', nutrition: 'Nutrition Facts', net_weight: 'Net weight', other: 'Other'};
@@ -16810,7 +16860,7 @@ function loadProduct() {
     .then(d => {
       DETAIL = d;
       // Polling doesn't redraw over nutrition facts being edited
-      if (!editingNutrition) render(d);
+      if (!editingNutrition && !editingName) render(d);
       if ((d.product.photo && d.product.photo.info_status === 'reading') || d.photos.some(x => x.info_status === 'reading'))
         pollTimer = setTimeout(loadProduct, 3000);
     })
