@@ -39,6 +39,7 @@ import base64
 import datetime
 import json
 import os
+import re
 import sqlite3
 import threading
 
@@ -54,6 +55,18 @@ FRONT_SQL = "COALESCE(ph.kind, 'front') = 'front'"
 # Products bought within this many days that have no picture are listed for
 # photographing; older ones never get one unless they're bought again.
 RECENT_DAYS = 14
+# Lines that aren't a product to photograph: fees, deposits and shipping, and
+# restaurant meals (by their receipt category)
+NOT_PRODUCT_CATEGORIES = ("Fees & Deposits", "Dining Out")
+# Fuel pumped into a vehicle, as printed or named on an "Auto & Fuel" line
+# (which also holds car products like filters and wax, which are kept)
+_MOTOR_FUEL = re.compile(r"\b(gasoline|unleaded|unlead|unl|diesel|e85|e15)\b"
+                         r"|fuel purchase|\bpump\s*#?\d|\d\.\d+\s*gal(lons?)?\b", re.I)
+
+
+def is_motor_fuel(category: str | None, *texts: str | None) -> bool:
+    """Whether a receipt line is fuel pumped into a vehicle."""
+    return category == "Auto & Fuel" and any(t and _MOTOR_FUEL.search(t) for t in texts)
 
 # What's read off the package. These are also the fields of info_json, which
 # can be edited before "Use" copies name, quantity and unit to the product.
@@ -593,21 +606,23 @@ def needing_photos(conn: sqlite3.Connection, days: int = RECENT_DAYS) -> list[di
     they were last bought on and the photos of other kinds they already have.
     Savings/coupon lines (not a positive price) aren't products. Older
     products without a picture aren't listed: they get one only when they're
-    bought again."""
+    bought again. Lines that aren't products aren't listed either: fees and
+    deposits, restaurant meals (NOT_PRODUCT_CATEGORIES) and vehicle fuel."""
     since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
     day = "COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10))"
     rows = conn.execute(f"""
-        SELECT p.id, p.name, p.zone, i.raw_text, i.receipt_id, r.merchant, {day} AS day, r.uploaded_at
+        SELECT p.id, p.name, p.zone, i.raw_text, i.receipt_id, r.merchant, {day} AS day, i.category, i.description
         FROM receipt_items i
         JOIN receipts r ON r.id = i.receipt_id
         JOIN products p ON p.id = i.product_id
         WHERE r.kind = 'receipt' AND r.status = 'done' AND i.total_price > 0 AND {day} >= ?
+          AND i.category NOT IN ({", ".join("?" * len(NOT_PRODUCT_CATEGORIES))})
           AND NOT EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND {FRONT_SQL})
         ORDER BY {day} DESC, r.uploaded_at DESC, i.position
-    """, (since,)).fetchall()
+    """, (since, *NOT_PRODUCT_CATEGORIES)).fetchall()
     out, seen = [], set()
-    for pid, name, zone, raw, rid, merchant, d, _ in rows:
-        if pid in seen:
+    for pid, name, zone, raw, rid, merchant, d, category, desc in rows:
+        if pid in seen or is_motor_fuel(category, raw, desc, name):
             continue
         seen.add(pid)
         kinds = [k for (k,) in conn.execute(
