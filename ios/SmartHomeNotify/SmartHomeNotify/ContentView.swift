@@ -2,37 +2,54 @@ import SwiftUI
 import UIKit
 import WidgetKit
 import Darwin
+import Combine
 
 private let appGroupDefaults = UserDefaults(suiteName: "group.io.github.priestc.SmartHomeNotify")!
+
+enum AppTab: Hashable { case garage, gas, receipts, products, settings }
+
+/// Which tab is showing, so one tab can send you to another (a read receipt's
+/// "Photograph" opens Products).
+@MainActor
+final class AppRouter: ObservableObject {
+    @Published var tab: AppTab = .garage
+}
 
 struct ContentView: View {
     /// One uploader for product photos, used by both the Receipts and Products tabs
     @StateObject private var productPhotos = ProductPhotosStore()
+    @StateObject private var router = AppRouter()
 
     var body: some View {
-        TabView {
+        TabView(selection: $router.tab) {
             GarageDoorsView()
                 .tabItem {
                     Label("Garage Doors", systemImage: "door.garage.closed")
                 }
+                .tag(AppTab.garage)
             GasPricesView()
                 .tabItem {
                     Label("Gas", systemImage: "fuelpump")
                 }
+                .tag(AppTab.gas)
             ReceiptsView()
                 .tabItem {
                     Label("Receipts", systemImage: "receipt")
                 }
+                .tag(AppTab.receipts)
             ProductPhotosView()
                 .tabItem {
                     Label("Products", systemImage: "cart")
                 }
+                .tag(AppTab.products)
             SettingsView()
                 .tabItem {
                     Label("Settings", systemImage: "gear")
                 }
+                .tag(AppTab.settings)
         }
         .environmentObject(productPhotos)
+        .environmentObject(router)
     }
 }
 

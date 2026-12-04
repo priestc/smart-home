@@ -705,6 +705,45 @@ def open_db(path: str) -> sqlite3.Connection:
             conn.commit()
         except sqlite3.OperationalError:
             pass  # column already exists
+    # A product has several photos, each of one part of the package (kind):
+    # 'front' (the label; the newest is the product's picture), 'nutrition'
+    # (the Nutrition Facts panel), 'net_weight' (where the size is printed) or
+    # 'other'. Photos from before kinds existed are NULL, treated as 'front'.
+    try:
+        conn.execute("ALTER TABLE product_photos ADD COLUMN kind TEXT")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    # A product's Nutrition Facts, per serving, read from its newest nutrition
+    # photo (photo_id; how that reading went is on the photo) and editable on
+    # its page (edited_at). See product_photos.NUTRITION_FIELDS.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS product_nutrition (
+            product_id             INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+            photo_id               INTEGER,
+            updated_at             TEXT NOT NULL,
+            edited_at              TEXT,
+            serving_size_text      TEXT,
+            serving_size_g         REAL,
+            servings_per_container REAL,
+            calories               REAL,
+            total_fat_g            REAL,
+            saturated_fat_g        REAL,
+            trans_fat_g            REAL,
+            cholesterol_mg         REAL,
+            sodium_mg              REAL,
+            total_carbohydrate_g   REAL,
+            dietary_fiber_g        REAL,
+            total_sugars_g         REAL,
+            added_sugars_g         REAL,
+            protein_g              REAL,
+            vitamin_d_mcg          REAL,
+            calcium_mg             REAL,
+            iron_mg                REAL,
+            potassium_mg           REAL,
+            notes                  TEXT
+        )
+    """)
     _migrate_known_items_to_products(conn)
     conn.commit()
     return conn
@@ -772,6 +811,7 @@ def prune_products(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM products WHERE id NOT IN (SELECT product_id FROM receipt_items WHERE product_id IS NOT NULL) "
                  "AND id NOT IN (SELECT product_id FROM product_keys) "
                  "AND id NOT IN (SELECT product_id FROM product_photos WHERE product_id IS NOT NULL)")
+    conn.execute("DELETE FROM product_nutrition WHERE product_id NOT IN (SELECT id FROM products)")
 
 
 def upsert_ble_rssi(conn: sqlite3.Connection, label: str, address: str | None, rssi: int) -> None:

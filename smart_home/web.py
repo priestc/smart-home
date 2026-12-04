@@ -13472,7 +13472,7 @@ def api_receipt_detail(rid):
             "p.amazon_category, p.category_id, "
             "p.unit AS default_unit, p.subcategory_id, "
             "(SELECT COUNT(*) FROM receipt_items i2 WHERE i2.product_id = i.product_id) AS product_lines, "
-            "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = i.product_id) AS photo_id "
+            "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = i.product_id AND COALESCE(ph.kind, 'front') = 'front') AS photo_id "
             "FROM receipt_items i LEFT JOIN products p ON p.id = i.product_id "
             "WHERE i.receipt_id=? ORDER BY i.position", (rid,)
         ).fetchall()]
@@ -13826,17 +13826,20 @@ def api_receipt_item_set_product(item_id):
             moved = conn.execute("UPDATE receipt_items SET product_id=?, description=? WHERE id=?",
                                  (pid, name, item_id)).rowcount
         old = item['product_id']
-        # A product merged away entirely takes its picture along, unless the product
-        # it merged into already has one: then its photos are left without a product
-        # (to reassign on the Product Photos page) rather than covering that picture.
+        # A product merged away entirely takes its photos (and nutrition facts)
+        # along, except its pictures (front photos) when the product it merged
+        # into already has one: those are left without a product (to reassign
+        # on the Product Photos page) rather than covering that picture.
         if old is not None and old != pid and not conn.execute(
                 "SELECT 1 FROM receipt_items WHERE product_id=? UNION SELECT 1 FROM product_keys WHERE product_id=?",
                 (old, old)).fetchone():
-            if not conn.execute("SELECT 1 FROM product_photos WHERE product_id=?", (pid,)).fetchone():
-                conn.execute("UPDATE product_photos SET product_id=? WHERE id = "
-                             "(SELECT MAX(id) FROM product_photos WHERE product_id=?)", (pid, old))
-            conn.execute("UPDATE product_photos SET product_id=NULL, match_source=NULL, status='unmatched' "
-                         "WHERE product_id=?", (old,))
+            front = "COALESCE(kind, 'front') = 'front'"
+            if conn.execute(f"SELECT 1 FROM product_photos WHERE product_id=? AND {front}", (pid,)).fetchone():
+                conn.execute("UPDATE product_photos SET product_id=NULL, match_source=NULL, status='unmatched' "
+                             f"WHERE product_id=? AND {front}", (old,))
+            conn.execute("UPDATE product_photos SET product_id=? WHERE product_id=?", (pid, old))
+            conn.execute("UPDATE OR IGNORE product_nutrition SET product_id=? WHERE product_id=?", (pid, old))
+            conn.execute("DELETE FROM product_nutrition WHERE product_id=?", (old,))
         prune_products(conn)
     return jsonify({'ok': True, 'product_id': pid, 'moved': moved})
 
@@ -13851,7 +13854,9 @@ def api_products():
             SELECT p.id, p.name, p.quantity, p.unit, p.count AS package_count, p.storage, p.subcategory_id, p.zone, p.amazon_category, p.category_id, COUNT(i.id) AS times_bought, MAX({day}) AS last_bought,
                    (SELECT i4.category FROM receipt_items i4 WHERE i4.product_id = p.id
                     GROUP BY i4.category ORDER BY COUNT(*) DESC, MAX(i4.id) DESC LIMIT 1) AS category,
-                   (SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id) AS photo_id,
+                   (SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id AND COALESCE(ph.kind, 'front') = 'front') AS photo_id,
+                   (SELECT COUNT(*) FROM product_photos ph WHERE ph.product_id = p.id) AS n_photos,
+                   EXISTS (SELECT 1 FROM product_nutrition n WHERE n.product_id = p.id) AS has_nutrition,
                    (SELECT ROUND(i2.total_price / CASE WHEN i2.unit = 'ea' AND i2.quantity > 0 THEN i2.quantity ELSE 1 END, 2) FROM receipt_items i2 WHERE i2.product_id = p.id
                     ORDER BY i2.id DESC LIMIT 1) AS last_price,
                    GROUP_CONCAT(DISTINCT r.merchant) AS merchants,
@@ -15189,7 +15194,8 @@ _PHOTO_COLS = ("ph.id, ph.uploaded_at, ph.status, ph.receipt_id, ph.info_json, p
                "ph.model_product_id, ph.model_seen, ph.model_notes, p.name AS product_name, "
                "mp.name AS model_product_name, "
                # The photo its product shows (its newest); another id means this one is hidden
-               "(SELECT MAX(ph2.id) FROM product_photos ph2 WHERE ph2.product_id = ph.product_id) AS product_photo_id")
+               "(SELECT MAX(ph2.id) FROM product_photos ph2 WHERE ph2.product_id = ph.product_id "
+               "AND COALESCE(ph2.kind, 'front') = 'front') AS product_photo_id, ph.kind")
 _PHOTO_FROM = ("FROM product_photos ph LEFT JOIN products p ON p.id = ph.product_id "
                "LEFT JOIN products mp ON mp.id = ph.model_product_id")
 
@@ -15224,19 +15230,25 @@ def api_product_photo_upload():
     if len(image) > 20 * 1024 * 1024:
         return jsonify({'error': 'Image is larger than 20 MB'}), 413
     media_type = (request.content_type or '').split(';')[0].strip().lower()
-    # ?product_id=&receipt_id= : the photo was taken when the app asked for that
-    # item after scanning its receipt, so it's that product; no model needed
+    # ?product_id=&receipt_id= : the photo was taken in the app for that item
+    # (bought on that receipt), so it's that product; no model needed.
+    # &kind= : which part of the package it shows (product_photos.KINDS).
     try:
         product_id = int(request.args['product_id']) if request.args.get('product_id') else None
         receipt_id = int(request.args['receipt_id']) if request.args.get('receipt_id') else None
     except ValueError:
         return jsonify({'error': 'product_id and receipt_id must be numbers'}), 400
+    kind = request.args.get('kind') or None
+    if kind is not None and kind not in _photos.KINDS:
+        return jsonify({'error': f'kind must be one of: {", ".join(_photos.KINDS)}'}), 400
+    if kind is not None and product_id is None:
+        return jsonify({'error': 'A photo with a kind needs the product_id it was taken for'}), 400
     if product_id is not None:
         with _conn() as conn:
             if conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone() is None:
                 return jsonify({'error': f'Product {product_id} not found'}), 404
     try:
-        photo_id = _photos.save_upload(_db_path, image, media_type)
+        photo_id = _photos.save_upload(_db_path, image, media_type, kind)
         if product_id is not None:
             _photos.assign_taken_for(_db_path, photo_id, product_id, receipt_id)
         else:
@@ -15298,17 +15310,20 @@ def api_product_photo_set_product(photo_id):
         return jsonify({'error': 'product_id must be a number or null'}), 400
     swap = data.get('swap') is True
     with _conn() as conn:
-        row = conn.execute("SELECT product_id FROM product_photos WHERE id=?", (photo_id,)).fetchone()
+        row = conn.execute("SELECT product_id, kind FROM product_photos WHERE id=?", (photo_id,)).fetchone()
         if row is None:
             return jsonify({'error': 'Photo not found'}), 404
         old = row['product_id']
+        is_front = (row['kind'] or 'front') == 'front'
         others: list[int] = []
         if pid is not None:
             prod = conn.execute("SELECT name FROM products WHERE id=?", (pid,)).fetchone()
             if prod is None:
                 return jsonify({'error': 'Product not found'}), 404
+            # Only a picture (front photo) can cover another; a product has any number of the other kinds
             others = [r[0] for r in conn.execute(
-                "SELECT id FROM product_photos WHERE product_id=? AND id != ? ORDER BY id DESC", (pid, photo_id))]
+                "SELECT id FROM product_photos WHERE product_id=? AND id != ? AND COALESCE(kind, 'front') = 'front' "
+                "ORDER BY id DESC", (pid, photo_id))] if is_front else []
             if others and not swap:
                 return jsonify({
                     'error': f'{prod["name"]} already has a picture (photo #{others[0]}). '
@@ -15321,7 +15336,8 @@ def api_product_photo_set_product(photo_id):
             # The swap: the product's newest other photo goes to this photo's old
             # product, if that product now has no picture; any others are unassigned.
             dest = old if old is not None and old != pid and not conn.execute(
-                "SELECT 1 FROM product_photos WHERE product_id=?", (old,)).fetchone() else None
+                "SELECT 1 FROM product_photos WHERE product_id=? AND COALESCE(kind, 'front') = 'front'",
+                (old,)).fetchone() else None
             if dest is not None:
                 conn.execute("UPDATE product_photos SET product_id=?, match_source='manual', status='matched', "
                              "error=NULL WHERE id=?", (dest, others[0]))
@@ -15397,35 +15413,33 @@ def api_product_photo_use(photo_id):
     """Save any edited info fields in the body, then copy the photo's name,
     quantity and unit (net weight), count (pieces per package) and storage
     (frozen/refrigerated/shelf) to its product.
-    A field left empty doesn't change the product."""
+    A field left empty doesn't change the product. A nutrition photo's
+    reading becomes its product's nutrition facts instead."""
+    from smart_home import product_photos as _photos
     with _conn() as conn:
+        ph = conn.execute("SELECT product_id, kind, info_json, model_notes FROM product_photos WHERE id=?",
+                          (photo_id,)).fetchone()
+        if ph is None:
+            return jsonify({'error': 'Photo not found'}), 404
+        pid = ph['product_id']
+        if pid is None:
+            return jsonify({'error': 'This photo has no product yet; assign it to one first'}), 409
+        if ph['kind'] == 'nutrition':
+            if not ph['info_json']:
+                return jsonify({'error': 'This nutrition photo hasn\'t been read yet'}), 409
+            _photos.save_nutrition(conn, pid, json.loads(ph['info_json']), photo_id=photo_id, notes=ph['model_notes'])
+            conn.execute("UPDATE product_photos SET info_used_at=? WHERE id=?",
+                         (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), photo_id))
+            row = conn.execute(f"SELECT {_PHOTO_COLS} {_PHOTO_FROM} WHERE ph.id=?", (photo_id,)).fetchone()
+            return jsonify({'ok': True, 'renamed': 0, 'changed': ['nutrition'], 'photo': _photo_json(row)})
         info, err = _save_photo_info(conn, photo_id, request.get_json(silent=True) or {})
         if err:
             return err
-        pid = conn.execute("SELECT product_id FROM product_photos WHERE id=?", (photo_id,)).fetchone()[0]
-        if pid is None:
-            return jsonify({'error': 'This photo has no product yet; assign it to one first'}), 409
-        renamed, changed = 0, []
-        if info.get('name'):
-            renamed = _rename_product(conn, pid, info['name'])
-            changed.append('name')
-        if info.get('quantity') is not None:
-            qty, qerr = _quantity_fields({'quantity': info['quantity'], 'unit': info.get('unit')})
-            if qerr:
-                conn.rollback()
-                return jsonify({'error': qerr}), 400
-            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            conn.execute("UPDATE products SET quantity=?, unit=?, updated_at=? WHERE id=?",
-                         (qty['quantity'], qty['unit'], now, pid))
-            changed.append('quantity')
-        if info.get('count') is not None:
-            conn.execute("UPDATE products SET count=?, updated_at=? WHERE id=?",
-                         (info['count'], datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), pid))
-            changed.append('count')
-        if info.get('storage'):
-            conn.execute("UPDATE products SET storage=?, updated_at=? WHERE id=?",
-                         (info['storage'], datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), pid))
-            changed.append('storage')
+        if info.get('quantity') is not None and info.get('unit') not in _receipts_units():
+            return jsonify({'error': 'Give the net weight a unit'}), 400
+        changed = _photos.apply_info(conn, pid, info)
+        renamed = conn.execute("SELECT COUNT(*) FROM receipt_items WHERE product_id=?", (pid,)).fetchone()[0] \
+            if 'name' in changed else 0
         if not changed:
             conn.rollback()
             return jsonify({'error': 'Nothing to copy: give it a name, a net weight or a count'}), 400
@@ -15451,11 +15465,66 @@ def api_product_photo_delete(photo_id):
     return jsonify({'ok': True})
 
 
+def _receipts_units() -> list[str]:
+    from smart_home import receipts as _receipts
+    return _receipts.UNITS
+
+
+@app.get("/api/products/needing-photos")
+def api_products_needing_photos():
+    """Products bought recently (?days=, default product_photos.RECENT_DAYS)
+    that have no picture yet: the app's list of items to photograph. Older
+    ones without a picture aren't listed; they come back when bought again."""
+    from smart_home import product_photos as _photos
+    try:
+        days = int(request.args.get('days', _photos.RECENT_DAYS))
+    except ValueError:
+        return jsonify({'error': 'days must be a whole number'}), 400
+    with _conn() as conn:
+        items = _photos.needing_photos(conn, days)
+    return jsonify({'days': days, 'items': items})
+
+
+def _nutrition_json(conn, pid: int) -> dict | None:
+    row = conn.execute("SELECT * FROM product_nutrition WHERE product_id=?", (pid,)).fetchone()
+    return dict(row) if row else None
+
+
+@app.get("/api/products/<int:pid>/nutrition")
+def api_product_nutrition(pid):
+    """A product's nutrition facts per serving (null if it has none), and the
+    fields in order with their labels and units."""
+    from smart_home import product_photos as _photos
+    with _conn() as conn:
+        if conn.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone() is None:
+            return jsonify({'error': 'Product not found'}), 404
+        return jsonify({'nutrition': _nutrition_json(conn, pid),
+                        'fields': [{'key': k, 'label': l, 'unit': u} for k, l, u in _photos.NUTRITION_FIELDS]})
+
+
+@app.patch("/api/products/<int:pid>/nutrition")
+def api_product_nutrition_update(pid):
+    """Correct a product's nutrition facts: any of product_photos.NUTRITION_FIELDS
+    (null or "" clears one). Creates them if the product has none yet."""
+    from smart_home import product_photos as _photos
+    fields, err = _photos.clean_nutrition(request.get_json(silent=True) or {})
+    if err:
+        return jsonify({'error': err}), 400
+    if not fields:
+        return jsonify({'error': 'Nothing to update'}), 400
+    with _conn() as conn:
+        if conn.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone() is None:
+            return jsonify({'error': 'Product not found'}), 404
+        _photos.save_nutrition(conn, pid, fields, edited=True)
+        return jsonify({'ok': True, 'nutrition': _nutrition_json(conn, pid)})
+
+
 @app.get("/api/products/<int:pid>/photo")
 def api_product_photo(pid):
     """A product's picture: its most recent photo."""
     with _conn() as conn:
         row = conn.execute("SELECT image_path, media_type FROM product_photos WHERE product_id=? "
+                           "AND COALESCE(kind, 'front') = 'front' "
                            "ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
     if row is None:
         return jsonify({'error': 'This product has no picture'}), 404
@@ -16492,6 +16561,22 @@ _PRODUCT_PAGE = r"""<!DOCTYPE html>
     .read-box button:disabled { opacity: .5; cursor: default; }
       .zone-row { display: flex; gap: .7rem; align-items: center; flex-wrap: wrap; }
     .zone-row select { font-size: .9rem; padding: .25rem .4rem; border: 1px solid #d0dce8; border-radius: 6px; }
+    .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(70px, 1fr)); gap: .45rem; margin-top: .6rem; }
+    .gallery a { display: block; text-decoration: none; }
+    .gallery img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; background: #f0f4f8; display: block; }
+    .gallery span { display: block; font-size: .68rem; color: #7a90a8; text-align: center; margin-top: .15rem; }
+    .nf { border: 2px solid #1a2535; padding: .5rem .7rem; max-width: 26rem; font-size: .88rem; }
+    .nf .hd { font-size: 1.5rem; font-weight: 800; letter-spacing: -.01em; border-bottom: 1px solid #1a2535; padding-bottom: .1rem; }
+    .nf .serv { border-bottom: 8px solid #1a2535; padding: .2rem 0 .3rem; }
+    .nf table td { padding: .18rem 0; border-bottom: 1px solid #c9d3de; }
+    .nf table td.num { padding-left: .8rem; }
+    .nf tr.big td { font-size: 1.25rem; font-weight: 800; border-bottom: 4px solid #1a2535; }
+    .nf tr.sub td:first-child { padding-left: 1rem; }
+    .nf input { width: 6rem; font-size: .85rem; padding: .15rem .3rem; border: 1px solid #d0dce8; border-radius: 4px; text-align: right; }
+    .nf input.wide { width: 100%; text-align: left; }
+    .nf-actions { display: flex; gap: .5rem; align-items: center; margin-top: .7rem; flex-wrap: wrap; }
+    .nf-actions button { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .35rem .8rem; font-size: .82rem; cursor: pointer; }
+    .nf-actions button.primary { background: #2e7dd4; border-color: #2e7dd4; color: #fff; }
   </style>
 </head>
 <body>
@@ -16538,8 +16623,8 @@ function render(d) {
   const head = `<div class="card head">
     <div class="photo">${p.photo_id
       ? `<a href="/receipts/photos#photo-${p.photo_id}" title="See what was read from this photo"><img src="/api/product-photos/${p.photo_id}/image" alt="${esc(p.name)}"></a>`
-      : '<div class="no-photo">No picture yet. The app asks for one after a receipt with this product is scanned.</div>'}
-      ${p.photo_id ? readBox(p) : ''}</div>
+      : '<div class="no-photo">No picture yet. Products bought in the last two weeks without one are listed in the app\u2019s Products tab.</div>'}
+      ${p.photo_id ? readBox(p) : ''}${gallery(d.photos, p.photo_id)}</div>
     <div>
       <h1>${esc(p.name)}</h1>
       <div class="sub zone-row">${zoneSelect(p)}${categorySelect(p)}
@@ -16579,17 +16664,89 @@ function render(d) {
         Only products priced the same way are compared.</div>`;
   }
 
+  const nutrition = `<div class="card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div></div>`;
   const rows = d.purchases.map(x => `<tr>
     <td>${fmtDate(x.day)}</td><td>${esc(x.merchant || '—')}</td><td class="raw">${esc(x.raw_text || '')}</td>
     <td class="num">${x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : ''}</td>
     <td class="num">${money(x.price)}</td><td class="num">${unitPrice(x.unit_price, x.basis)}</td>
     <td><a href="/receipts/${x.receipt_id}">Receipt #${x.receipt_id}</a></td></tr>`).join('');
-  document.getElementById('main').innerHTML = head
+  document.getElementById('main').innerHTML = head + nutrition
     + `<div class="card"><h2>Price against ${c ? esc(c.group === 'category' ? 'its category' : c.group === 'subcategory' ? 'its Amazon sub-category' : 'its zone') : 'similar products'}</h2>${compare}</div>`
     + `<div class="card"><h2>Purchases</h2>${d.purchases.length ? `<table><thead><tr><th>Date</th><th>Store</th><th>Printed as</th>
         <th class="num">Quantity</th><th class="num">Price</th><th class="num">Unit price</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
         : '<div class="muted">No purchases on scanned receipts.</div>'}</div>`;
 }
+
+// Every photo of the product other than the picture shown above it
+const KIND = {front: 'Label', nutrition: 'Nutrition Facts', net_weight: 'Net weight', other: 'Other'};
+function gallery(photos, shown) {
+  const rest = (photos || []).filter(x => x.id !== shown);
+  if (!rest.length) return '';
+  return `<div class="gallery">${rest.map(x => `<a href="/receipts/photos#photo-${x.id}" title="${KIND[x.kind]} photo #${x.id}, ${esc(x.uploaded_at)}">
+    <img loading="lazy" src="/api/product-photos/${x.id}/image" alt="${KIND[x.kind]}"><span>${KIND[x.kind]}${
+      x.info_status === 'reading' ? ' \u2026' : x.info_status === 'error' ? ' \u26a0' : ''}</span></a>`).join('')}</div>`;
+}
+
+// The Nutrition Facts, laid out like the panel; Edit turns the values into inputs
+let DETAIL = null, editingNutrition = false;
+const NF_SUB = new Set(['saturated_fat_g', 'trans_fat_g', 'dietary_fiber_g', 'total_sugars_g', 'added_sugars_g']);
+const NF_MINOR = new Set(['vitamin_d_mcg', 'calcium_mg', 'iron_mg', 'potassium_mg']);
+function nutritionHTML(d) {
+  const n = d.nutrition, fields = d.nutrition_fields;
+  const ph = d.photos.find(x => x.kind === 'nutrition');
+  let status = '';
+  if (ph && ph.info_status === 'reading') status = '<div class="muted">Reading the Nutrition Facts photo\u2026 (this page updates when it\u2019s done)</div>';
+  else if (ph && ph.info_status === 'error') status = `<div class="err">Reading the Nutrition Facts photo failed: ${esc(ph.info_error || 'unknown error')}
+    <button class="btn secondary" id="read-nutrition" data-photo="${ph.id}">Read it again</button></div>`;
+  if (!n && !editingNutrition) {
+    return status + `<div class="muted">${ph ? '' : 'No nutrition facts yet. Take a photo of the Nutrition Facts panel in the app\u2019s Products tab. '}
+      </div><div class="nf-actions"><button id="nf-edit">Enter them by hand</button></div>`;
+  }
+  const v = k => (n || {})[k];
+  const ed = editingNutrition;
+  const amount = (k, unit) => ed
+    ? `<input type="number" step="any" min="0" data-nf="${k}" value="${esc(v(k))}"> ${unit || ''}`
+    : v(k) == null ? '\u2014' : `${+v(k)}${unit ? ' ' + unit : ''}`;
+  const servings = v('servings_per_container');
+  const perPkg = !ed && servings != null && v('calories') != null ? ` <span class="muted">(${Math.round(servings * v('calories'))} per package)</span>` : '';
+  const rows = fields.filter(f => !['serving_size_text', 'serving_size_g', 'servings_per_container'].includes(f.key)).map(f => {
+    const cls = f.key === 'calories' ? 'big' : NF_SUB.has(f.key) ? 'sub' : '';
+    const label = NF_MINOR.has(f.key) || NF_SUB.has(f.key) ? f.label : `<b>${f.label}</b>`;
+    return `<tr class="${cls}"><td>${label}</td><td class="num">${amount(f.key, f.unit)}${f.key === 'calories' ? perPkg : ''}</td></tr>`;
+  }).join('');
+  const sizeText = ed ? `<input class="wide" data-nf="serving_size_text" value="${esc(v('serving_size_text'))}" placeholder="as printed, e.g. 2/3 cup (55g)">`
+    : esc(v('serving_size_text') || (v('serving_size_g') != null ? v('serving_size_g') + ' g' : '\u2014'));
+  const src = n && n.photo_id ? `Read from <a href="/receipts/photos#photo-${n.photo_id}">photo #${n.photo_id}</a>` : 'Entered by hand';
+  return status + `<div class="nf"><div class="hd">Nutrition Facts</div>
+    <div class="serv">${ed ? `Servings per container ${amount('servings_per_container')}` : servings != null ? `${+servings} servings per container` : ''}
+      <div><b>Serving size</b> ${sizeText}${ed ? `<div>Grams per serving ${amount('serving_size_g', 'g')}</div>` : ''}</div></div>
+    <table style="width:100%"><tbody>${rows}</tbody></table></div>
+    ${n && n.notes && !ed ? `<div class="muted" style="margin-top:.4rem">Model\u2019s note: ${esc(n.notes)}</div>` : ''}
+    <div class="nf-actions">${ed ? '<button class="primary" id="nf-save">Save</button><button id="nf-cancel">Cancel</button>'
+      : `<button id="nf-edit">Edit</button><span class="muted">${src}${n && n.edited_at ? `, edited ${esc(n.edited_at)}` : ''}</span>`}</div>`;
+}
+document.addEventListener('click', async e => {
+  if (e.target.id === 'nf-edit' || e.target.id === 'nf-cancel') {
+    editingNutrition = e.target.id === 'nf-edit';
+    document.getElementById('nutrition').innerHTML = nutritionHTML(DETAIL);
+    return;
+  }
+  if (e.target.id !== 'nf-save') return;
+  const body = {};
+  document.querySelectorAll('[data-nf]').forEach(el => { body[el.dataset.nf] = el.value.trim() || null; });
+  e.target.disabled = true;
+  try {
+    const r = await fetch(`/api/products/${PID}/nutrition`, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+                                                            body: JSON.stringify(body)});
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    editingNutrition = false;
+    loadProduct();
+  } catch (err) {
+    showNetworkError('Could not save the nutrition facts: ' + err.message);
+    e.target.disabled = false;
+  }
+});
 
 // Reading the picture with the vision model (brand, size, UPC...). Pictures
 // from Amazon order pages aren't read unless asked, here.
@@ -16648,8 +16805,11 @@ function loadProduct() {
       return data;
     })
     .then(d => {
-      render(d);
-      if (d.product.photo && d.product.photo.info_status === 'reading') pollTimer = setTimeout(loadProduct, 3000);
+      DETAIL = d;
+      // Polling doesn't redraw over nutrition facts being edited
+      if (!editingNutrition) render(d);
+      if ((d.product.photo && d.product.photo.info_status === 'reading') || d.photos.some(x => x.info_status === 'reading'))
+        pollTimer = setTimeout(loadProduct, 3000);
     })
     .catch(e => {
       showNetworkError('Could not load this product: ' + e.message);
@@ -16657,7 +16817,7 @@ function loadProduct() {
     });
 }
 document.addEventListener('click', async e => {
-  const btn = e.target.closest('#read-photo');
+  const btn = e.target.closest('#read-photo, #read-nutrition');
   if (!btn) return;
   btn.disabled = true;
   try {
@@ -16747,7 +16907,9 @@ _PRODUCT_PHOTOS_PAGE = r"""<!DOCTYPE html>
   <h1>Product Photos</h1>
   <p class="intro">Each photo is read by the vision model: the product's name, size, price tag and barcode, as
   printed on the package, and whether it's kept frozen or refrigerated. Correct anything it got wrong, then
-  <b>Use</b> copies the name, net weight, count and storage to the product. A product shows one picture, and a picture is never replaced: moving a photo onto a product that
+  <b>Use</b> copies the name, net weight, count and storage to the product. Photos taken in the app for an
+  item (its label, Nutrition Facts and net weight) are copied to it as soon as they're read; a Nutrition Facts
+  photo fills in the product's nutrition facts. A product shows one picture, its label photo, and a picture is never replaced: moving a label photo onto a product that
   already has one asks you to swap them instead.</p>
   <div class="toolbar">
     <div class="tabs" id="tabs">
@@ -16808,7 +16970,23 @@ let photos = [], products = [], tab = 'all', pollTimer = null, scrolled = false;
 // Cards with unsaved edits: polling leaves them alone
 const dirty = new Set();
 const productById = id => products.find(p => p.id === id);
-const isHidden = ph => ph.product_id != null && ph.product_photo_id !== ph.id;
+// Only a label (front) photo is a product's picture; nutrition and net weight photos are extra
+const isFront = ph => (ph.kind || 'front') === 'front';
+const isHidden = ph => isFront(ph) && ph.product_id != null && ph.product_photo_id !== ph.id;
+const KIND = {front: 'Label', nutrition: 'Nutrition Facts', net_weight: 'Net weight', other: 'Other'};
+const NUTRITION = [['serving_size_text', 'Serving size', ''], ['serving_size_g', 'Serving size', 'g'],
+  ['servings_per_container', 'Servings per container', ''], ['calories', 'Calories', ''], ['total_fat_g', 'Total fat', 'g'],
+  ['saturated_fat_g', 'Saturated fat', 'g'], ['trans_fat_g', 'Trans fat', 'g'], ['cholesterol_mg', 'Cholesterol', 'mg'],
+  ['sodium_mg', 'Sodium', 'mg'], ['total_carbohydrate_g', 'Total carbohydrate', 'g'], ['dietary_fiber_g', 'Dietary fiber', 'g'],
+  ['total_sugars_g', 'Total sugars', 'g'], ['added_sugars_g', 'Added sugars', 'g'], ['protein_g', 'Protein', 'g'],
+  ['vitamin_d_mcg', 'Vitamin D', 'mcg'], ['calcium_mg', 'Calcium', 'mg'], ['iron_mg', 'Iron', 'mg'], ['potassium_mg', 'Potassium', 'mg']];
+// What was read off a Nutrition Facts photo (corrected on the product's page)
+function nutritionRead(ph) {
+  if (!ph.info) return '';
+  const rows = NUTRITION.filter(([k]) => ph.info[k] != null)
+    .map(([k, l, u]) => `<label>${l}</label><div>${esc(ph.info[k])}${u ? ' ' + u : ''}</div>`);
+  return rows.length ? `<div class="form">${rows.join('')}</div>` : '<div class="muted">Nothing could be read.</div>';
+}
 const needsProduct = ph => ph.product_id == null && !['processing', 'waiting'].includes(ph.status);
 const isUnused = ph => ph.info_status === 'done' && ph.product_id != null && !ph.info_used_at;
 
@@ -16919,15 +17097,16 @@ function card(ph) {
   return `<div class="card" id="photo-${ph.id}" data-id="${ph.id}">
     <a class="pic" href="/api/product-photos/${ph.id}/image" target="_blank"><img loading="lazy" src="/api/product-photos/${ph.id}/image" alt=""></a>
     <div class="col">
-      <h2><span>Read from the photo</span>${readLine(ph)}</h2>
+      <h2><span>${ph.kind ? KIND[ph.kind] + ' photo: r' : 'R'}ead from it</span>${readLine(ph)}</h2>
       ${ph.info_status === 'error' ? `<div class="state err">${esc(ph.info_error || 'Reading failed')}</div>` : ''}
-      <div class="form">${FIELDS.map(f => formRow(ph, f)).join('')}</div>
+      ${ph.kind === 'nutrition' ? nutritionRead(ph) + (prod ? `<div class="muted">Correct them on <a href="/receipts/products/${prod.id}">the product\u2019s page</a>.</div>` : '')
+        : `<div class="form">${FIELDS.map(f => formRow(ph, f)).join('')}</div>`}
       ${ph.model_notes ? `<div class="muted">Model's note: ${esc(ph.model_notes)}</div>` : ''}
       <div data-diff>${prod && ph.info ? diffHTML(ph, ph.info) : ''}</div>
       <div class="msg" data-msg></div>
       <div class="btns">
-        <button class="primary use" data-act="use" ${!prod || reading ? 'disabled' : ''} title="${prod ? 'Copy the name, quantity and unit to the product' : 'Assign the photo to a product first'}">Use</button>
-        <button data-act="save" ${reading ? 'disabled' : ''}>Save without using</button>
+        <button class="primary use" data-act="use" ${!prod || reading ? 'disabled' : ''} title="${!prod ? 'Assign the photo to a product first' : ph.kind === 'nutrition' ? 'Make these the product\u2019s nutrition facts' : 'Copy the name, quantity and unit to the product'}">Use</button>
+        ${ph.kind === 'nutrition' ? '' : `<button data-act="save" ${reading ? 'disabled' : ''}>Save without using</button>`}
         <button data-act="retry" ${busy ? 'disabled' : ''}>${ph.info_status ? 'Read again' : 'Read'}</button>
       </div>
     </div>
@@ -17187,7 +17366,7 @@ def api_product_detail(pid):
         prod = conn.execute(
             "SELECT p.id, p.name, p.quantity, p.unit, p.count AS package_count, p.storage, p.subcategory_id, "
             "s.name AS subcategory, p.zone, p.amazon_category, p.category_id, "
-            "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id) AS photo_id "
+            "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id AND COALESCE(ph.kind, 'front') = 'front') AS photo_id "
             "FROM products p LEFT JOIN subcategories s ON s.id = p.subcategory_id WHERE p.id=?", (pid,)).fetchone()
         if prod is None:
             return jsonify({'error': 'Product not found'}), 404
@@ -17283,8 +17462,21 @@ def api_product_detail(pid):
                       'basis': basis, 'unit_price': round(my_price, 4),
                       'rank': next(i for i, x in enumerate(peers) if x['this']) + 1, 'of': len(peers),
                       'median_others': round(median(others), 4) if others else None, 'products': peers}
+    from smart_home import product_photos as _photos
+    with _conn() as conn:
+        photos = []
+        for r in conn.execute("SELECT id, kind, uploaded_at, info_status, info_error, match_source FROM product_photos "
+                              "WHERE product_id=? ORDER BY id DESC", (pid,)):
+            ph = dict(r)
+            ph['kind'] = ph['kind'] or 'front'
+            if ph['info_status'] == 'reading' and not _photos.is_running(ph['id']):
+                ph['info_status'], ph['info_error'] = 'error', 'Reading was interrupted; read it again'
+            photos.append(ph)
+        nutrition = _nutrition_json(conn, pid)
     return jsonify({'product': prod, 'info': info, 'category': category, 'frequency': freq,
-                    'purchases': purchases, 'comparison': comparison})
+                    'purchases': purchases, 'comparison': comparison, 'photos': photos, 'nutrition': nutrition,
+                    'nutrition_fields': [{'key': k, 'label': l, 'unit': u} for k, l, u in _photos.NUTRITION_FIELDS],
+                    'photo_kinds': _photos.KINDS})
 
 
 _SORT_PAGE = r"""<!DOCTYPE html>

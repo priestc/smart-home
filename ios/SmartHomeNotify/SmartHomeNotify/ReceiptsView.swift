@@ -5,9 +5,9 @@ import Combine
 
 // The app only captures receipts: take a photo, upload it, and show whether the
 // server could read it. Browsing, spending summaries and corrections live in the
-// web app at /receipts. Once a receipt is read, the camera opens again and asks
-// for a photo of each item on it whose product has no picture yet; those photos
-// are uploaded through the shared ProductPhotosStore, tagged with the item.
+// web app at /receipts. Once a receipt is read, its row says how many of its
+// items have no picture yet; "Photograph" opens the Products tab, which lists
+// them (with every other item bought recently that has no picture).
 
 private let receiptsAppGroupDefaults = UserDefaults(suiteName: "group.io.github.priestc.SmartHomeNotify")!
 
@@ -18,22 +18,6 @@ private struct ReceiptStatus: Codable {
     let total: Double?
     let n_items: Int
     let mismatch: Double?
-    let needs_photos: [NeededPhoto]?
-}
-
-/// An item on a scanned receipt whose product has no picture yet.
-struct NeededPhoto: Codable, Identifiable, Hashable {
-    let product_id: Int
-    let raw_text: String      // as printed on the receipt
-    let description: String?
-    var id: Int { product_id }
-}
-
-/// Asking for photos of a receipt's items, one after another.
-struct ItemPhotoSession: Identifiable {
-    let receiptId: Int
-    let items: [NeededPhoto]
-    var id: Int { receiptId }
 }
 
 private struct ReceiptUploadResponse: Codable { let id: Int }
@@ -47,8 +31,6 @@ struct ReceiptUpload: Identifiable {
     let jpeg: Data
     var receiptId: Int?
     var state: State = .uploading(UploadProgress())
-    /// Items on the read receipt still without a photo (skipped ones stay here).
-    var needsPhotos: [NeededPhoto] = []
 
     enum State {
         /// Sending the photo.
@@ -71,8 +53,9 @@ final class ReceiptsStore: ObservableObject {
     @Published var reachableBase: String?
     /// Set when a photo couldn't be saved on the phone (it then can't be retried after a restart).
     @Published var saveError: String?
-    /// Showing the camera to photograph a receipt's items.
-    @Published var photoSession: ItemPhotoSession?
+    /// Called when a receipt has been read, so the Products tab's list of
+    /// items without a picture picks up the new ones.
+    var onReceiptRead: (@MainActor () async -> Void)?
 
     private let unsent = UnsentPhotos(folder: "receipts")
 
@@ -215,11 +198,7 @@ final class ReceiptsStore: ObservableObject {
                     text += " · \(s.n_items) item\(s.n_items == 1 ? "" : "s")"
                     if s.mismatch != nil { text += " · doesn't add up, check it on the web" }
                     setState(uploadId, .read(text))
-                    let needs = s.needs_photos ?? []
-                    if let i = uploads.firstIndex(where: { $0.id == uploadId }) { uploads[i].needsPhotos = needs }
-                    if !needs.isEmpty && photoSession == nil {
-                        photoSession = ItemPhotoSession(receiptId: rid, items: needs)
-                    }
+                    await onReceiptRead?()
                 default:
                     setState(uploadId, .failed(s.error ?? "The server couldn't read this receipt"))
                 }
@@ -234,17 +213,6 @@ final class ReceiptsStore: ObservableObject {
         }
     }
 
-    func startPhotos(_ uploadId: UUID) {
-        guard let u = uploads.first(where: { $0.id == uploadId }), let rid = u.receiptId,
-              !u.needsPhotos.isEmpty else { return }
-        photoSession = ItemPhotoSession(receiptId: rid, items: u.needsPhotos)
-    }
-
-    /// A photo of `item` was taken; it's no longer needed for that receipt.
-    func photoTaken(receiptId: Int, _ item: NeededPhoto) {
-        guard let i = uploads.firstIndex(where: { $0.receiptId == receiptId }) else { return }
-        uploads[i].needsPhotos.removeAll { $0.product_id == item.product_id }
-    }
 }
 
 // MARK: - Tab root
@@ -252,6 +220,7 @@ final class ReceiptsStore: ObservableObject {
 struct ReceiptsView: View {
     @StateObject private var store = ReceiptsStore()
     @EnvironmentObject private var productPhotos: ProductPhotosStore
+    @EnvironmentObject private var router: AppRouter
     @State private var showCamera = false
     @State private var libraryItem: PhotosPickerItem?
     @State private var showLibrary = false
@@ -290,10 +259,11 @@ struct ReceiptsView: View {
                     Section("Sent") {
                         ForEach(store.uploads) { u in
                             UploadRow(upload: u,
-                                      canPhotograph: hasCamera,
+                                      itemsWithoutPicture: u.receiptId.map { rid in
+                                          productPhotos.needing.filter { $0.receipt_id == rid }.count } ?? 0,
                                       onRetry: { Task { await store.retry(u.id) } },
                                       onDiscard: { store.discard(u.id) },
-                                      onPhotograph: { store.startPhotos(u.id) })
+                                      onPhotograph: { router.tab = .products })
                         }
                     }
                 }
@@ -315,17 +285,9 @@ struct ReceiptsView: View {
                 }
                 .ignoresSafeArea()
             }
-            .fullScreenCover(item: hasCamera ? $store.photoSession : .constant(nil)) { session in
-                ItemPhotoSessionView(session: session,
-                                     onPhoto: { item, image in
-                                         store.photoTaken(receiptId: session.receiptId, item)
-                                         Task {
-                                             await productPhotos.upload(image, takenFor: PhotoTakenFor(
-                                                 productId: item.product_id, receiptId: session.receiptId,
-                                                 label: item.raw_text))
-                                         }
-                                     },
-                                     onDone: { store.photoSession = nil })
+            .onAppear {
+                let photos = productPhotos
+                store.onReceiptRead = { [weak photos] in await photos?.refreshNeeding() }
             }
             .photosPicker(isPresented: $showLibrary, selection: $libraryItem, matching: .images)
             .onChange(of: libraryItem) { _, item in
@@ -351,7 +313,8 @@ struct ReceiptsView: View {
 
 private struct UploadRow: View {
     let upload: ReceiptUpload
-    let canPhotograph: Bool
+    /// Items on this receipt without a picture yet (listed in the Products tab)
+    let itemsWithoutPicture: Int
     let onRetry: () -> Void
     let onDiscard: () -> Void
     let onPhotograph: () -> Void
@@ -387,8 +350,8 @@ private struct UploadRow: View {
                 case .read(let summary):
                     Label("Read", systemImage: "checkmark.circle.fill").foregroundColor(.green)
                     Text(summary).font(.caption).foregroundColor(.secondary)
-                    if canPhotograph && !upload.needsPhotos.isEmpty {
-                        let n = upload.needsPhotos.count
+                    if itemsWithoutPicture > 0 {
+                        let n = itemsWithoutPicture
                         Button(action: onPhotograph) {
                             Label("Photograph \(n) item\(n == 1 ? "" : "s")", systemImage: "camera")
                         }
@@ -411,43 +374,6 @@ private struct UploadRow: View {
     }
 }
 
-// MARK: - Item photos after a scan
-
-/// The camera, once per item: "Take a photo of MED SALAD". Skip moves on to the
-/// next item; Cancel stops asking (the receipt's row can start again).
-private struct ItemPhotoSessionView: View {
-    let session: ItemPhotoSession
-    let onPhoto: (NeededPhoto, UIImage) -> Void
-    let onDone: () -> Void
-    @State private var index = 0
-
-    var body: some View {
-        if index < session.items.count {
-            let item = session.items[index]
-            CameraPicker(prompt: "Take a photo of\n\(item.raw_text)",
-                         detail: ["\(index + 1) of \(session.items.count)", item.description]
-                             .compactMap { $0 }.joined(separator: " · "),
-                         onSkip: next) { image in
-                if let image {
-                    onPhoto(item, image)
-                    next()
-                } else {
-                    onDone()
-                }
-            }
-            .id(index)   // a fresh camera for each item
-            .ignoresSafeArea()
-        } else {
-            Color.black.ignoresSafeArea().onAppear(perform: onDone)
-        }
-    }
-
-    private func next() {
-        index += 1
-        if index >= session.items.count { onDone() }
-    }
-}
-
 // MARK: - Camera
 
 struct CameraPicker: UIViewControllerRepresentable {
@@ -455,13 +381,14 @@ struct CameraPicker: UIViewControllerRepresentable {
     var prompt: String? = nil
     var detail: String? = nil
     var onSkip: (() -> Void)? = nil
+    var skipTitle = "Skip this item"
     let onFinish: (UIImage?) -> Void
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
         picker.sourceType = .camera
         picker.delegate = context.coordinator
-        if let prompt { picker.cameraOverlayView = context.coordinator.overlay(prompt: prompt, detail: detail) }
+        if let prompt { picker.cameraOverlayView = context.coordinator.overlay(prompt: prompt, detail: detail, skipTitle: skipTitle) }
         return picker
     }
 
@@ -487,7 +414,7 @@ struct CameraPicker: UIViewControllerRepresentable {
 
         @objc private func skipTapped() { onSkip?() }
 
-        func overlay(prompt: String, detail: String?) -> UIView {
+        func overlay(prompt: String, detail: String?, skipTitle: String) -> UIView {
             let view = PassThroughView(frame: UIScreen.main.bounds)
             view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
@@ -504,7 +431,7 @@ struct CameraPicker: UIViewControllerRepresentable {
             sub.font = .preferredFont(forTextStyle: .footnote)
             sub.textColor = UIColor.white.withAlphaComponent(0.85)
             let skip = UIButton(configuration: .filled())
-            skip.configuration?.title = "Skip this item"
+            skip.configuration?.title = skipTitle
             skip.configuration?.baseBackgroundColor = UIColor.white.withAlphaComponent(0.25)
             skip.addTarget(self, action: #selector(skipTapped), for: .touchUpInside)
 

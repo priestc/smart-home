@@ -1240,8 +1240,8 @@ def _attach_images_in_background(db_path: str, rid: int, items: list[dict]) -> N
                     continue
                 row = conn.execute("SELECT product_id FROM product_keys WHERE name_key=?",
                                    (f"asin:{it['asin']}",)).fetchone()
-                if row is None or conn.execute("SELECT 1 FROM product_photos WHERE product_id=?",
-                                               (row[0],)).fetchone():
+                if row is None or conn.execute("SELECT 1 FROM product_photos WHERE product_id=? "
+                                               "AND COALESCE(kind, 'front') = 'front'", (row[0],)).fetchone():
                     continue
                 try:
                     resp = httpx.get(it["image_url"], timeout=30, follow_redirects=False)

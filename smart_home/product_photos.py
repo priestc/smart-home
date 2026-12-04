@@ -23,8 +23,15 @@ and the stores they were bought at), and picks the one the photo shows, or
 says none of them match. Either way the photo can be moved to another product
 by hand, which is also how an unmatched photo gets a product.
 
-A product's picture is its most recent photo. Photos are saved next to the
-database in product_photos/.
+A product has several photos, one per part of the package (KINDS): the
+label on the front, the Nutrition Facts panel and where the net weight is
+printed. The app takes them together, for one item bought recently that has no
+picture yet (needing_photos); those come with their product and kind, so no
+matching is needed, and what's read from them is copied to the product right
+away (apply_info; nutrition photos fill product_nutrition). A product's
+picture is its newest front photo (kind 'front', or NULL from before kinds).
+
+Photos are saved next to the database in product_photos/.
 """
 from __future__ import annotations
 
@@ -38,6 +45,15 @@ import threading
 from smart_home import delegated, receipts
 
 AI_TASK = receipts.AI_TASK
+
+# The parts of a package a photo can show. A product's picture is its newest
+# front photo; photos from before kinds existed have kind NULL, i.e. 'front'.
+KINDS = ["front", "nutrition", "net_weight", "other"]
+# SQL: the photo aliased `ph` is a front photo
+FRONT_SQL = "COALESCE(ph.kind, 'front') = 'front'"
+# Products bought within this many days that have no picture are listed for
+# photographing; older ones never get one unless they're bought again.
+RECENT_DAYS = 14
 
 # What's read off the package. These are also the fields of info_json, which
 # can be edited before "Use" copies name, quantity and unit to the product.
@@ -85,6 +101,38 @@ Also say which of the products below this is. They were bought on the receipt th
 
 Products:
 """
+
+
+# A Nutrition Facts panel, per serving: these are also product_nutrition's columns
+NUTRITION_FIELDS = [
+    ("serving_size_text", "Serving size", None), ("serving_size_g", "Serving size", "g"),
+    ("servings_per_container", "Servings per container", None), ("calories", "Calories", None),
+    ("total_fat_g", "Total fat", "g"), ("saturated_fat_g", "Saturated fat", "g"), ("trans_fat_g", "Trans fat", "g"),
+    ("cholesterol_mg", "Cholesterol", "mg"), ("sodium_mg", "Sodium", "mg"),
+    ("total_carbohydrate_g", "Total carbohydrate", "g"), ("dietary_fiber_g", "Dietary fiber", "g"),
+    ("total_sugars_g", "Total sugars", "g"), ("added_sugars_g", "Added sugars", "g"), ("protein_g", "Protein", "g"),
+    ("vitamin_d_mcg", "Vitamin D", "mcg"), ("calcium_mg", "Calcium", "mg"), ("iron_mg", "Iron", "mg"),
+    ("potassium_mg", "Potassium", "mg"),
+]
+NUTRITION_KEYS = [k for k, _, _ in NUTRITION_FIELDS]
+
+_NUTRITION_PROMPT = """This is a photo of the Nutrition Facts panel on a grocery product. Read it exactly.
+
+- All amounts are per serving. If the panel has two columns (per serving and per container, or as packaged and as prepared), use the first "per serving" column as packaged.
+- serving_size_text: the serving size exactly as printed (e.g. "2/3 cup (55g)", "1 slice (113g)").
+- serving_size_g: the serving's weight in grams if printed (e.g. 55), or its volume in mL if only that is printed; otherwise null.
+- servings_per_container: the number of servings per container ("about 8" is 8); null if not printed.
+- calories: calories per serving.
+- The rest are amounts per serving in the unit their name ends with: grams (_g), milligrams (_mg) or micrograms (_mcg). Use the amount printed, not the % Daily Value; "less than 1g" is 0.5, "0g" is 0. If only a % Daily Value is printed for a vitamin or mineral, leave it null.
+- Use null for anything not on the panel or not readable. Never guess.
+- notes: one short sentence on anything uncertain (e.g. part of the panel is cut off or blurry), otherwise null.
+"""
+
+_NUTRITION_PROPERTIES = {
+    "serving_size_text": {"type": ["string", "null"], "maxLength": 100},
+    **{k: {"type": ["number", "null"]} for k in NUTRITION_KEYS if k != "serving_size_text"},
+    "notes": {"type": ["string", "null"], "maxLength": 300},
+}
 
 
 _NUM = r"(\d+(?:\.\d+)?|\.\d+)"
@@ -182,16 +230,19 @@ def _now() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def save_upload(db_path: str, image: bytes, media_type: str) -> int:
+def save_upload(db_path: str, image: bytes, media_type: str, kind: str | None = None) -> int:
     """Store the photo and create a 'processing' row. Returns its id."""
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(media_type)
     if ext is None:
         raise PhotoError(f"Unsupported image type {media_type!r}; send JPEG, PNG or WebP")
+    if kind is not None and kind not in KINDS:
+        raise PhotoError(f"kind must be one of: {', '.join(KINDS)}")
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         pid = conn.execute(
-            "INSERT INTO product_photos (uploaded_at, status, image_path, media_type) VALUES (?, 'processing', '', ?)",
-            (_now(), media_type),
+            "INSERT INTO product_photos (uploaded_at, status, image_path, media_type, kind) "
+            "VALUES (?, 'processing', '', ?, ?)",
+            (_now(), media_type, kind),
         ).lastrowid
         path = os.path.join(image_dir(db_path), f"{pid}.{ext}")
         with open(path, "wb") as f:
@@ -215,18 +266,17 @@ def candidates(conn: sqlite3.Connection, receipt_id: int | None = None) -> list[
                (SELECT ROUND(i.total_price / CASE WHEN i.unit = 'ea' AND i.quantity > 0 THEN i.quantity ELSE 1 END, 2) FROM receipt_items i WHERE i.product_id = p.id
                     ORDER BY i.id DESC LIMIT 1) AS last_price
         FROM products p
-        WHERE p.id NOT IN (SELECT product_id FROM product_photos WHERE product_id IS NOT NULL)
+        WHERE p.id NOT IN (SELECT ph.product_id FROM product_photos ph
+                           WHERE ph.product_id IS NOT NULL AND {front})
           AND (? IS NULL OR p.id IN (SELECT product_id FROM receipt_items WHERE receipt_id = ?))
         ORDER BY p.name COLLATE NOCASE
-    """, (receipt_id, receipt_id)).fetchall()
+    """.format(front=FRONT_SQL), (receipt_id, receipt_id)).fetchall()
     return [{"id": r[0], "name": r[1], "printed": r[2], "stores": r[3]}
             for r in rows if r[4] is None or r[4] >= 0]
 
 
 def _ask(image: bytes, cands: list[dict]) -> dict:
     """Read the package; with cands, also pick which of them it is (product_id)."""
-    import httpx
-
     image = receipts._shrink_for_model(image)
     props = dict(_INFO_PROPERTIES)
     prompt = _PROMPT
@@ -240,6 +290,16 @@ def _ask(image: bytes, cands: list[dict]) -> dict:
         prompt += _MATCH_PROMPT + lines
         # Only an id from the list (or null) is a valid answer
         props["product_id"] = {"type": ["integer", "null"], "enum": [c["id"] for c in cands] + [None]}
+    return _call_model(image, prompt, props)
+
+
+def _ask_nutrition(image: bytes) -> dict:
+    return _call_model(receipts._shrink_for_model(image), _NUTRITION_PROMPT, dict(_NUTRITION_PROPERTIES))
+
+
+def _call_model(image: bytes, prompt: str, props: dict) -> dict:
+    import httpx
+
     schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
     try:
         resp = httpx.post(
@@ -271,17 +331,20 @@ def _ask(image: bytes, cands: list[dict]) -> dict:
 
 
 def process(db_path: str, photo_id: int, match: bool = True) -> None:
-    """Read one photo's package info, and match it to a product on its receipt
-    if it has none (and `match`). Records the outcome on its row. Callers queue
-    it with _run_in_background, which marks it running."""
+    """Read one photo, and match it to a product on its receipt if it has none
+    (and `match`). A nutrition photo's panel is read into its product's
+    nutrition facts; any other photo's package info is read, and copied to its
+    product if the app took it for that product with a kind (apply_info).
+    Records the outcome on its row. Callers queue it with _run_in_background,
+    which marks it running."""
     conn = sqlite3.connect(db_path, timeout=30)
     try:
-        row = conn.execute("SELECT image_path, receipt_id, product_id FROM product_photos WHERE id=?",
+        row = conn.execute("SELECT image_path, receipt_id, product_id, kind FROM product_photos WHERE id=?",
                            (photo_id,)).fetchone()
         if row is None:
             raise PhotoError(f"Photo {photo_id} not found")
-        path, rid, current = row
-        match = match and current is None
+        path, rid, current, kind = row
+        match = match and current is None and kind != "nutrition"
         conn.execute("UPDATE product_photos SET info_status='reading', info_error=NULL WHERE id=?", (photo_id,))
         if match:
             conn.execute("UPDATE product_photos SET status='processing', error=NULL WHERE id=?", (photo_id,))
@@ -289,6 +352,9 @@ def process(db_path: str, photo_id: int, match: bool = True) -> None:
         try:
             with open(path, "rb") as f:
                 image = f.read()
+            if kind == "nutrition":
+                _read_nutrition(conn, photo_id, current, image)
+                return
             cands = candidates(conn, rid) if match and rid is not None else []
             data = _ask(image, cands)
             info = {k: data.get(k) for k in INFO_FIELDS}
@@ -304,6 +370,9 @@ def process(db_path: str, photo_id: int, match: bool = True) -> None:
                 (json.dumps(info), info.get("name"), data.get("notes"), _now(), photo_id))
             if match:
                 _record_match(conn, photo_id, rid, cands, data)
+            elif current is not None and kind in AUTO_APPLY:
+                if apply_info(conn, current, info, AUTO_APPLY[kind]):
+                    conn.execute("UPDATE product_photos SET info_used_at=? WHERE id=?", (_now(), photo_id))
         except Exception as e:
             msg = str(e) if isinstance(e, PhotoError) else f"{type(e).__name__}: {e}"
             conn.execute("UPDATE product_photos SET info_status='error', info_error=?, processed_at=? WHERE id=?",
@@ -319,6 +388,93 @@ def process(db_path: str, photo_id: int, match: bool = True) -> None:
             _running.discard(photo_id)
 
 
+def _read_nutrition(conn: sqlite3.Connection, photo_id: int, product_id: int | None, image: bytes) -> None:
+    """Read a Nutrition Facts panel onto the photo (info_json) and, if it has
+    a product, make it that product's nutrition facts (replacing any edits:
+    reading again is asked for)."""
+    data = _ask_nutrition(image)
+    facts = {k: data.get(k) for k in NUTRITION_KEYS}
+    conn.execute("UPDATE product_photos SET info_json=?, info_status='done', info_error=NULL, model_notes=?, "
+                 "processed_at=? WHERE id=?", (json.dumps(facts), data.get("notes"), _now(), photo_id))
+    if product_id is not None:
+        save_nutrition(conn, product_id, facts, photo_id=photo_id, notes=data.get("notes"))
+        conn.execute("UPDATE product_photos SET info_used_at=? WHERE id=?", (_now(), photo_id))
+
+
+def save_nutrition(conn: sqlite3.Connection, product_id: int, facts: dict, photo_id: int | None = None,
+                   notes: str | None = None, edited: bool = False) -> None:
+    """Replace a product's nutrition facts (photo_id: the photo they were read
+    from), or with `edited`, change just the fields given."""
+    now = _now()
+    exists = conn.execute("SELECT 1 FROM product_nutrition WHERE product_id=?", (product_id,)).fetchone()
+    if edited and exists:
+        sets = ", ".join(f"{k}=?" for k in facts)
+        conn.execute(f"UPDATE product_nutrition SET {sets}{', ' if sets else ''}edited_at=?, updated_at=? "
+                     "WHERE product_id=?", (*facts.values(), now, now, product_id))
+        return
+    cols = {k: facts.get(k) for k in NUTRITION_KEYS}
+    conn.execute(f"INSERT OR REPLACE INTO product_nutrition (product_id, photo_id, updated_at, edited_at, notes, "
+                 f"{', '.join(cols)}) VALUES (?, ?, ?, ?, ?, {', '.join('?' * len(cols))})",
+                 (product_id, photo_id, now, now if edited else None, notes, *cols.values()))
+
+
+def clean_nutrition(data: dict) -> tuple[dict, str | None]:
+    """Validate edited nutrition fields (a subset of NUTRITION_KEYS). Returns (fields, error)."""
+    out = {}
+    for k, v in data.items():
+        if k not in NUTRITION_KEYS:
+            return {}, f"Unknown field {k!r}"
+        if k == "serving_size_text":
+            out[k] = (str(v).strip() if v is not None else "") or None
+            continue
+        if v in (None, ""):
+            out[k] = None
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return {}, f"{k} must be a number"
+        if f < 0:
+            return {}, f"{k} can't be negative"
+        out[k] = f
+    return out, None
+
+
+# What's copied to the product from a photo the app took for it, by kind: the
+# front label gives the name and storage (and the size, when it's printed
+# there); the net weight photo gives only the size. Read in the order taken,
+# so the net weight photo (taken after the label) has the last word on size.
+AUTO_APPLY = {
+    "front": ("name", "quantity", "count", "storage"),
+    "net_weight": ("quantity", "count"),
+}
+
+
+def apply_info(conn: sqlite3.Connection, product_id: int, info: dict, fields=("name", "quantity", "count", "storage")) -> list[str]:
+    """Copy what was read off a package (already cleaned) to its product: the
+    name (renaming every receipt-item pointing to it), net weight (quantity
+    and unit), count and storage. Fields read as empty don't change the
+    product. Returns the fields changed."""
+    now = _now()
+    changed = []
+    if "name" in fields and info.get("name"):
+        conn.execute("UPDATE products SET name=?, updated_at=? WHERE id=?", (info["name"], now, product_id))
+        conn.execute("UPDATE receipt_items SET description=? WHERE product_id=?", (info["name"], product_id))
+        changed.append("name")
+    if "quantity" in fields and info.get("quantity") is not None and info.get("unit") in receipts.UNITS \
+            and info["quantity"] > 0:
+        conn.execute("UPDATE products SET quantity=?, unit=?, updated_at=? WHERE id=?",
+                     (info["quantity"], info["unit"], now, product_id))
+        changed.append("quantity")
+    if "count" in fields and info.get("count") is not None:
+        conn.execute("UPDATE products SET count=?, updated_at=? WHERE id=?", (info["count"], now, product_id))
+        changed.append("count")
+    if "storage" in fields and info.get("storage") in STORAGE:
+        conn.execute("UPDATE products SET storage=?, updated_at=? WHERE id=?", (info["storage"], now, product_id))
+        changed.append("storage")
+    return changed
+
+
 def _record_match(conn: sqlite3.Connection, photo_id: int, rid: int | None, cands: list[dict], data: dict) -> None:
     pid = data.get("product_id")
     if pid not in {c["id"] for c in cands}:
@@ -329,7 +485,8 @@ def _record_match(conn: sqlite3.Connection, photo_id: int, rid: int | None, cand
         # may have taken it while the model ran. Never cover an existing picture.
         claimed = conn.execute(
             "UPDATE product_photos SET status='matched', product_id=?, match_source='model', model_product_id=? "
-            "WHERE id=? AND NOT EXISTS (SELECT 1 FROM product_photos o WHERE o.product_id=? AND o.id != ?)",
+            "WHERE id=? AND NOT EXISTS (SELECT 1 FROM product_photos o WHERE o.product_id=? AND o.id != ? "
+            "AND COALESCE(o.kind, 'front') = 'front')",
             (pid, pid, photo_id, pid, photo_id),
         ).rowcount
     if claimed:
@@ -386,12 +543,13 @@ def start(db_path: str, photo_id: int, match: bool = True) -> None:
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         with _pair_lock:
-            row = conn.execute("SELECT uploaded_at, receipt_id, product_id FROM product_photos WHERE id=?",
+            row = conn.execute("SELECT uploaded_at, receipt_id, product_id, kind FROM product_photos WHERE id=?",
                                (photo_id,)).fetchone()
             if row is None:
                 raise PhotoError(f"Photo {photo_id} not found")
-            uploaded, rid, current = row
-            match = match and current is None
+            uploaded, rid, current, kind = row
+            # A Nutrition Facts panel says nothing about which product it is
+            match = match and current is None and kind != "nutrition"
             if match and rid is None:
                 since = (datetime.datetime.strptime(uploaded, "%Y-%m-%d %H:%M:%S")
                          - RECEIPT_WINDOW).strftime("%Y-%m-%d %H:%M:%S")
@@ -414,26 +572,49 @@ def start(db_path: str, photo_id: int, match: bool = True) -> None:
 
 
 def assign_taken_for(db_path: str, photo_id: int, product_id: int, receipt_id: int | None) -> None:
-    """The app asked for a photo of this product after scanning its receipt, so
-    it's that product (match_source 'receipt'). A product that got a picture in
-    the meantime keeps it; this photo is then left without a product."""
+    """The app took this photo for this product (match_source 'receipt'), so
+    it's that product's: no model matching. A front photo becomes its picture
+    (the newest front photo is). Then it's read."""
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         with _pair_lock:
-            claimed = conn.execute(
+            conn.execute(
                 "UPDATE product_photos SET status='matched', product_id=?, match_source='receipt', receipt_id=?, "
-                "processed_at=? WHERE id=? AND NOT EXISTS (SELECT 1 FROM product_photos o WHERE o.product_id=?)",
-                (product_id, receipt_id, _now(), photo_id, product_id)).rowcount
-            if not claimed:
-                name = (conn.execute("SELECT name FROM products WHERE id=?", (product_id,)).fetchone() or ["?"])[0]
-                conn.execute(
-                    "UPDATE product_photos SET status='unmatched', receipt_id=?, model_notes=?, processed_at=? WHERE id=?",
-                    (receipt_id, f"Taken for {name}, which already has a picture. Pick it by hand to replace that one.",
-                     _now(), photo_id))
+                "processed_at=? WHERE id=?", (product_id, receipt_id, _now(), photo_id))
             conn.commit()
     finally:
         conn.close()
     start(db_path, photo_id, match=False)
+
+
+def needing_photos(conn: sqlite3.Connection, days: int = RECENT_DAYS) -> list[dict]:
+    """Products bought in the last `days` (on a scanned receipt) that have no
+    picture (front photo) yet, most recently bought first, with the receipt
+    they were last bought on and the photos of other kinds they already have.
+    Savings/coupon lines (not a positive price) aren't products. Older
+    products without a picture aren't listed: they get one only when they're
+    bought again."""
+    since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+    day = "COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10))"
+    rows = conn.execute(f"""
+        SELECT p.id, p.name, p.zone, i.raw_text, i.receipt_id, r.merchant, {day} AS day, r.uploaded_at
+        FROM receipt_items i
+        JOIN receipts r ON r.id = i.receipt_id
+        JOIN products p ON p.id = i.product_id
+        WHERE r.kind = 'receipt' AND r.status = 'done' AND i.total_price > 0 AND {day} >= ?
+          AND NOT EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND {FRONT_SQL})
+        ORDER BY {day} DESC, r.uploaded_at DESC, i.position
+    """, (since,)).fetchall()
+    out, seen = [], set()
+    for pid, name, zone, raw, rid, merchant, d, _ in rows:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        kinds = [k for (k,) in conn.execute(
+            "SELECT DISTINCT kind FROM product_photos WHERE product_id=? AND kind IS NOT NULL", (pid,))]
+        out.append({"product_id": pid, "name": name, "raw_text": raw or name, "zone": zone,
+                    "receipt_id": rid, "merchant": merchant, "day": d, "photo_kinds": kinds})
+    return out
 
 
 def read_unread(db_path: str) -> int:
