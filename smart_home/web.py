@@ -14599,7 +14599,7 @@ async function setZone(tr, zone) {
   }
 }
 
-const UNITS = ['ea', 'oz', 'lb'];
+const UNITS = ['ea', 'oz', 'lb', 'gal'];
 function fmtQty(q, unit) {
   return `${+q.toFixed(3)} ${unit || 'ea'}`;
 }
@@ -14608,6 +14608,8 @@ function unitPrice(it) {
   const q = it.quantity ?? it.default_quantity;
   const unit = it.quantity != null ? it.unit : it.default_unit;
   if (q == null || it.id == null || (unit === 'ea' && q === 1)) return '';
+  // Fuel is priced per gallon to a tenth of a cent, as pumps show it
+  if (unit === 'gal') return `$${(it.total_price / q).toFixed(3)}/gal`;
   return `${money(it.total_price / q)}/${unit || 'ea'}`;
 }
 
@@ -14910,7 +14912,7 @@ _RECEIPT_NEW_PAGE = """\
     </div>
   </div>
 <script>__COMMON_JS__
-const UNITS = ['ea', 'oz', 'lb'];
+const UNITS = ['ea', 'oz', 'lb', 'gal'];
 let categories = [], known = [], lines = [], currentStore = '';
 
 function itemName(it) { return it.name || it.description || it.raw_text; }
@@ -16602,6 +16604,7 @@ const money = v => v == null ? '—' : '$' + Number(v).toFixed(2);
 function unitPrice(v, basis) {
   if (v == null) return '—';
   if (basis === 'oz') return v < 1 ? (v * 100).toFixed(1) + '¢/oz' : '$' + v.toFixed(2) + '/oz';
+  if (basis === 'gal') return '$' + v.toFixed(3) + '/gal';
   return '$' + v.toFixed(2) + ' each';
 }
 const ordinal = n => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
@@ -17346,6 +17349,8 @@ def _line_unit_price(price, qty, unit, prod_qty, prod_unit):
     """Price per oz when the weight is known (from the line, else the product's
     net weight times the packages bought), else per package. Returns (value, basis)."""
     to_oz = {'oz': 1, 'lb': 16}
+    if unit == 'gal' and qty:
+        return price / qty, 'gal'   # fuel
     packages = qty if unit == 'ea' and qty else 1
     if unit in to_oz and qty:
         oz = qty * to_oz[unit]

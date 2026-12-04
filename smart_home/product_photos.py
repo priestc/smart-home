@@ -58,15 +58,8 @@ RECENT_DAYS = 14
 # Lines that aren't a product to photograph: fees, deposits and shipping, and
 # restaurant meals (by their receipt category)
 NOT_PRODUCT_CATEGORIES = ("Fees & Deposits", "Dining Out")
-# Fuel pumped into a vehicle, as printed or named on an "Auto & Fuel" line
-# (which also holds car products like filters and wax, which are kept)
-_MOTOR_FUEL = re.compile(r"\b(gasoline|unleaded|unlead|unl|diesel|e85|e15)\b"
-                         r"|fuel purchase|\bpump\s*#?\d|\d\.\d+\s*gal(lons?)?\b", re.I)
-
-
-def is_motor_fuel(category: str | None, *texts: str | None) -> bool:
-    """Whether a receipt line is fuel pumped into a vehicle."""
-    return category == "Auto & Fuel" and any(t and _MOTOR_FUEL.search(t) for t in texts)
+# Fuel pumped into a vehicle isn't photographed either
+is_motor_fuel = receipts.is_motor_fuel
 
 # What's read off the package. These are also the fields of info_json, which
 # can be edited before "Use" copies name, quantity and unit to the product.
@@ -80,7 +73,7 @@ _INFO_PROPERTIES = {
     "brand": {"type": ["string", "null"], "maxLength": 60},
     "size_text": {"type": ["string", "null"], "maxLength": 100},
     "quantity": {"type": ["number", "null"]},
-    "unit": {"type": ["string", "null"], "enum": receipts.UNITS + [None]},
+    "unit": {"type": ["string", "null"], "enum": receipts.PACKAGE_UNITS + [None]},
     "count": {"type": ["integer", "null"]},
     "storage": {"type": ["string", "null"], "enum": STORAGE + [None]},
     "storage_text": {"type": ["string", "null"], "maxLength": 100},
@@ -97,7 +90,7 @@ _PROMPT = f"""This is a photo of a grocery or household product, taken at home. 
 - brand: the brand alone (e.g. "Red Baron"), or null if none is visible.
 - size_text: every size printed, exactly as printed: net weight or volume and any count (e.g. "130 PIZZA ROLLS NET WT 4.06 LB (1.84kg)", "NET WT 22.3 OZ (632g)", "12 FL OZ"), or null if not visible.
 - A package often prints both a count and a net weight (e.g. "130 count" and "1.84 kg"): record both, the weight in quantity and unit and the count in count.
-- quantity and unit: the net weight or volume of one package. Units are {", ".join(receipts.UNITS)}: a weight in oz (use lb only if it's printed only in pounds; convert grams and kilograms to oz: 1 kg = 35.27 oz), fluid ounces as oz. Only if no weight or volume is printed, use the count with unit "ea". Null for both if no size is visible.
+- quantity and unit: the net weight or volume of one package. Units are {", ".join(receipts.PACKAGE_UNITS)}: a weight in oz (use lb only if it's printed only in pounds; convert grams and kilograms to oz: 1 kg = 35.27 oz), fluid ounces as oz. Only if no weight or volume is printed, use the count with unit "ea". Null for both if no size is visible.
 - count: how many pieces or items are in the package, as printed (e.g. "130 CT", "24 rolls", "12 cans" gives 130, 24, 12), even when a net weight is printed too; null if no count is printed.
 - storage: how it's kept before it's opened. "frozen" if the package says "keep frozen" (or similar) or it's clearly a frozen food; "refrigerated" if it says "keep refrigerated", "perishable, keep cold" or similar, or it's clearly a fresh chilled food (milk, deli salad, raw meat); "shelf" if it's kept at room temperature (canned, boxed, dry goods), including ones that only say "refrigerate after opening". Null if you can't tell.
 - storage_text: any storage instruction exactly as printed (e.g. "KEEP FROZEN", "KEEP REFRIGERATED", "REFRIGERATE AFTER OPENING"), or null if none is visible.
@@ -474,7 +467,7 @@ def apply_info(conn: sqlite3.Connection, product_id: int, info: dict, fields=("n
         conn.execute("UPDATE products SET name=?, updated_at=? WHERE id=?", (info["name"], now, product_id))
         conn.execute("UPDATE receipt_items SET description=? WHERE product_id=?", (info["name"], product_id))
         changed.append("name")
-    if "quantity" in fields and info.get("quantity") is not None and info.get("unit") in receipts.UNITS \
+    if "quantity" in fields and info.get("quantity") is not None and info.get("unit") in receipts.PACKAGE_UNITS \
             and info["quantity"] > 0:
         conn.execute("UPDATE products SET quantity=?, unit=?, updated_at=? WHERE id=?",
                      (info["quantity"], info["unit"], now, product_id))
@@ -681,8 +674,8 @@ def clean_info(data: dict) -> tuple[dict, str | None]:
                     return {}, f"{k} must be more than zero"
         elif k == "unit":
             v = v or None
-            if v is not None and v not in receipts.UNITS:
-                return {}, f'unit must be one of: {", ".join(receipts.UNITS)}'
+            if v is not None and v not in receipts.PACKAGE_UNITS:
+                return {}, f'unit must be one of: {", ".join(receipts.PACKAGE_UNITS)}'
         elif k == "storage":
             v = v or None
             if v is not None and v not in STORAGE:

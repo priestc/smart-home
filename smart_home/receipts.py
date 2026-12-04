@@ -120,8 +120,20 @@ def zone_label(zone: str | None) -> str:
     return NO_ZONE_LABEL if zone == NO_ZONE else zone or UNSORTED
 
 
-# Units for an item's quantity: a count, ounces or pounds
-UNITS = ["ea", "oz", "lb"]
+# Units for an item's quantity: a count, ounces, pounds, or gallons (fuel
+# pumped into a vehicle). A package's size (products.quantity) is never in
+# gallons: PACKAGE_UNITS.
+UNITS = ["ea", "oz", "lb", "gal"]
+PACKAGE_UNITS = ["ea", "oz", "lb"]
+# Fuel pumped into a vehicle, as printed or named on an "Auto & Fuel" line
+# (which also holds car products like filters and wax)
+_MOTOR_FUEL = re.compile(r"\b(gasoline|unleaded|unlead|unl|diesel|e85|e15)\b"
+                         r"|fuel purchase|\bpump\s*#?\d|\d\.\d+\s*gal(lons?)?\b", re.I)
+
+
+def is_motor_fuel(category: str | None, *texts: str | None) -> bool:
+    """Whether a receipt line is fuel pumped into a vehicle."""
+    return category == "Auto & Fuel" and any(t and _MOTOR_FUEL.search(t) for t in texts)
 # Not an item category: receipts.tax is reported under this name in summaries
 TAX_CATEGORY = "Sales Tax"
 
@@ -190,12 +202,32 @@ It may instead be a screenshot of an order in a store's website or app (e.g. a L
 - items: one entry per purchased line, top to bottom.
   - raw_text: the item's name exactly as printed, abbreviations and all (e.g. "GV 2% MLK GAL"). Leave out the price and item number. Keep markers such as "INST SV" (e.g. "INST SV LA CROIX VPF").
   - item_code: the item number, UPC or SKU printed on that line, digits only, or null if there isn't one. Walmart prints a 12-digit number after each item name; Sam's Club prints it before. Copy every digit carefully, and only from that same line. Savings and coupon lines usually have no number of their own: use null.
-  - quantity, unit and unit_price: only when the receipt prints an amount for that line, e.g. a weight "1.33 lb @ 5.12 /lb" gives quantity 1.33, unit "lb", unit_price 5.12; "2 @ 3.97" gives quantity 2, unit "ea", unit_price 3.97. Units are "ea", "oz" or "lb". Otherwise null for all three. The "@" line is printed on its own row next to the item: on Sam's Club receipts it is the row just ABOVE the item (e.g. "1.43 @ 5.12" above "MED SALAD" means 1.43 lb at 5.12 per lb), on Walmart receipts usually just below. A Sam's Club "@" line with a decimal amount and no unit is a weight in lb. unit_price is never the line's total_price: the total is the amount printed at the right of the item's own row (1.43 @ 5.12 gives total_price 7.32).
-  - description: Expand cryptic abbreviations into a readable description (e.g. "GV 2% MLK GAL" -> "Great Value 2% milk, 1 gal"). total_price is the line's final amount in dollars. A minus sign after the amount means it is negative: "2.00-" is -2.00. Discounts, coupons and instant savings are their own lines with a negative total_price, in the same category as the item they discount; describe them as e.g. "Instant savings: La Croix". On Sam's Club receipts "INST SV" means instant savings and is always negative, even if the minus sign is hard to see. Bottle deposits, bag fees and similar go in "Fees & Deposits". Do not include sales tax, subtotal, total, payment or change lines as items. Each price is on the same row as its item: if a line's price is faded or unreadable, use null for that line rather than taking a price from a neighbouring row.
+  - quantity, unit and unit_price: only when the receipt prints an amount for that line, e.g. a weight "1.33 lb @ 5.12 /lb" gives quantity 1.33, unit "lb", unit_price 5.12; "2 @ 3.97" gives quantity 2, unit "ea", unit_price 3.97. Units are "ea", "oz", "lb" or "gal". Otherwise null for all three. The "@" line is printed on its own row next to the item: on Sam's Club receipts it is the row just ABOVE the item (e.g. "1.43 @ 5.12" above "MED SALAD" means 1.43 lb at 5.12 per lb), on Walmart receipts usually just below. A Sam's Club "@" line with a decimal amount and no unit is a weight in lb. unit_price is never the line's total_price: the total is the amount printed at the right of the item's own row (1.43 @ 5.12 gives total_price 7.32).
+  - description: Expand cryptic abbreviations into a readable description (e.g. "GV 2% MLK GAL" -> "Great Value 2% milk, 1 gal"). total_price is the line's final amount in dollars. A minus sign after the amount means it is negative: "2.00-" is -2.00. Discounts, coupons and instant savings are their own lines with a negative total_price, in the same category as the item they discount; describe them as e.g. "Instant savings: La Croix". On Sam's Club receipts "INST SV" means instant savings and is always negative, even if the minus sign is hard to see. Bottle deposits, bag fees and similar go in "Fees & Deposits". Do not include sales tax, subtotal, total, payment or change lines as items.
+  - Fuel pumped into a vehicle (a gas station or a warehouse club's gas pumps) is one line: quantity is the gallons pumped and unit is "gal", unit_price is the price per gallon as printed (e.g. 3.199, all three decimals), and total_price is the amount paid for the fuel. Gas receipts print these in many ways: "6.251 G @ 3.199/G", "GALLONS 6.251  PRICE/GAL $3.199", "Pump 2 PREMIUM 8.817 GAL", "VOLUME 6.251 GAL". The gallons are never pounds or a count. raw_text is the fuel grade as printed (e.g. "UNLEADED", "PREMIUM"); item_code is null unless a product number is printed for it. Each price is on the same row as its item: if a line's price is faded or unreadable, use null for that line rather than taking a price from a neighbouring row.
 - category: choose the single best fit from: {", ".join(CATEGORIES)}. A restaurant meal or takeout is "Dining Out"; food bought at a store is "Groceries". Fuel for heating the home (wood pellets, firewood, heating oil or kerosene) is "Heating Fuel"; fuel for a vehicle is "Auto & Fuel". Salt for a water softener (solar crystals, pellets, potassium chloride) is "Water Softener Salt"; salt for food is "Groceries".
 - subtotal, tax, total: as printed, or null if missing. For restaurants, include any tip in total.
 - If the image is not a receipt or is unreadable, set is_receipt to false, leave items empty and explain why in notes.
 - notes: one or two short sentences on anything uncertain (e.g. a line you couldn't read), otherwise null."""
+
+
+def _fuel_gallons(qty, unit_price, total) -> tuple[float | None, str | None]:
+    """The gallons on a fuel line, whatever unit the model gave them: the
+    quantity it read, else the amount paid over the price per gallon. A
+    quantity that disagrees with total / price per gallon by more than two
+    cents is taken from those instead (the price and total are the clearest
+    numbers on a pump receipt)."""
+    try:
+        qty = float(qty) if qty is not None else None
+        unit_price = float(unit_price) if unit_price is not None else None
+    except (TypeError, ValueError):
+        qty = unit_price = None
+    if unit_price and unit_price > 0 and total > 0:
+        if qty is None or qty <= 0 or abs(qty * unit_price - total) > 0.02:
+            qty = round(total / unit_price, 3)
+    if qty is None or qty <= 0:
+        return None, None
+    return qty, "gal"
 
 
 class ReceiptError(Exception):
@@ -541,6 +573,8 @@ def _store_result(conn: sqlite3.Connection, rid: int, data: dict) -> None:
         if price > 0 and _SAVINGS_RE.search(f'{it.get("raw_text") or ""} {it["description"]}'):
             price = -price
         qty, unit = it.get("quantity"), it.get("unit")
+        if is_motor_fuel(it.get("category"), it.get("raw_text"), it["description"]):
+            qty, unit = _fuel_gallons(qty, it.get("unit_price"), price)
         if qty is None or unit not in UNITS or qty <= 0:
             qty, unit = None, None
         # First match the line to an existing product; a new one is made if none fits
