@@ -2173,7 +2173,7 @@ _DIFF_PAGE = """\
   <div class="btn-group">
     <div class="range-btns" id="sensor-btns">
       <button onclick="setSensorMode('diff', this)" id="btn-diff" class="active">Inside/outside difference</button>
-      <button onclick="setSensorMode('sun-shade-diff', this)" id="btn-sun-shade-diff">Shade/sun differential</button>
+      <button onclick="setSensorMode('sun-shade-diff', this)" id="btn-sun-shade-diff">East probe minus shade</button>
     </div>
   </div>
   <div class="btn-group">
@@ -2360,7 +2360,7 @@ function buildSensorDatasets(data, events, isMonth) {
   }
   if (activeModes.has('sun-shade-diff')) {
     const shadeLbl = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-shade');
-    const sunLbl   = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-sun');
+    const sunLbl   = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-shade-east');
     if (shadeLbl && sunLbl) {
       if (isMonth) {
         const years = [...new Set(data.map(r => r.year).filter(Boolean))].sort();
@@ -2602,7 +2602,7 @@ _TEMP_PAGE = """\
   </div>
   <div class="btn-group">
     <div class="range-btns" id="sensor-btns">
-      <button onclick="setSensorMode('outside-sun', this)" id="btn-outside-sun">Outside (sun)</button>
+      <button onclick="setSensorMode('outside-sun', this)" id="btn-outside-sun">Outside (east)</button>
       <button onclick="setSensorMode('outside-shade', this)" id="btn-outside-shade" class="active">Outside (shade)</button>
       <button onclick="setSensorMode('indoor-avg', this)" id="btn-indoor-avg" class="active">Indoor average</button>
       <button onclick="setSensorMode('solar', this)" id="btn-solar" class="active" title="Shade the chart by how hard the sun is hitting the solar panels">&#9728; Solar</button>
@@ -2809,13 +2809,13 @@ function buildSensorDatasets(data, events, isMonth) {
     return byKey;
   }
 
-  // Outside (sun)
+  // Outside (east)
   if (activeModes.has('outside-sun')) {
-    const lbl = allLabels.find(l => l.toLowerCase().replace(/[_\s]/g,'-') === 'outside-sun');
+    const lbl = allLabels.find(l => l.toLowerCase().replace(/[_\s]/g,'-') === 'outside-shade-east');
     if (lbl) {
       const pts = makePoints(data.filter(r => r.label === lbl), 'label', 'ts');
       Object.entries(pts).forEach(([key, points]) => {
-        datasets.push({ label: isMonth ? `Outside (sun) ${key.split(' ').pop()}` : 'Outside (sun)',
+        datasets.push({ label: isMonth ? `Outside (east) ${key.split(' ').pop()}` : 'Outside (east)',
           data: points, borderColor: '#e07820', backgroundColor: 'transparent',
           borderWidth: 1.5, pointRadius: 0, tension: 0 });
       });
@@ -2954,10 +2954,10 @@ function buildSensorDatasets(data, events, isMonth) {
     }
   }
 
-  // Shade/sun differential — outside-sun minus outside-shade
+  // East-probe differential — outside-shade-east minus the derived outside-shade (the morning sun on the east probe)
   if (activeModes.has('sun-shade-diff')) {
     const shadeLbl = allLabels.find(l => l.toLowerCase().replace(/[_\s]/g,'-') === 'outside-shade');
-    const sunLbl   = allLabels.find(l => l.toLowerCase().replace(/[_\s]/g,'-') === 'outside-sun');
+    const sunLbl   = allLabels.find(l => l.toLowerCase().replace(/[_\s]/g,'-') === 'outside-shade-east');
     if (shadeLbl && sunLbl) {
       if (isMonth) {
         const years = [...new Set(data.map(r => r.year).filter(Boolean))].sort();
@@ -3382,7 +3382,7 @@ _TYPICAL_DAY_PAGE = """\
   <div class="btn-group">
     <div class="btn-group-label">Sensors</div>
     <div class="range-btns" id="sensor-btns">
-      <button onclick="toggleSensor('outside-sun', this)" id="btn-outside-sun">Outside (sun)</button>
+      <button onclick="toggleSensor('outside-sun', this)" id="btn-outside-sun">Outside (east)</button>
       <button onclick="toggleSensor('outside-shade', this)" id="btn-outside-shade">Outside (shade)</button>
       <button onclick="toggleSensor('indoor-avg', this)" id="btn-indoor-avg">Indoor average</button>
     </div>
@@ -3509,10 +3509,10 @@ function buildTypicalDatasets(data) {
   function toDate(ts) { return new Date(ts.replace(' ', 'T')); }
 
   if (activeModes.has('outside-sun')) {
-    const lbl = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-sun');
+    const lbl = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-shade-east');
     if (lbl) {
       const pts = data.filter(r => r.label === lbl).map(r => ({ x: toDate(r.ts), y: r.temp_f })).sort((a,b)=>a.x-b.x);
-      datasets.push({ label: 'Outside (sun)', data: pts, borderColor: '#e07820',
+      datasets.push({ label: 'Outside (east)', data: pts, borderColor: '#e07820',
         backgroundColor: 'transparent', borderWidth: 2, pointRadius: 0, tension: 0 });
     }
   }

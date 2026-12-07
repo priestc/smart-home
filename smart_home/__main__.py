@@ -29,6 +29,12 @@ from smart_home.db import open_db, insert_reading, bulk_insert, insert_no_readin
 
 DEFAULT_DB = os.path.expanduser("~/.local/share/smart-home/readings.db")
 
+# "outside-shade" is not a physical sensor: each minute it's written as the lowest
+# reading among the probes labeled outside-shade-* (east and west), so the morning
+# sun on one of them doesn't spike the outside temperature.
+OUTSIDE_SHADE_LABEL = "outside-shade"
+_SHADE_PROBE_PREFIX = "outside-shade-"
+
 
 @click.group()
 def main():
@@ -1935,7 +1941,7 @@ def monitor(duration, verbose, db, no_db):
         outside_age = conn.execute("""
             SELECT julianday('now') - julianday(MIN(ts))
             FROM readings
-            WHERE label LIKE '%outside%' AND temp_f IS NOT NULL
+            WHERE label = 'outside-shade' AND temp_f IS NOT NULL
         """).fetchone()[0] or 0
         if inside_age >= 365 and outside_age >= 365:
             labels_with_enough_data.add("__in_out_diff__")
@@ -1989,7 +1995,7 @@ def monitor(duration, verbose, db, no_db):
             JOIN (
                 SELECT ts, AVG(temp_f) as avg_t
                 FROM readings
-                WHERE label LIKE '%outside%' AND temp_f IS NOT NULL
+                WHERE label = 'outside-shade' AND temp_f IS NOT NULL
                 GROUP BY ts
             ) o ON i.ts = o.ts
             GROUP BY hour
@@ -2191,6 +2197,26 @@ def monitor(duration, verbose, db, no_db):
                 high_res_buffer.setdefault(db_label, []).append(
                     (now.timestamp(), reading.temp_f)
                 )
+                if db_label.startswith(_SHADE_PROBE_PREFIX):
+                    shade = _outside_shade_min(now)
+                    if shade is not None:
+                        high_res_buffer.setdefault(OUTSIDE_SHADE_LABEL, []).append(
+                            (now.timestamp(), shade[0])
+                        )
+
+    def _outside_shade_min(now_dt):
+        """The coolest of the outside shade probes heard in the last 70 seconds, as
+        (temp_f, humidity), or None. Taking the lowest one cancels out whichever
+        probe the sun happens to be hitting (the east one in the morning)."""
+        probes = [r for addr, r in latest_reading.items()
+                  if (label_map.get(addr) or "").startswith(_SHADE_PROBE_PREFIX)
+                  and r.temp_f is not None
+                  and last_seen.get(addr) is not None
+                  and (now_dt - last_seen[addr]).total_seconds() < 70]
+        if not probes:
+            return None
+        coolest = min(probes, key=lambda r: r.temp_f)
+        return coolest.temp_f, coolest.humidity
 
     async def _backfill_pvvx(
         db_conn,
@@ -2452,6 +2478,14 @@ def monitor(duration, verbose, db, no_db):
                         "INSERT OR IGNORE INTO readings (ts, address, label, temp_f, humidity) VALUES (?,?,?,NULL,NULL)",
                         (ts, addr, label),
                     )
+            # The site's "outside-shade" is derived: the lowest of the outside-shade-* probes
+            if any((l or "").startswith(_SHADE_PROBE_PREFIX) for l in label_map.values()):
+                shade = _outside_shade_min(now_dt)
+                conn.execute(
+                    "INSERT OR IGNORE INTO readings (ts, address, label, temp_f, humidity) VALUES (?,?,?,?,?)",
+                    (ts, "derived", OUTSIDE_SHADE_LABEL,
+                     shade[0] if shade else None, shade[1] if shade else None),
+                )
             # Evaluate sensor events for every labeled sensor
             log_ts = now_dt.strftime("%H:%M:%S")
             for addr, label in label_map.items():
@@ -2644,10 +2678,11 @@ def monitor(duration, verbose, db, no_db):
                     sum(inside_humis) / len(inside_humis) if inside_humis else None,
                 )
 
-            outside_temps = [r.temp_f for r in latest_reading.values()
-                             if r.label and "outside" in r.label and r.temp_f is not None]
-            if inside_temps and outside_temps:
-                diff = sum(inside_temps) / len(inside_temps) - sum(outside_temps) / len(outside_temps)
+            shade = _outside_shade_min(now_dt)
+            if shade is not None:
+                _check_record(OUTSIDE_SHADE_LABEL, shade[0], shade[1])
+            if inside_temps and shade is not None:
+                diff = sum(inside_temps) / len(inside_temps) - shade[0]
                 _check_record("__in_out_diff__", diff, None)
 
     from smart_home import ecobee as _ecobee
@@ -2984,10 +3019,10 @@ def scan_once(timeout, verbose):
 def gatt_dump(sensor, mac_address):
     """Dump all GATT services for a sensor.
 
-    SENSOR can be a label name (e.g. 'outside-sun') or a MAC address.
+    SENSOR can be a label name (e.g. 'outside-shade-east') or a MAC address.
     Use --mac-address to force MAC address lookup.\n
     Examples:\n
-      smart-home gatt-dump outside-sun\n
+      smart-home gatt-dump outside-shade-east\n
       smart-home gatt-dump --mac-address A4:C1:38:F6:DD:80
     """
     if mac_address:
@@ -3025,7 +3060,7 @@ def gatt_dump(sensor, mac_address):
 def pvvx_history(sensor, count, verbose):
     """Read and display PVVX internal history for a sensor.
 
-    SENSOR can be a label name (e.g. 'outside-sun') or a MAC address.
+    SENSOR can be a label name (e.g. 'outside-shade-east') or a MAC address.
     Shows timestamps and the interval between records so you can verify
     the sensor's snapshot frequency.
     """
