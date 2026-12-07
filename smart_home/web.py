@@ -12963,7 +12963,31 @@ def api_solar_sun():
     for ts, typ, details in rows:
         d = by_day.setdefault(ts[:10], {'day': ts[:10], 'first': None, 'last': None})
         d['first' if typ == 'solar_on' else 'last'] = ts[11:19]
-    return jsonify({'start': start, 'days': list(by_day.values())})
+    # Sunrise and sunset at the house (the saved property's center), for comparison
+    sun_error = None
+    if by_day:
+        with _conn() as conn:
+            loc = conn.execute(
+                "SELECT center_lat, center_lon FROM property_polygon ORDER BY id DESC LIMIT 1").fetchone()
+        if not loc or loc['center_lat'] is None:
+            sun_error = 'No home location saved (draw the property on /map) — sunrise and sunset can’t be shown'
+        else:
+            try:
+                from astral import Observer
+                from astral.sun import sun
+                obs = Observer(latitude=loc['center_lat'], longitude=loc['center_lon'])
+                d = datetime.date.fromisoformat(min(by_day))
+                while d <= datetime.date.today():
+                    k = d.isoformat()
+                    st = sun(obs, date=d)  # UTC; astimezone() gives local time with that day's DST
+                    row = by_day.setdefault(k, {'day': k, 'first': None, 'last': None})
+                    row['sunrise'] = st['sunrise'].astimezone().strftime('%H:%M:%S')
+                    row['sunset'] = st['sunset'].astimezone().strftime('%H:%M:%S')
+                    d += datetime.timedelta(days=1)
+            except Exception as e:
+                sun_error = f'Couldn’t work out sunrise and sunset: {e}'
+    return jsonify({'start': start, 'days': sorted(by_day.values(), key=lambda r: r['day']),
+                    'sun_error': sun_error})
 
 
 @app.get("/api/solar/inverters")
@@ -13263,13 +13287,16 @@ async function loadSun() {
   const first = pts('first'), last = pts('last');
   const ds = [
     {label: 'Last light (dusk)', data: last, yAxisID: 'yDusk', borderColor: '#3d4a63', backgroundColor: '#3d4a63'},
+    {label: 'Sunset', data: pts('sunset'), yAxisID: 'yDusk', borderColor: '#8e9ab0', backgroundColor: '#8e9ab0', borderDash: [5, 4], pointRadius: 0},
     {label: 'First light (dawn)', data: first, yAxisID: 'yDawn', borderColor: C.prod, backgroundColor: C.prod},
+    {label: 'Sunrise', data: pts('sunrise'), yAxisID: 'yDawn', borderColor: '#f4a97f', backgroundColor: '#f4a97f', borderDash: [5, 4], pointRadius: 0},
   ];
-  for (const d of ds) Object.assign(d, {borderWidth: 2, pointRadius: data.days.length > 120 ? 0 : 2.5, pointHoverRadius: 4, tension: 0.2, spanGaps: false});
+  setError('sun-times', data.sun_error);
+  for (const d of ds) Object.assign(d, {pointRadius: d.pointRadius ?? (data.days.length > 120 ? 0 : 2.5), borderWidth: 2, pointHoverRadius: 4, tension: 0.2, spanGaps: false});
   const byDay = Object.fromEntries(data.days.map(d => [d.day, d]));
   if (sunChart) sunChart.destroy();
   document.getElementById('sun-note').textContent = data.days.length
-    ? 'The first and last minute each day that the panels produce anything at all. Cloudy evenings end early.'
+    ? 'The first and last minute each day that the panels produce anything at all, against sunrise and sunset (dashed). Cloudy evenings end early.'
     : 'No days recorded yet.';
   sunChart = new Chart(document.getElementById('sun-chart'), {
     type: 'line', data: {datasets: ds},
