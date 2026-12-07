@@ -198,6 +198,11 @@ def _inject_breadcrumbs(resp: Response) -> Response:
     return resp
 
 
+# The outside-shade-east/west probes only feed the derived "outside-shade"
+# reading (the lower of the two); the site never shows them on their own.
+_HIDE_PROBES = "label NOT LIKE 'outside-shade-%'"
+
+
 @app.get("/api/current")
 def current():
     """Latest reading for each sensor label, including water chemistry sensors."""
@@ -206,7 +211,7 @@ def current():
             SELECT label, temp_f, humidity, rssi, ts, 'reading' AS source
             FROM readings
             WHERE id IN (
-                SELECT MAX(id) FROM readings WHERE temp_f IS NOT NULL GROUP BY label
+                SELECT MAX(id) FROM readings WHERE temp_f IS NOT NULL AND label NOT LIKE 'outside-shade-%' GROUP BY label
             )
             UNION ALL
             SELECT label,
@@ -1019,6 +1024,8 @@ def history():
     if label:
         where.append("label = ?")
         params.append(label)
+    else:
+        where.append(_HIDE_PROBES)
     if start:
         where.append("ts >= ?")
         params.append(start)
@@ -1089,6 +1096,7 @@ def history_month():
             FROM readings
             WHERE strftime('%m', ts) = ?
               AND temp_f IS NOT NULL AND label IS NOT NULL
+              AND label NOT LIKE 'outside-shade-%'
             GROUP BY bucket, label, year
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs, month_str)).fetchall()
@@ -1132,6 +1140,7 @@ def history_day():
             FROM readings
             WHERE DATE(ts) = ?
               AND temp_f IS NOT NULL AND label IS NOT NULL
+              AND label NOT LIKE 'outside-shade-%'
             GROUP BY bucket, label
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs, date_str)).fetchall()
@@ -1159,7 +1168,7 @@ def history_typical_day():
     bucket_minutes = max(1, request.args.get("bucket_minutes", 10, type=int))
     bucket_secs = bucket_minutes * 60
 
-    where_parts = ["temp_f IS NOT NULL", "label IS NOT NULL"]
+    where_parts = ["temp_f IS NOT NULL", "label IS NOT NULL", _HIDE_PROBES]
     params = [bucket_secs, bucket_secs]
 
     if range_type == "days":
@@ -1211,6 +1220,7 @@ def history_year():
                 ROUND(AVG(temp_f), 1) AS temp_f
             FROM readings
             WHERE temp_f IS NOT NULL AND label IS NOT NULL
+              AND label NOT LIKE 'outside-shade-%'
             GROUP BY bucket, label, year
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs)).fetchall()
@@ -1235,7 +1245,7 @@ def trends():
                 ROUND(AVG(temp_f), 1) AS avg_f
             FROM readings
             WHERE ts >= DATE('now', '-1 year')
-              AND label IS NOT NULL
+              AND label IS NOT NULL AND label NOT LIKE 'outside-shade-%'
             GROUP BY DATE(ts), label
             ORDER BY date ASC
         """).fetchall()
@@ -1727,6 +1737,7 @@ def minmax_tod():
                     MAX(temp_f) OVER (PARTITION BY DATE(ts), label) AS day_max
                 FROM readings
                 WHERE temp_f IS NOT NULL AND label IS NOT NULL
+                  AND label NOT LIKE 'outside-shade-%'
                   AND ts >= DATE('now', '-1 year')
             )
             GROUP BY DATE(ts), label
@@ -2173,7 +2184,6 @@ _DIFF_PAGE = """\
   <div class="btn-group">
     <div class="range-btns" id="sensor-btns">
       <button onclick="setSensorMode('diff', this)" id="btn-diff" class="active">Inside/outside difference</button>
-      <button onclick="setSensorMode('sun-shade-diff', this)" id="btn-sun-shade-diff">East probe minus shade</button>
     </div>
   </div>
   <div class="btn-group">
@@ -2602,7 +2612,6 @@ _TEMP_PAGE = """\
   </div>
   <div class="btn-group">
     <div class="range-btns" id="sensor-btns">
-      <button onclick="setSensorMode('outside-sun', this)" id="btn-outside-sun">Outside (east)</button>
       <button onclick="setSensorMode('outside-shade', this)" id="btn-outside-shade" class="active">Outside (shade)</button>
       <button onclick="setSensorMode('indoor-avg', this)" id="btn-indoor-avg" class="active">Indoor average</button>
       <button onclick="setSensorMode('solar', this)" id="btn-solar" class="active" title="Shade the chart by how hard the sun is hitting the solar panels">&#9728; Solar</button>
@@ -3050,7 +3059,7 @@ async function loadColors() {
   }
 
   // Apply colors to static sensor buttons
-  [['btn-outside-sun','outside-sun'],['btn-outside-shade','outside-shade'],['btn-indoor-avg','indoor-avg'],['btn-solar','solar']].forEach(([id,m]) => {
+  [['btn-outside-shade','outside-shade'],['btn-indoor-avg','indoor-avg'],['btn-solar','solar']].forEach(([id,m]) => {
     const btn = document.getElementById(id);
     if (btn) applyBtnColor(btn, modeColor(m), activeModes.has(m));
   });
@@ -3382,7 +3391,6 @@ _TYPICAL_DAY_PAGE = """\
   <div class="btn-group">
     <div class="btn-group-label">Sensors</div>
     <div class="range-btns" id="sensor-btns">
-      <button onclick="toggleSensor('outside-sun', this)" id="btn-outside-sun">Outside (east)</button>
       <button onclick="toggleSensor('outside-shade', this)" id="btn-outside-shade">Outside (shade)</button>
       <button onclick="toggleSensor('indoor-avg', this)" id="btn-indoor-avg">Indoor average</button>
     </div>
@@ -3657,7 +3665,7 @@ async function loadColors() {
   } else {
     existingRoomBtns.forEach(b => applyBtnColor(b, modeColor(b.dataset.room), activeModes.has(b.dataset.room)));
   }
-  [['btn-outside-sun','outside-sun'],['btn-outside-shade','outside-shade'],['btn-indoor-avg','indoor-avg']].forEach(([id,m]) => {
+  [['btn-outside-shade','outside-shade'],['btn-indoor-avg','indoor-avg']].forEach(([id,m]) => {
     const btn = document.getElementById(id);
     if (btn) applyBtnColor(btn, modeColor(m), activeModes.has(m));
   });
