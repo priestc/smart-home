@@ -4731,7 +4731,7 @@ _SENSORS_PAGE = """\
       <thead><tr><th>Sensor</th><th>Installed</th><th>Level</th><th>Battery</th><th class="num">In service</th><th class="num">Used</th><th class="num">Drain</th></tr></thead>
       <tbody id="installs"><tr><td colspan="7">Loading&hellip;</td></tr></tbody>
     </table>
-    <div class="note">A replacement is found when a sensor's battery level jumps up; a sensor's first reading is its first battery. Choose which battery went in: a new one from a purchase, one moved from another sensor, or a sensor's original.</div>
+    <div class="note">A replacement is found when a sensor's battery level jumps up; a sensor's first reading is its first battery. Each replacement is a fresh battery: choose the purchase it came from. Installs marked Other are left out of the brand benchmarks.</div>
   </div>
   <div class="chart-wrap">
     <h2>Battery brands</h2>
@@ -4914,7 +4914,7 @@ async function loadChart() {
     .filter(ds => ds.data.some(p => p.y != null));
   // A triangle where each battery went in
   const marks = (batteryInfo?.installs || [])
-    .filter(ins => ins.how === 'jump' && activeBattery.has(ins.label))
+    .filter(ins => ins.how !== 'first_reading' && activeBattery.has(ins.label))
     .map(ins => ({ x: new Date(ins.installed_ts.replace(' ', 'T')).getTime(), y: ins.after_pct }))
     .filter(p => !xMin || p.x >= xMin.getTime());
   if (marks.length) batteryChart.data.datasets.push({
@@ -4933,35 +4933,24 @@ function fmtTs(ts) {
   return new Date(ts.replace(' ', 'T')).toLocaleString([], {month:'short', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit'});
 }
 function batteryOptions(ins, info) {
-  const cur = ins.ignored ? 'ignore' : ins.battery_id ? `battery:${ins.battery_id}` : '';
+  const cur = ins.kind === 'new' ? `new:${ins.receipt_item_id}` : (ins.kind || '');
   const opt = (v, text) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(text)}</option>`;
-  let h = opt('', 'Choose which battery went in…');
+  let h = opt('', 'Choose which battery went in…') + opt('original', 'Original (came with the sensor)');
   if (info.purchases.length) {
-    h += '<optgroup label="A new battery from a purchase">' + info.purchases.map(p =>
-      opt(`purchase:${p.receipt_item_id}`, `${p.name} (${p.merchant || '?'}, ${p.date || '?'}) — ${p.used} used so far`)).join('') + '</optgroup>';
+    h += '<optgroup label="A new battery from">' + info.purchases.map(p =>
+      opt(`new:${p.receipt_item_id}`, `${p.name} (${p.merchant || '?'}, ${p.date || '?'}) — ${p.used} used so far`)).join('') + '</optgroup>';
   }
-  if (info.batteries.length) {
-    h += '<optgroup label="A battery already known">' + info.batteries.map(b =>
-      opt(`battery:${b.id}`, b.name + (b.in_sensor ? ` — in ${b.in_sensor}` : b.last_sensor ? ` — last in ${b.last_sensor}` : ''))).join('') + '</optgroup>';
-  }
-  const known = new Set(info.batteries.filter(b => b.origin_address).map(b => b.origin_address));
-  const originals = info.sensors.filter(s => !known.has(s.address));
-  if (originals.length) {
-    h += '<optgroup label="The original battery that came with">' + originals.map(s =>
-      opt(`original:${s.address}`, s.address === ins.address ? `${s.label} (this sensor)` : s.label)).join('') + '</optgroup>';
-  }
-  h += opt('ignore', 'Not a battery replacement');
-  return h;
+  return h + opt('other', 'Other (leave out of the benchmarks)') + opt('ignore', 'Not a battery replacement');
 }
 function renderBatteries(info) {
   const rows = info.installs.map(ins => {
-    const level = ins.how === 'jump' ? `${ins.before_pct}% → ${ins.after_pct}%` : `first reading ${ins.after_pct ?? '?'}%`;
+    const level = ins.how === 'first_reading' ? `first reading ${ins.after_pct ?? '?'}%` : `${ins.before_pct}% → ${ins.after_pct}%`;
     const until = ins.removed_ts ? `until ${fmtTs(ins.removed_ts)}` : 'in place';
     return `<tr>
       <td>${esc(ins.label)}</td>
       <td title="${esc(until)}">${esc(fmtTs(ins.installed_ts))}</td>
       <td>${esc(level)}</td>
-      <td><select class="${ins.battery_id ? '' : 'unset'}" onchange="chooseBattery(${ins.id}, this.value)">${batteryOptions(ins, info)}</select></td>
+      <td><select class="${ins.kind ? '' : 'unset'}" onchange="chooseBattery(${ins.id}, this.value)">${batteryOptions(ins, info)}</select></td>
       <td class="num">${ins.days} d${ins.removed_ts ? '' : ' so far'}</td>
       <td class="num">${ins.used_pct == null ? '—' : ins.start_pct + '% → ' + ins.end_pct + '%'}</td>
       <td class="num">${ins.pct_per_day == null ? '—' : ins.pct_per_day.toFixed(2) + '%/day'}</td>
