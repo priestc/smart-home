@@ -594,35 +594,67 @@ def assign_taken_for(db_path: str, photo_id: int, product_id: int, receipt_id: i
 
 
 def needing_photos(conn: sqlite3.Connection, days: int = RECENT_DAYS) -> list[dict]:
-    """Products bought in the last `days` (on a scanned receipt) that have no
-    picture (front photo) yet, most recently bought first, with the receipt
-    they were last bought on and the photos of other kinds they already have.
+    """Products bought in the last `days` (on a scanned receipt) that still
+    need a photo, most recently bought first, with the receipt they were last
+    bought on, the photos they already have (photo_kinds) and the ones still
+    to take (missing, in KINDS order). A product needs:
+      - a front photo, if it has no picture;
+      - a net weight photo, if it has no size (neither net weight nor count);
+      - a Nutrition Facts photo, if it's a grocery (zone Grocery) without
+        nutrition facts.
+    A photo of that kind still being read counts as taken (it's not asked for
+    again until it's read and turns out to have no answer). A product without
+    a picture keeps its old list (label, plus the net weight and nutrition
+    photos it has none of yet, nutrition for groceries or products not sorted
+    into a zone yet).
     Savings/coupon lines (not a positive price) aren't products. Older
-    products without a picture aren't listed: they get one only when they're
-    bought again. Lines that aren't products aren't listed either: fees and
-    deposits, restaurant meals (NOT_PRODUCT_CATEGORIES) and vehicle fuel."""
+    products aren't listed: they come back when they're bought again. Lines
+    that aren't products aren't listed either: fees and deposits, restaurant
+    meals (NOT_PRODUCT_CATEGORIES) and vehicle fuel."""
     since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
     day = "COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10))"
     rows = conn.execute(f"""
-        SELECT p.id, p.name, p.zone, i.raw_text, i.receipt_id, r.merchant, {day} AS day, i.category, i.description
+        SELECT p.id, p.name, p.zone, i.raw_text, i.receipt_id, r.merchant, {day} AS day, i.category, i.description,
+               EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND {FRONT_SQL}) AS has_front,
+               (p.quantity IS NOT NULL OR p.count IS NOT NULL) AS has_size,
+               EXISTS (SELECT 1 FROM product_nutrition n WHERE n.product_id = p.id) AS has_nutrition
         FROM receipt_items i
         JOIN receipts r ON r.id = i.receipt_id
         JOIN products p ON p.id = i.product_id
         WHERE r.kind = 'receipt' AND r.status = 'done' AND i.total_price > 0 AND {day} >= ?
           AND i.category NOT IN ({", ".join("?" * len(NOT_PRODUCT_CATEGORIES))})
-          AND NOT EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND {FRONT_SQL})
         ORDER BY {day} DESC, r.uploaded_at DESC, i.position
     """, (since, *NOT_PRODUCT_CATEGORIES)).fetchall()
     out, seen = [], set()
-    for pid, name, zone, raw, rid, merchant, d, category, desc in rows:
+    for pid, name, zone, raw, rid, merchant, d, category, desc, has_front, has_size, has_nutrition in rows:
         if pid in seen or is_motor_fuel(category, raw, desc, name):
             continue
         seen.add(pid)
-        kinds = [k for (k,) in conn.execute(
-            "SELECT DISTINCT kind FROM product_photos WHERE product_id=? AND kind IS NOT NULL", (pid,))]
+        photos = conn.execute("SELECT COALESCE(kind, 'front'), info_status FROM product_photos WHERE product_id=?",
+                              (pid,)).fetchall()
+        kinds = sorted({k for k, _ in photos if k != "front" or has_front}, key=_kind_order)
+        reading = {k for k, st in photos if st in (None, "reading")}
+        if not has_front:
+            # No picture yet: the label, and the other parts it has no photo of
+            grocery = zone in (None, "Grocery")
+            missing = ["front"] + [k for k in ("nutrition", "net_weight") if k not in kinds
+                                   and (k != "nutrition" or grocery)]
+        else:
+            missing = []
+            if zone == "Grocery" and not has_nutrition and "nutrition" not in reading:
+                missing.append("nutrition")
+            if not has_size and "net_weight" not in reading and "front" not in reading:
+                missing.append("net_weight")
+        if not missing:
+            continue
         out.append({"product_id": pid, "name": name, "raw_text": raw or name, "zone": zone,
-                    "receipt_id": rid, "merchant": merchant, "day": d, "photo_kinds": kinds})
+                    "receipt_id": rid, "merchant": merchant, "day": d, "photo_kinds": kinds,
+                    "missing": sorted(missing, key=_kind_order)})
     return out
+
+
+def _kind_order(kind: str) -> int:
+    return KINDS.index(kind) if kind in KINDS else len(KINDS)
 
 
 def read_unread(db_path: str) -> int:

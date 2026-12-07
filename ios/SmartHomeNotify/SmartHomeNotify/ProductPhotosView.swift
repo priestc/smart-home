@@ -29,6 +29,8 @@ struct ProductPhoto: Codable, Identifiable {
 enum PhotoKind: String, CaseIterable, Codable {
     case front, nutrition, net_weight
 
+    var order: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+
     var title: String {
         switch self {
         case .front:      return "Label"
@@ -50,7 +52,8 @@ enum PhotoKind: String, CaseIterable, Codable {
     }
 }
 
-/// An item bought recently whose product has no picture (label photo) yet.
+/// An item bought recently whose product still needs a photo: its label, or
+/// (when it has one) the net weight or Nutrition Facts it has no data for.
 struct NeedingItem: Codable, Identifiable {
     let product_id: Int
     let name: String
@@ -59,15 +62,28 @@ struct NeedingItem: Codable, Identifiable {
     let receipt_id: Int         // the receipt it was last bought on
     let merchant: String?
     let day: String             // YYYY-MM-DD
-    var photo_kinds: [String]   // photos it already has (e.g. nutrition), not the label
+    var photo_kinds: [String]   // photos it already has (e.g. nutrition)
+    var missing: [String]?      // the photos the server still wants (nil from older servers)
+    var taken: [String]? = nil  // photos taken on this phone since the list was loaded
     var id: Int { product_id }
 
-    /// The photos still to take: Nutrition Facts only for groceries (or not sorted yet)
+    /// The photos still to take
     var kindsToTake: [PhotoKind] {
-        PhotoKind.allCases.filter { kind in
-            if kind == .nutrition && zone != nil && zone != "Grocery" { return false }
-            return kind == .front || !photo_kinds.contains(kind.rawValue)
+        let done = taken ?? []
+        guard let missing else {
+            // Older server: the label, plus the other parts it has no photo of
+            // (Nutrition Facts only for groceries or not sorted yet)
+            return PhotoKind.allCases.filter { kind in
+                if kind == .nutrition && zone != nil && zone != "Grocery" { return false }
+                return kind == .front || !(photo_kinds + done).contains(kind.rawValue)
+            }
         }
+        return PhotoKind.allCases.filter { missing.contains($0.rawValue) && !done.contains($0.rawValue) }
+    }
+
+    /// What it still needs, for its row: "Needs Nutrition Facts, Net weight"
+    var needsText: String {
+        kindsToTake.map(\.title).joined(separator: ", ")
     }
 }
 
@@ -206,18 +222,21 @@ final class ProductPhotosStore: ObservableObject {
         needingLoaded = true
     }
 
-    /// Items to photograph, leaving out those whose label photo is still being sent
+    /// Items to photograph, leaving out those with every photo they need taken or still being sent
     var needingShown: [NeedingItem] {
         needing.filter { item in
-            !pending.contains { $0.takenFor?.productId == item.product_id && $0.takenFor?.kind == PhotoKind.front.rawValue }
+            item.kindsToTake.contains { kind in
+                !pending.contains { $0.takenFor?.productId == item.product_id && $0.takenFor?.kind == kind.rawValue }
+            }
         }
     }
 
     /// A photo of `kind` was taken for `productId`; shown on its row until the list is reloaded.
     func noteTaken(productId: Int, kind: PhotoKind) {
-        guard let i = needing.firstIndex(where: { $0.product_id == productId }),
-              !needing[i].photo_kinds.contains(kind.rawValue) else { return }
-        needing[i].photo_kinds.append(kind.rawValue)
+        guard let i = needing.firstIndex(where: { $0.product_id == productId }) else { return }
+        var done = needing[i].taken ?? []
+        if !done.contains(kind.rawValue) { done.append(kind.rawValue) }
+        needing[i].taken = done
     }
 
     func refresh() async {
@@ -507,8 +526,8 @@ struct ProductPhotosView: View {
         if hasCamera {
             capture = CaptureSession(item: item, kinds: item.kindsToTake)
         } else {
-            // No camera (e.g. the simulator): choose the label photo from the library
-            libraryTarget = (item, .front)
+            // No camera (e.g. the simulator): choose the first photo it needs from the library
+            libraryTarget = (item, item.kindsToTake.first ?? .front)
             showLibrary = true
         }
     }
@@ -535,10 +554,17 @@ private struct NeedingRow: View {
                 if item.raw_text != item.name {
                     Text(item.raw_text).font(.caption.monospaced()).foregroundColor(.secondary)
                 }
-                let has = item.photo_kinds.map { PhotoKind.title(of: $0) }
+                let has = Array(Set(item.photo_kinds + (item.taken ?? [])))
+                    .filter { k in !item.kindsToTake.contains { $0.rawValue == k } }
+                    .sorted { (PhotoKind(rawValue: $0)?.order ?? 9) < (PhotoKind(rawValue: $1)?.order ?? 9) }
+                    .map { PhotoKind.title(of: $0) }
                 if !has.isEmpty {
                     Label("Has \(has.joined(separator: ", "))", systemImage: "checkmark.circle")
                         .font(.caption).foregroundColor(.green)
+                }
+                if !item.needsText.isEmpty && item.kindsToTake != [.front] {
+                    Label("Needs \(item.needsText)", systemImage: "camera.viewfinder")
+                        .font(.caption).foregroundColor(.orange)
                 }
             }
             Spacer()
