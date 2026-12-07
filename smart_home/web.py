@@ -4691,6 +4691,13 @@ _SENSORS_PAGE = """\
     .res-row { display: flex; align-items: center; gap: .6rem; margin-bottom: 1.2rem; }
     .res-row label { font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; }
     .res-row select { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .3rem .7rem; font-size: .85rem; font-weight: 500; cursor: pointer; }
+    table.bt { width: 100%; border-collapse: collapse; font-size: .85rem; }
+    table.bt th { text-align: left; font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; padding: .4rem .5rem; border-bottom: 1px solid #e0e8f0; }
+    table.bt td { padding: .45rem .5rem; border-bottom: 1px solid #f0f4f8; vertical-align: middle; }
+    table.bt td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    table.bt select { max-width: 30rem; width: 100%; border: 1px solid #d0dce8; border-radius: 6px; padding: .25rem .4rem; font-size: .82rem; background: #fff; color: #1a2535; }
+    table.bt select.unset { border-color: #e07820; background: #fff6ee; }
+    .note { font-size: .78rem; color: #7a90a8; margin-top: .6rem; }
   </style>
 </head>
 <body>
@@ -4718,6 +4725,22 @@ _SENSORS_PAGE = """\
     </div>
   </div>
   <div class="chart-wrap"><h2>Battery (%)</h2><canvas id="chart-battery" height="80"></canvas></div>
+  <div class="chart-wrap">
+    <h2>Battery replacements</h2>
+    <table class="bt">
+      <thead><tr><th>Sensor</th><th>Installed</th><th>Level</th><th>Battery</th><th class="num">In service</th><th class="num">Used</th><th class="num">Drain</th></tr></thead>
+      <tbody id="installs"><tr><td colspan="7">Loading&hellip;</td></tr></tbody>
+    </table>
+    <div class="note">A replacement is found when a sensor's battery level jumps up; a sensor's first reading is its first battery. Choose which battery went in: a new one from a purchase, one moved from another sensor, or a sensor's original.</div>
+  </div>
+  <div class="chart-wrap">
+    <h2>Battery brands</h2>
+    <table class="bt">
+      <thead><tr><th>Brand</th><th class="num">Installs</th><th class="num">Days in service</th><th class="num">Used</th><th class="num">Drain</th><th class="num">Projected life</th></tr></thead>
+      <tbody id="brands"><tr><td colspan="6">Loading&hellip;</td></tr></tbody>
+    </table>
+    <div class="note">Drain is percent of battery level per day across every install of that brand at least 3 days long; projected life is how long 100% would last at that rate.</div>
+  </div>
 <script>
 function showNetworkError(msg) {
   let el = document.getElementById('_net_err');
@@ -4889,10 +4912,86 @@ async function loadChart() {
       borderWidth: 1.5, pointRadius: 0, tension: 0,
     }))
     .filter(ds => ds.data.some(p => p.y != null));
+  // A triangle where each battery went in
+  const marks = (batteryInfo?.installs || [])
+    .filter(ins => ins.how === 'jump' && activeBattery.has(ins.label))
+    .map(ins => ({ x: new Date(ins.installed_ts.replace(' ', 'T')), y: ins.after_pct }))
+    .filter(p => !xMin || p.x >= xMin);
+  if (marks.length) batteryChart.data.datasets.push({
+    label: 'Battery replaced', type: 'scatter', data: marks, pointStyle: 'triangle',
+    pointRadius: 7, borderColor: '#1a2535', backgroundColor: '#1a2535', showLine: false,
+  });
   batteryChart.update();
 }
 
-loadSensors().then(loadChart);
+// ── Battery replacements ─────────────────────────────────────────────────────
+let batteryInfo = null;
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtTs(ts) {
+  return new Date(ts.replace(' ', 'T')).toLocaleString([], {month:'short', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit'});
+}
+function batteryOptions(ins, info) {
+  const cur = ins.ignored ? 'ignore' : ins.battery_id ? `battery:${ins.battery_id}` : '';
+  const opt = (v, text) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(text)}</option>`;
+  let h = opt('', 'Choose which battery went in…');
+  if (info.purchases.length) {
+    h += '<optgroup label="A new battery from a purchase">' + info.purchases.map(p =>
+      opt(`purchase:${p.receipt_item_id}`, `${p.name} (${p.merchant || '?'}, ${p.date || '?'}) — ${p.used} used so far`)).join('') + '</optgroup>';
+  }
+  if (info.batteries.length) {
+    h += '<optgroup label="A battery already known">' + info.batteries.map(b =>
+      opt(`battery:${b.id}`, b.name + (b.in_sensor ? ` — in ${b.in_sensor}` : b.last_sensor ? ` — last in ${b.last_sensor}` : ''))).join('') + '</optgroup>';
+  }
+  const known = new Set(info.batteries.filter(b => b.origin_address).map(b => b.origin_address));
+  const originals = info.sensors.filter(s => !known.has(s.address));
+  if (originals.length) {
+    h += '<optgroup label="The original battery that came with">' + originals.map(s =>
+      opt(`original:${s.address}`, s.address === ins.address ? `${s.label} (this sensor)` : s.label)).join('') + '</optgroup>';
+  }
+  h += opt('ignore', 'Not a battery replacement');
+  return h;
+}
+function renderBatteries(info) {
+  const rows = info.installs.map(ins => {
+    const level = ins.how === 'jump' ? `${ins.before_pct}% → ${ins.after_pct}%` : `first reading ${ins.after_pct ?? '?'}%`;
+    const until = ins.removed_ts ? `until ${fmtTs(ins.removed_ts)}` : 'in place';
+    return `<tr>
+      <td>${esc(ins.label)}</td>
+      <td title="${esc(until)}">${esc(fmtTs(ins.installed_ts))}</td>
+      <td>${esc(level)}</td>
+      <td><select class="${ins.battery_id ? '' : 'unset'}" onchange="chooseBattery(${ins.id}, this.value)">${batteryOptions(ins, info)}</select></td>
+      <td class="num">${ins.days} d${ins.removed_ts ? '' : ' so far'}</td>
+      <td class="num">${ins.used_pct == null ? '—' : ins.start_pct + '% → ' + ins.end_pct + '%'}</td>
+      <td class="num">${ins.pct_per_day == null ? '—' : ins.pct_per_day.toFixed(2) + '%/day'}</td>
+    </tr>`;
+  });
+  document.getElementById('installs').innerHTML = rows.join('') || '<tr><td colspan="7">No batteries found yet.</td></tr>';
+  document.getElementById('brands').innerHTML = info.brands.map(g => `<tr>
+      <td>${esc(g.brand)}</td><td class="num">${g.installs}</td><td class="num">${g.days}</td>
+      <td class="num">${g.used_pct}%</td><td class="num">${g.pct_per_day.toFixed(2)}%/day</td>
+      <td class="num">${g.projected_days == null ? '—' : g.projected_days + ' days (' + (g.projected_days / 365).toFixed(1) + ' yr)'}</td>
+    </tr>`).join('') || '<tr><td colspan="6">Choose the batteries above to see brands here.</td></tr>';
+}
+async function loadBatteries() {
+  try {
+    batteryInfo = await fetchJSON('/api/batteries');
+  } catch (e) {
+    document.getElementById('installs').innerHTML = `<tr><td colspan="7" style="color:#b00">Couldn't load battery replacements: ${esc(e.message)}</td></tr>`;
+    return;
+  }
+  renderBatteries(batteryInfo);
+}
+async function chooseBattery(id, choice) {
+  try {
+    await fetchJSON(`/api/batteries/install/${id}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({choice})});
+  } catch (e) { /* shown in the error banner */ }
+  await loadBatteries();
+  loadChart();
+}
+
+Promise.all([loadSensors(), loadBatteries()]).then(loadChart);
 setInterval(() => loadSensors().then(loadChart), 30000);
 </script>
 </body>
@@ -4902,6 +5001,30 @@ setInterval(() => loadSensors().then(loadChart), 30000);
 @app.get("/chart/sensors")
 def chart_sensors():
     return Response(_SENSORS_PAGE, mimetype="text/html")
+
+
+@app.get("/api/batteries")
+def api_batteries():
+    """Battery installs in the sensors, the batteries that can be chosen for
+    them, and the per-brand drain benchmark (see batteries.summary)."""
+    from smart_home import batteries as _batteries
+    with _conn() as conn:
+        return jsonify(_batteries.summary(conn, {a: l for a, l in _labels.load().items() if l}))
+
+
+@app.post("/api/batteries/install/<int:install_id>")
+def api_battery_install(install_id):
+    """Set which battery went in at an install: body {"choice": ...}, see batteries.choose."""
+    from smart_home import batteries as _batteries
+    choice = (request.get_json(silent=True) or {}).get("choice")
+    if choice is None:
+        return jsonify({"error": "choice is required"}), 400
+    with _conn() as conn:
+        try:
+            _batteries.choose(conn, install_id, choice)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True})
 
 
 _SIGNAL_PAGE = """\
@@ -5251,6 +5374,7 @@ def events_page():
         "sensor_offline": "Sensor Offline",
         "sensor_online": "Sensor Online",
         "battery_low": "Battery Low",
+        "battery_replaced": "Battery Replaced",
     }
     html = """<!DOCTYPE html>
 <html lang="en">
@@ -5321,7 +5445,7 @@ async function load() {
   }
   tbody.innerHTML = data.map(e => {
     const label = EVENT_LABELS[e.event_type] || e.event_type;
-    const badgeClass = e.event_type === "sun_shade_parity" ? "badge-sun" : e.event_type === "sensor_offline" ? "badge-off" : e.event_type === "sensor_online" ? "badge-on" : e.event_type === "battery_low" ? "badge-bat" : "badge-io";
+    const badgeClass = e.event_type === "sun_shade_parity" ? "badge-sun" : e.event_type === "sensor_offline" ? "badge-off" : e.event_type === "sensor_online" ? "badge-on" : e.event_type === "battery_low" ? "badge-bat" : e.event_type === "battery_replaced" ? "badge-on" : "badge-io";
     const ts = e.ts.replace(" ", "T");
     const timeStr = new Date(ts).toLocaleString();
     const val = e.value != null ? `${e.value.toFixed(1)}&deg;F` : "&mdash;";
@@ -5720,6 +5844,7 @@ const EV_LABELS = {
   sensor_offline:        ["Sensor Offline",          "b-off"],
   sensor_online:         ["Sensor Online",           "b-on"],
   battery_low:           ["Battery Low",             "b-bat"],
+  battery_replaced:      ["Battery Replaced",        "b-on"],
   sun_shade_parity:      ["Sun / Shade Parity",      "b-sun"],
   inside_outside_parity: ["Inside / Outside Parity", "b-io"],
 };

@@ -2612,6 +2612,24 @@ def monitor(duration, verbose, db, no_db):
             _last_record_check_hour = now_hour
             h_str = f"{now_hour % 12 or 12}{'AM' if now_hour < 12 else 'PM'}"
 
+            # Battery replacements: a sensor's battery level jumping up
+            try:
+                from smart_home import batteries as _batteries
+                for ins in _batteries.detect(conn, {a: l for a, l in label_map.items() if l}):
+                    details = f"{ins['label']} battery {ins['before_pct']}% → {ins['after_pct']}%"
+                    conn.execute(
+                        "INSERT OR IGNORE INTO temperature_events (ts, event_type, value, details) VALUES (?,?,?,?)",
+                        (ins["installed_ts"], "battery_replaced", ins["after_pct"], details),
+                    )
+                    conn.commit()
+                    _push.send_notification(
+                        title="Battery replaced",
+                        body=f"{details}. Pick which battery went in on the Sensor Battery Life page.",
+                    )
+                    click.echo(f"[{log_ts}] Battery replacement detected: {details} at {ins['installed_ts']}")
+            except Exception as e:
+                click.echo(f"[{log_ts}] Battery replacement check failed: {e}")
+
             def _check_record(label_key: str, temp: float | None, humi: float | None) -> None:
                 if label_key not in labels_with_enough_data:
                     return

@@ -745,6 +745,8 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     _migrate_known_items_to_products(conn)
+    from smart_home import batteries as _batteries
+    _batteries.ensure_schema(conn)
     conn.commit()
     return conn
 
