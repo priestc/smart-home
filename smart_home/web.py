@@ -201,17 +201,24 @@ def _inject_breadcrumbs(resp: Response) -> Response:
 # The outside-shade-east/west probes only feed the derived "outside-shade"
 # reading (the lower of the two); the site never shows them on their own.
 _HIDE_PROBES = "label NOT LIKE 'outside-shade-%'"
+# With ?sensors=physical (the battery page), it's the other way around: every
+# real sensor, probes included, and not the derived reading, which has no battery.
+_PHYSICAL_ONLY = "COALESCE(address, '') != 'derived'"
+
+
+def _sensor_filter() -> str:
+    return _PHYSICAL_ONLY if request.args.get("sensors") == "physical" else _HIDE_PROBES
 
 
 @app.get("/api/current")
 def current():
     """Latest reading for each sensor label, including water chemistry sensors."""
     with _conn() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT label, temp_f, humidity, rssi, ts, 'reading' AS source
             FROM readings
             WHERE id IN (
-                SELECT MAX(id) FROM readings WHERE temp_f IS NOT NULL AND label NOT LIKE 'outside-shade-%' GROUP BY label
+                SELECT MAX(id) FROM readings WHERE temp_f IS NOT NULL AND {_sensor_filter()} GROUP BY label
             )
             UNION ALL
             SELECT label,
@@ -1024,8 +1031,6 @@ def history():
     if label:
         where.append("label = ?")
         params.append(label)
-    else:
-        where.append(_HIDE_PROBES)
     if start:
         where.append("ts >= ?")
         params.append(start)
@@ -1034,6 +1039,9 @@ def history():
         params.append(end)
 
     where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    # Readings only (pool_readings has no derived rows or probes); a label asked
+    # for by name is always returned.
+    rwhere_sql = where_sql if label else " WHERE " + " AND ".join(where + [_sensor_filter()])
     limit_sql = f" LIMIT {limit}" if limit is not None else ""
 
     if bucket > 1:
@@ -1046,7 +1054,7 @@ def history():
                 ROUND(AVG(humidity), 2) AS humidity,
                 ROUND(AVG(rssi), 0)     AS rssi,
                 ROUND(AVG(battery), 0)  AS battery
-            FROM readings{where_sql}
+            FROM readings{rwhere_sql}
             GROUP BY CAST(strftime('%s', ts) AS INTEGER) / {bucket_secs}, label
             UNION ALL
             SELECT
@@ -1062,7 +1070,7 @@ def history():
         """
     else:
         sql = f"""
-            SELECT ts, label, temp_f, humidity, rssi, battery FROM readings{where_sql}
+            SELECT ts, label, temp_f, humidity, rssi, battery FROM readings{rwhere_sql}
             UNION ALL
             SELECT ts, label, ROUND(CASE WHEN temp_c IS NOT NULL THEN temp_c * 9.0/5.0 + 32 END, 2) AS temp_f, NULL AS humidity, rssi, battery FROM pool_readings{where_sql}
             ORDER BY ts ASC{limit_sql}
@@ -4884,7 +4892,7 @@ function localISO(d) {
 }
 
 async function loadSensors() {
-  const data = await fetchJSON("/api/current");
+  const data = await fetchJSON("/api/current?sensors=physical");
   const labels = data.map(s => s.label).filter(Boolean).sort();
   labels.forEach((lbl, i) => { colorMap[lbl] = COLORS[i % COLORS.length]; });
 
@@ -4909,7 +4917,7 @@ async function loadChart() {
   if (mode === "recent") {
     const xMax = new Date(Date.now() + offsetMs);
     const xMin = new Date(xMax - rangeDays * 86400000);
-    const params = `start=${localISO(xMin)}&end=${localISO(xMax)}&bucket_minutes=${getBucket()}`;
+    const params = `start=${localISO(xMin)}&end=${localISO(xMax)}&bucket_minutes=${getBucket()}&sensors=physical`;
     data = await fetchJSON(`/api/history?${params}`);
     batteryChart.options.scales.x.min = xMin;
     batteryChart.options.scales.x.max = xMax;
