@@ -12986,6 +12986,19 @@ def api_solar_sun():
                     d += datetime.timedelta(days=1)
             except Exception as e:
                 sun_error = f'Couldn’t work out sunrise and sunset: {e}'
+            else:
+                # Cloudiness from each finished day's energy (today counts once dusk is recorded)
+                from smart_home import enphase as _enphase
+                today = datetime.date.today().isoformat()
+                skip = set() if by_day.get(today, {}).get('last') else {today}
+                try:
+                    with _conn() as conn:
+                        clouds = _enphase.cloudiness(conn, obs, list(by_day), skip)
+                except Exception as e:
+                    sun_error = f'Couldn’t work out cloudiness: {e}'
+                else:
+                    for k, c in clouds.items():
+                        by_day[k].update(c)
     return jsonify({'start': start, 'days': sorted(by_day.values(), key=lambda r: r['day']),
                     'sun_error': sun_error})
 
@@ -13285,18 +13298,24 @@ async function loadSun() {
   catch (e) { setError('sun', 'Couldn’t load first and last light: ' + e.message); return; }
   const pts = k => data.days.filter(d => d[k]).map(d => ({x: new Date(d.day + 'T12:00:00'), y: toMin(d[k])}));
   const first = pts('first'), last = pts('last');
+  const clouds = data.days.filter(d => d.cloudy_pct != null).map(d => ({x: new Date(d.day + 'T12:00:00'), y: d.cloudy_pct}));
   const ds = [
+    {type: 'bar', label: 'Cloudiness', data: clouds, yAxisID: 'yCloud', backgroundColor: '#9fb0c6', borderRadius: 3, maxBarThickness: 22, pointRadius: 0},
     {label: 'Last light (dusk)', data: last, yAxisID: 'yDusk', borderColor: '#3d4a63', backgroundColor: '#3d4a63'},
     {label: 'Sunset', data: pts('sunset'), yAxisID: 'yDusk', borderColor: '#8e9ab0', backgroundColor: '#8e9ab0', borderDash: [5, 4], pointRadius: 0},
     {label: 'First light (dawn)', data: first, yAxisID: 'yDawn', borderColor: C.prod, backgroundColor: C.prod},
     {label: 'Sunrise', data: pts('sunrise'), yAxisID: 'yDawn', borderColor: '#f4a97f', backgroundColor: '#f4a97f', borderDash: [5, 4], pointRadius: 0},
   ];
   setError('sun-times', data.sun_error);
-  for (const d of ds) Object.assign(d, {pointRadius: d.pointRadius ?? (data.days.length > 120 ? 0 : 2.5), borderWidth: 2, pointHoverRadius: 4, tension: 0.2, spanGaps: false});
+  const isBar = d => d.type === 'bar';
+  for (const d of ds) if (!isBar(d)) Object.assign(d, {pointRadius: d.pointRadius ?? (data.days.length > 120 ? 0 : 2.5), borderWidth: 2, pointHoverRadius: 4, tension: 0.2, spanGaps: false});
   const byDay = Object.fromEntries(data.days.map(d => [d.day, d]));
   if (sunChart) sunChart.destroy();
+  const cmp = data.days.reduce((m, d) => Math.max(m, d.days_compared || 0), 0);
   document.getElementById('sun-note').textContent = data.days.length
-    ? 'The first and last minute each day that the panels produce anything at all, against sunrise and sunset (dashed). Cloudy evenings end early.'
+    ? 'The first and last minute each day that the panels produce anything at all, against sunrise and sunset (dashed). ' +
+      `Cloudiness compares each day’s energy with the clearest day within ${45} days, allowing for day length and sun height` +
+      (cmp ? ` — based on ${cmp} day${cmp === 1 ? '' : 's'} so far, so it gets more accurate as clear days are recorded.` : '.')
     : 'No days recorded yet.';
   sunChart = new Chart(document.getElementById('sun-chart'), {
     type: 'line', data: {datasets: ds},
@@ -13304,13 +13323,16 @@ async function loadSun() {
       responsive: true, maintainAspectRatio: false, animation: false,
       interaction: {mode: 'x', intersect: false},
       plugins: {legend: {position: 'top', align: 'start', labels: {boxWidth: 12, boxHeight: 12}},
-                tooltip: {callbacks: {label: c => `${c.dataset.label}: ${hhmm(c.parsed.y)}`,
+                tooltip: {callbacks: {label: c => c.dataset.yAxisID === 'yCloud'
+                                        ? `Cloudiness: ${c.parsed.y}% (${byDay[ymd(new Date(c.parsed.x))].kwh} kWh)`
+                                        : `${c.dataset.label}: ${hhmm(c.parsed.y)}`,
                                       footer: items => { const d = byDay[ymd(new Date(items[0].parsed.x))];
                                         const a = d && toMin(d.first), b = d && toMin(d.last);
                                         return a != null && b != null ? `Producing for ${Math.floor((b - a) / 60)}h ${Math.round((b - a) % 60)}m` : ''; }}}},
       scales: {
         x: {type: 'time', time: {unit: data.days.length > 60 ? 'month' : 'day', tooltipFormat: 'EEE, MMM d'}, grid: {color: gridColor}},
-        // dusk on top, dawn below, each scaled to its own range so the seasonal drift shows
+        // cloudiness at the bottom, then dusk, dawn on top; each time panel scaled to its own range so the seasonal drift shows
+        yCloud: {stack: 'sun', stackWeight: 0.7, offset: true, min: 0, max: 100, grid: {color: gridColor}, ticks: {stepSize: 50, callback: v => v + '%'}},
         yDusk: {stack: 'sun', stackWeight: 1, offset: true, grace: 5, grid: {color: gridColor}, ticks: {maxTicksLimit: 5, callback: v => hhmm(v)}},
         yDawn: {stack: 'sun', stackWeight: 1, offset: true, grace: 5, grid: {color: gridColor}, ticks: {maxTicksLimit: 5, callback: v => hhmm(v)}},
       },

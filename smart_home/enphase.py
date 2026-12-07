@@ -385,6 +385,58 @@ def daily_totals(conn: sqlite3.Connection, start_day: str, end_day: str) -> list
     return list(out.values())
 
 
+# ── Cloudiness ────────────────────────────────────────────────────────────
+
+CLOUD_WINDOW_DAYS = 45  # the clearest day within this many days sets 0% cloudy
+
+
+def clear_sky_index(observer, day: datetime.date) -> float:
+    """How much sun a cloudless day gets at this place and date: the sun's
+    height (sine of its elevation) summed over the day in 10-minute steps.
+    Lets days of different length and sun height be compared."""
+    from astral.sun import elevation
+    import math
+    t = datetime.datetime(day.year, day.month, day.day).astimezone()
+    end = t + datetime.timedelta(days=1)
+    total = 0.0
+    while t < end:
+        total += max(0.0, math.sin(math.radians(elevation(observer, t))))
+        t += datetime.timedelta(minutes=10)
+    return total
+
+
+def cloudiness(conn: sqlite3.Connection, observer, days: list[str], skip: set[str] = frozenset()) -> dict:
+    """Estimate how cloudy each of `days` was from its energy: kWh divided by
+    the clear-sky index, compared with the best such ratio within
+    CLOUD_WINDOW_DAYS either side (the clearest day seen around that time of
+    year = 0%). Days in `skip` (e.g. today, not over yet) are left out.
+    Returns {day: {'cloudy_pct', 'kwh', 'clearest_day', 'days_compared'}}."""
+    if not days:
+        return {}
+    win = datetime.timedelta(days=CLOUD_WINDOW_DAYS)
+    lo = (datetime.date.fromisoformat(min(days)) - win).isoformat()
+    hi = min(datetime.date.fromisoformat(max(days)) + win, datetime.date.today()).isoformat()
+    ratio = {}
+    kwh = {}
+    for t in daily_totals(conn, lo, hi):
+        if t["day"] in skip or not t["production_kwh"]:
+            continue
+        idx = clear_sky_index(observer, datetime.date.fromisoformat(t["day"]))
+        if idx > 0:
+            ratio[t["day"]] = t["production_kwh"] / idx
+            kwh[t["day"]] = t["production_kwh"]
+    out = {}
+    for d in days:
+        if d not in ratio:
+            continue
+        dd = datetime.date.fromisoformat(d)
+        near = {k: v for k, v in ratio.items() if abs(datetime.date.fromisoformat(k) - dd) <= win}
+        best = max(near, key=near.get)
+        out[d] = {"cloudy_pct": round(max(0.0, 1 - ratio[d] / near[best]) * 100),
+                  "kwh": round(kwh[d], 1), "clearest_day": best, "days_compared": len(near)}
+    return out
+
+
 def latest_inverters(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         "SELECT r.serial, r.report_ts, r.watts, r.max_watts FROM solar_inverter_readings r "
