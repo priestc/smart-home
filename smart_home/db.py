@@ -744,6 +744,35 @@ def open_db(path: str) -> sqlite3.Connection:
             notes                  TEXT
         )
     """)
+    # together: 1 for a photo from a set taken in the app for its product
+    # (as many as wanted, of any part of the package). Those aren't read one
+    # at a time: all of the product's photos are read in one model call.
+    try:
+        conn.execute("ALTER TABLE product_photos ADD COLUMN together INTEGER")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    # What was read from all of a product's photos together (see
+    # product_photos.read_label): status 'reading', 'done' or 'error'; the
+    # facts read that have no column elsewhere (ingredients, expiration
+    # date); and the facts not found on any photo (missing_json, keys of
+    # product_photos.FACTS).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS product_labels (
+            product_id       INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+            status           TEXT NOT NULL,
+            error            TEXT,
+            started_at       TEXT,
+            read_at          TEXT,
+            photo_ids        TEXT,
+            info_json        TEXT,
+            missing_json     TEXT,
+            notes            TEXT,
+            ingredients      TEXT,
+            expiration_text  TEXT,
+            expiration_date  TEXT
+        )
+    """)
     _migrate_known_items_to_products(conn)
     from smart_home import batteries as _batteries
     _batteries.ensure_schema(conn)
@@ -814,6 +843,7 @@ def prune_products(conn: sqlite3.Connection) -> None:
                  "AND id NOT IN (SELECT product_id FROM product_keys) "
                  "AND id NOT IN (SELECT product_id FROM product_photos WHERE product_id IS NOT NULL)")
     conn.execute("DELETE FROM product_nutrition WHERE product_id NOT IN (SELECT id FROM products)")
+    conn.execute("DELETE FROM product_labels WHERE product_id NOT IN (SELECT id FROM products)")
 
 
 def upsert_ble_rssi(conn: sqlite3.Connection, label: str, address: str | None, rssi: int) -> None:

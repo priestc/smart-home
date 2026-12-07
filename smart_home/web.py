@@ -14062,6 +14062,8 @@ def api_receipt_item_set_product(item_id):
             conn.execute("UPDATE product_photos SET product_id=? WHERE product_id=?", (pid, old))
             conn.execute("UPDATE OR IGNORE product_nutrition SET product_id=? WHERE product_id=?", (pid, old))
             conn.execute("DELETE FROM product_nutrition WHERE product_id=?", (old,))
+            conn.execute("UPDATE OR IGNORE product_labels SET product_id=? WHERE product_id=?", (pid, old))
+            conn.execute("DELETE FROM product_labels WHERE product_id=?", (old,))
         prune_products(conn)
     return jsonify({'ok': True, 'product_id': pid, 'moved': moved})
 
@@ -15463,6 +15465,10 @@ def api_product_photo_upload():
     except ValueError:
         return jsonify({'error': 'product_id and receipt_id must be numbers'}), 400
     kind = request.args.get('kind') or None
+    # &together=1 : one of a set of photos of the product, read all together
+    together = request.args.get('together') == '1'
+    if together and product_id is None:
+        return jsonify({'error': 'A photo taken together with others needs the product_id it was taken for'}), 400
     if kind is not None and kind not in _photos.KINDS:
         return jsonify({'error': f'kind must be one of: {", ".join(_photos.KINDS)}'}), 400
     if kind is not None and product_id is None:
@@ -15472,9 +15478,9 @@ def api_product_photo_upload():
             if conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone() is None:
                 return jsonify({'error': f'Product {product_id} not found'}), 404
     try:
-        photo_id = _photos.save_upload(_db_path, image, media_type, kind)
+        photo_id = _photos.save_upload(_db_path, image, media_type, kind, together)
         if product_id is not None:
-            _photos.assign_taken_for(_db_path, photo_id, product_id, receipt_id)
+            _photos.assign_taken_for(_db_path, photo_id, product_id, receipt_id, together)
         else:
             _photos.start(_db_path, photo_id)
     except _photos.PhotoError as e:
@@ -15712,6 +15718,22 @@ def api_products_needing_photos():
 def _nutrition_json(conn, pid: int) -> dict | None:
     row = conn.execute("SELECT * FROM product_nutrition WHERE product_id=?", (pid,)).fetchone()
     return dict(row) if row else None
+
+
+@app.post("/api/products/<int:pid>/read-photos")
+def api_product_read_photos(pid):
+    """Read all of the product's photos together again (in one model call)."""
+    from smart_home import product_photos as _photos
+    with _conn() as conn:
+        if conn.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone() is None:
+            return jsonify({'error': 'Product not found'}), 404
+    if _photos.label_is_running(pid):
+        return jsonify({'error': 'This product\'s photos are already being read'}), 409
+    try:
+        _photos.schedule_label_read(_db_path, pid, delay=0)
+    except _photos.PhotoError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'ok': True}), 202
 
 
 @app.get("/api/products/<int:pid>/nutrition")
@@ -16762,6 +16784,9 @@ _PRODUCT_PAGE = r"""<!DOCTYPE html>
     .sub { color: #4a6080; font-size: .9rem; margin-bottom: .9rem; }
     .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .9rem; font-size: .9rem; }
     .facts dt { color: #7a90a8; }
+    .facts dd.ingredients { font-size: .82rem; line-height: 1.45; }
+    .missing { margin-top: .6rem; padding: .5rem .7rem; background: #fff6e5; border-left: 3px solid #e8a33d; border-radius: 4px; font-size: .88rem; }
+    .missing .muted { display: block; margin-top: .2rem; font-size: .8rem; }
     .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: .8rem; margin-top: 1rem; }
     .tile { background: #f7fafc; border-radius: 8px; padding: .6rem .75rem; }
     .tile .v { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -16895,7 +16920,7 @@ function render(d) {
         Only products priced the same way are compared.</div>`;
   }
 
-  const nutrition = `<div class="card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div></div>`;
+  const nutrition = labelHTML(d) + `<div class="card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div></div>`;
   const rows = d.purchases.map(x => `<tr>
     <td>${fmtDate(x.day)}</td><td>${esc(x.merchant || '—')}</td><td class="raw">${esc(x.raw_text || '')}</td>
     <td class="num">${x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : ''}</td>
@@ -16950,6 +16975,43 @@ document.addEventListener('keydown', e => {
   if (e.target.id !== 'name-input') return;
   if (e.key === 'Enter') saveName();
   if (e.key === 'Escape') { editingName = false; showName(); }
+});
+
+// What was read from all of the product's photos together: the ingredients,
+// the expiration date, and the facts no photo showed
+function labelHTML(d) {
+  const l = d.label;
+  if (!l) return '';
+  let status = '';
+  if (l.status === 'reading') status = '<div class="muted">Reading all of the photos together\u2026 (this page updates when it\u2019s done)</div>';
+  else if (l.status === 'error') status = `<div class="err">Reading the photos failed: ${esc(l.error || 'unknown error')}</div>`;
+  const missing = (l.missing || []).length
+    ? `<div class="missing"><b>Not found on any photo:</b> ${l.missing.map(m => esc(m.title)).join(', ')}.
+        <span class="muted">Take more photos of the package in the app\u2019s Products tab (it\u2019s listed there while it was bought in the last two weeks); they\u2019re read together with these.</span></div>`
+    : l.status === 'done' ? '<div class="muted">Everything looked for was found.</div>' : '';
+  const exp = l.expiration_text
+    ? `<dt>Expiration</dt><dd>${l.expiration_date ? `<b>${fmtDate(l.expiration_date)}</b> ` : ''}<span class="muted">(printed \u201c${esc(l.expiration_text)}\u201d)</span></dd>` : '';
+  const ingr = l.ingredients ? `<dt>Ingredients</dt><dd class="ingredients">${esc(l.ingredients)}</dd>` : '';
+  const read = l.status === 'reading' ? '' : `<div class="nf-actions"><button id="read-label">Read all photos again</button>
+    ${l.read_at ? `<span class="muted">Read from ${l.photo_ids.length} photo${l.photo_ids.length === 1 ? '' : 's'}, ${esc(l.read_at)}</span>` : ''}</div>`;
+  return `<div class="card"><h2>From the package</h2>${status}${exp || ingr ? `<dl class="facts">${exp}${ingr}</dl>` : ''}
+    ${missing}${l.notes ? `<div class="muted" style="margin-top:.4rem">Model\u2019s note: ${esc(l.notes)}</div>` : ''}${read}</div>`;
+}
+document.addEventListener('click', async e => {
+  if (e.target.id !== 'read-label') return;
+  e.target.disabled = true;
+  try {
+    const r = await fetch(`/api/products/${PID}/read-photos`, {method: 'POST'});
+    if (!r.ok) {
+      const data = await r.json().catch(() => null);
+      throw new Error((data && data.error) || `HTTP ${r.status}`);
+    }
+  } catch (err) {
+    showNetworkError('Could not start reading the photos: ' + err.message);
+    e.target.disabled = false;
+    return;
+  }
+  loadProduct();
 });
 
 // Every photo of the product other than the picture shown above it
@@ -17083,7 +17145,8 @@ function loadProduct() {
       DETAIL = d;
       // Polling doesn't redraw over nutrition facts being edited
       if (!editingNutrition && !editingName) render(d);
-      if ((d.product.photo && d.product.photo.info_status === 'reading') || d.photos.some(x => x.info_status === 'reading'))
+      if ((d.product.photo && d.product.photo.info_status === 'reading') || d.photos.some(x => x.info_status === 'reading')
+          || (d.label && d.label.status === 'reading'))
         pollTimer = setTimeout(loadProduct, 3000);
     })
     .catch(e => {
@@ -17750,8 +17813,14 @@ def api_product_detail(pid):
                 ph['info_status'], ph['info_error'] = 'error', 'Reading was interrupted; read it again'
             photos.append(ph)
         nutrition = _nutrition_json(conn, pid)
+        label = _photos.label_json(conn, pid)
+        if label is None and photos:
+            # Never read together: what's still missing, for the page to say so
+            label = {'status': None, 'missing': [{'key': k, 'title': _photos.FACTS[k]}
+                                                  for k in _photos.missing_facts(conn, pid)]}
     return jsonify({'product': prod, 'info': info, 'category': category, 'frequency': freq,
                     'purchases': purchases, 'comparison': comparison, 'photos': photos, 'nutrition': nutrition,
+                    'label': label,
                     'nutrition_fields': [{'key': k, 'label': l, 'unit': u} for k, l, u in _photos.NUTRITION_FIELDS],
                     'photo_kinds': _photos.KINDS})
 

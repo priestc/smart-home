@@ -31,6 +31,15 @@ matching is needed, and what's read from them is copied to the product right
 away (apply_info; nutrition photos fill product_nutrition). A product's
 picture is its newest front photo (kind 'front', or NULL from before kinds).
 
+Since the app's free-form capture, an item is photographed as a set: as many
+photos as wanted, of any part of the package (the first, the front, is its
+picture). Those photos are marked `together` and aren't read one at a time:
+a little after the last one arrives, every photo of the product is sent to
+the model in one call (read_label), which fills in whatever it can find on
+any of them: the package info, the Nutrition Facts, the ingredients and the
+expiration date. What it found is copied to the product; the facts it
+couldn't find (FACTS) are kept in product_labels and shown on the product.
+
 Photos are saved next to the database in product_photos/.
 """
 from __future__ import annotations
@@ -228,16 +237,22 @@ def image_dir(db_path: str) -> str:
 
 
 def is_running(photo_id: int) -> bool:
+    """Being read: on its own, or with its product's other photos."""
     with _running_lock:
-        return photo_id in _running
+        if photo_id in _running:
+            return True
+    with _label_lock:
+        return any(photo_id in ids for ids in _label_photos.values())
 
 
 def _now() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def save_upload(db_path: str, image: bytes, media_type: str, kind: str | None = None) -> int:
-    """Store the photo and create a 'processing' row. Returns its id."""
+def save_upload(db_path: str, image: bytes, media_type: str, kind: str | None = None,
+                together: bool = False) -> int:
+    """Store the photo and create a 'processing' row. Returns its id.
+    `together`: one of a set read with the product's other photos."""
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(media_type)
     if ext is None:
         raise PhotoError(f"Unsupported image type {media_type!r}; send JPEG, PNG or WebP")
@@ -246,9 +261,9 @@ def save_upload(db_path: str, image: bytes, media_type: str, kind: str | None = 
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         pid = conn.execute(
-            "INSERT INTO product_photos (uploaded_at, status, image_path, media_type, kind) "
-            "VALUES (?, 'processing', '', ?, ?)",
-            (_now(), media_type, kind),
+            "INSERT INTO product_photos (uploaded_at, status, image_path, media_type, kind, together) "
+            "VALUES (?, 'processing', '', ?, ?, ?)",
+            (_now(), media_type, kind, 1 if together else None),
         ).lastrowid
         path = os.path.join(image_dir(db_path), f"{pid}.{ext}")
         with open(path, "wb") as f:
@@ -303,8 +318,11 @@ def _ask_nutrition(image: bytes) -> dict:
     return _call_model(receipts._shrink_for_model(image), _NUTRITION_PROMPT, dict(_NUTRITION_PROPERTIES))
 
 
-def _call_model(image: bytes, prompt: str, props: dict) -> dict:
+def _call_model(image: bytes | list[bytes], prompt: str, props: dict) -> dict:
+    """One model call over one image, or several (a list) read together."""
     import httpx
+
+    images = image if isinstance(image, list) else [image]
 
     schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
     try:
@@ -314,7 +332,7 @@ def _call_model(image: bytes, prompt: str, props: dict) -> dict:
                 "task": AI_TASK,
                 "project": "smart-home",
                 "prompt": prompt,
-                "images": [base64.standard_b64encode(image).decode("ascii")],
+                "images": [base64.standard_b64encode(im).decode("ascii") for im in images],
                 "json_schema": schema,
             },
             timeout=900.0,
@@ -549,11 +567,15 @@ def start(db_path: str, photo_id: int, match: bool = True) -> None:
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         with _pair_lock:
-            row = conn.execute("SELECT uploaded_at, receipt_id, product_id, kind FROM product_photos WHERE id=?",
-                               (photo_id,)).fetchone()
+            row = conn.execute("SELECT uploaded_at, receipt_id, product_id, kind, together FROM product_photos "
+                               "WHERE id=?", (photo_id,)).fetchone()
             if row is None:
                 raise PhotoError(f"Photo {photo_id} not found")
-            uploaded, rid, current, kind = row
+            uploaded, rid, current, kind, together = row
+            if together and current is not None:
+                # Read again with the product's other photos, right away
+                schedule_label_read(db_path, current, delay=0)
+                return
             # A Nutrition Facts panel says nothing about which product it is
             match = match and current is None and kind != "nutrition"
             if match and rid is None:
@@ -577,10 +599,12 @@ def start(db_path: str, photo_id: int, match: bool = True) -> None:
         conn.close()
 
 
-def assign_taken_for(db_path: str, photo_id: int, product_id: int, receipt_id: int | None) -> None:
+def assign_taken_for(db_path: str, photo_id: int, product_id: int, receipt_id: int | None,
+                     together: bool = False) -> None:
     """The app took this photo for this product (match_source 'receipt'), so
     it's that product's: no model matching. A front photo becomes its picture
-    (the newest front photo is). Then it's read."""
+    (the newest front photo is). Then it's read: on its own, or (`together`)
+    with the product's other photos once the rest of its set has arrived."""
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         with _pair_lock:
@@ -590,23 +614,25 @@ def assign_taken_for(db_path: str, photo_id: int, product_id: int, receipt_id: i
             conn.commit()
     finally:
         conn.close()
-    start(db_path, photo_id, match=False)
+    if together:
+        schedule_label_read(db_path, product_id)
+    else:
+        start(db_path, photo_id, match=False)
 
 
 def needing_photos(conn: sqlite3.Connection, days: int = RECENT_DAYS) -> list[dict]:
     """Products bought in the last `days` (on a scanned receipt) that still
-    need a photo, most recently bought first, with the receipt they were last
-    bought on, the photos they already have (photo_kinds) and the ones still
-    to take (missing, in KINDS order). A product needs:
-      - a front photo, if it has no picture;
-      - a net weight photo, if it has no size (neither net weight nor count);
-      - a Nutrition Facts photo, if it's a grocery (zone Grocery) without
-        nutrition facts.
-    A photo of that kind still being read counts as taken (it's not asked for
-    again until it's read and turns out to have no answer). A product without
-    a picture keeps its old list (label, plus the net weight and nutrition
-    photos it has none of yet, nutrition for groceries or products not sorted
-    into a zone yet).
+    need photos, most recently bought first, with the receipt they were last
+    bought on, the photos they already have (photo_kinds), and:
+      - missing_facts: the FACTS not found on any of its photos yet (as
+        {key, title}): its net weight, and for groceries its Nutrition Facts,
+        ingredients and expiration date. A product without a picture has
+        all of them.
+      - missing: for older versions of the app, the kinds of photo to take
+        (a label, if it has no picture; Nutrition Facts and net weight).
+      - label_error: why reading its photos together failed, if it did.
+    A product is listed while it has no picture or something is missing,
+    except while its photos are being read.
     Savings/coupon lines (not a positive price) aren't products. Older
     products aren't listed: they come back when they're bought again. Lines
     that aren't products aren't listed either: fees and deposits, restaurant
@@ -615,9 +641,7 @@ def needing_photos(conn: sqlite3.Connection, days: int = RECENT_DAYS) -> list[di
     day = "COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10))"
     rows = conn.execute(f"""
         SELECT p.id, p.name, p.zone, i.raw_text, i.receipt_id, r.merchant, {day} AS day, i.category, i.description,
-               EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND {FRONT_SQL}) AS has_front,
-               (p.quantity IS NOT NULL OR p.count IS NOT NULL) AS has_size,
-               EXISTS (SELECT 1 FROM product_nutrition n WHERE n.product_id = p.id) AS has_nutrition
+               EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND {FRONT_SQL}) AS has_front
         FROM receipt_items i
         JOIN receipts r ON r.id = i.receipt_id
         JOIN products p ON p.id = i.product_id
@@ -626,29 +650,29 @@ def needing_photos(conn: sqlite3.Connection, days: int = RECENT_DAYS) -> list[di
         ORDER BY {day} DESC, r.uploaded_at DESC, i.position
     """, (since, *NOT_PRODUCT_CATEGORIES)).fetchall()
     out, seen = [], set()
-    for pid, name, zone, raw, rid, merchant, d, category, desc, has_front, has_size, has_nutrition in rows:
+    for pid, name, zone, raw, rid, merchant, d, category, desc, has_front in rows:
         if pid in seen or is_motor_fuel(category, raw, desc, name):
             continue
         seen.add(pid)
-        photos = conn.execute("SELECT COALESCE(kind, 'front'), info_status FROM product_photos WHERE product_id=?",
+        photos = conn.execute("SELECT COALESCE(kind, 'front'), info_status, id FROM product_photos WHERE product_id=?",
                               (pid,)).fetchall()
-        kinds = sorted({k for k, _ in photos if k != "front" or has_front}, key=_kind_order)
-        reading = {k for k, st in photos if st in (None, "reading")}
-        if not has_front:
-            # No picture yet: the label, and the other parts it has no photo of
-            grocery = zone in (None, "Grocery")
-            missing = ["front"] + [k for k in ("nutrition", "net_weight") if k not in kinds
-                                   and (k != "nutrition" or grocery)]
+        kinds = sorted({k for k, _, _ in photos if k != "front" or has_front}, key=_kind_order)
+        label = label_json(conn, pid)
+        if (label and label["status"] == "reading") or any(
+                st == "reading" and is_running(i) for _, st, i in photos):
+            continue   # being read: whatever it finds decides
+        if has_front:
+            facts = missing_facts(conn, pid, label and label["ingredients"], label and label["expiration_text"])
         else:
-            missing = []
-            if zone == "Grocery" and not has_nutrition and "nutrition" not in reading:
-                missing.append("nutrition")
-            if not has_size and "net_weight" not in reading and "front" not in reading:
-                missing.append("net_weight")
-        if not missing:
+            facts = ["net_weight"] + (list(GROCERY_FACTS) if is_grocery(zone) else [])
+        if has_front and not facts:
             continue
+        missing = ([] if has_front else ["front"]) + [k for k in ("nutrition", "net_weight") if k in facts]
         out.append({"product_id": pid, "name": name, "raw_text": raw or name, "zone": zone,
                     "receipt_id": rid, "merchant": merchant, "day": d, "photo_kinds": kinds,
+                    "has_picture": bool(has_front),
+                    "missing_facts": [{"key": k, "title": FACTS[k]} for k in FACTS if k in facts],
+                    "label_error": label["error"] if label and label["status"] == "error" else None,
                     "missing": sorted(missing, key=_kind_order)})
     return out
 
@@ -667,6 +691,7 @@ def read_unread(db_path: str) -> int:
             ids = [r[0] for r in conn.execute(
                 # Pictures from Amazon's order pages are read only when asked, from the product's page
                 "SELECT id FROM product_photos WHERE info_status IS NULL AND COALESCE(match_source, '') != 'amazon' "
+                "AND together IS NULL "
                 "ORDER BY id") if not is_running(r[0])]
             if not ids:
                 return 0
@@ -740,3 +765,237 @@ def on_receipt_scanned(db_path: str, receipt_id: int) -> None:
         _run_in_background(db_path, ids)
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Reading all of a product's photos together
+
+# The facts looked for on a package that can be missing, with their names as
+# shown. Nutrition Facts, ingredients and an expiration date are only looked
+# for on groceries (zone Grocery, or not sorted into a zone yet).
+FACTS = {"net_weight": "Net weight", "nutrition": "Nutrition Facts",
+         "ingredients": "Ingredients", "expiration": "Expiration date"}
+GROCERY_FACTS = ("nutrition", "ingredients", "expiration")
+# Seconds to wait after a photo of a set arrives before reading the set, so
+# the photos taken together are read together
+LABEL_DELAY = 20
+# The most photos sent in one model call (the newest)
+LABEL_MAX_PHOTOS = 8
+
+_LABEL_PROMPT = f"""These {{n}} photos are all of the same grocery or household product, taken at home from different sides of its package (the front, the back, the Nutrition Facts panel, the ingredients, where the size or the expiration date is printed...). Read what's printed on them, using whichever photo shows each thing best, for a household product list. If something is printed on none of the photos, or can't be read, use null for it: never guess.
+
+- name: the product as a person would name it on a shopping list: brand, product, and flavor or variety, without the size (e.g. "Red Baron Classic Crust Supreme Pizza", "Great Value 2% Milk").
+- brand: the brand alone (e.g. "Red Baron"), or null.
+- size_text: every size printed, exactly as printed: net weight or volume and any count (e.g. "130 PIZZA ROLLS NET WT 4.06 LB (1.84kg)", "12 FL OZ"), or null.
+- quantity and unit: the net weight or volume of one package. Units are {", ".join(receipts.PACKAGE_UNITS)}: a weight in oz (use lb only if it's printed only in pounds; convert grams and kilograms to oz: 1 kg = 35.27 oz), fluid ounces as oz. Only if no weight or volume is printed, use the count with unit "ea". Null for both if no size is visible.
+- count: how many pieces or items are in the package, as printed (e.g. "130 CT", "24 rolls"), even when a net weight is printed too; null if no count is printed.
+- storage: "frozen" if it says "keep frozen" or it's clearly a frozen food; "refrigerated" if it says "keep refrigerated" or it's clearly a fresh chilled food; "shelf" if it's kept at room temperature (including ones that only say "refrigerate after opening"). Null if you can't tell.
+- storage_text: any storage instruction exactly as printed (e.g. "KEEP FROZEN"), or null.
+- upc: the barcode number, digits only, if its digits are readable; otherwise null.
+- other_text: other details printed prominently, e.g. "Family Size", "Organic", "Gluten free"; or null.
+- ingredients: the ingredients list exactly as printed, after "INGREDIENTS:", including any "CONTAINS:" allergen statement; null if no photo shows it.
+- expiration_text: the expiration, best-by, use-by or sell-by date exactly as printed or stamped, with its words (e.g. "BEST BY 03 14 2027", "USE BY JAN 05 27", "EXP 2027/03/14"); null if no photo shows one. Lot numbers and times printed next to it aren't part of it.
+- expiration_date: that date as YYYY-MM-DD (two-digit years are 20xx; a date with only a month and year is the last day of that month); null if there isn't one or it's ambiguous.
+- Nutrition Facts, from the Nutrition Facts panel if a photo shows one; all null if none does. All amounts are per serving; if the panel has two columns, use the first "per serving" column as packaged.
+  - serving_size_text: the serving size exactly as printed (e.g. "2/3 cup (55g)"). serving_size_g: its weight in grams if printed, or its volume in mL if only that is printed. servings_per_container: the number of servings ("about 8" is 8).
+  - calories: calories per serving.
+  - The rest are amounts per serving in the unit their name ends with: grams (_g), milligrams (_mg) or micrograms (_mcg). Use the amount printed, not the % Daily Value; "less than 1g" is 0.5, "0g" is 0. If only a % Daily Value is printed for a vitamin or mineral, use null.
+- notes: one short sentence on anything uncertain (e.g. the Nutrition Facts panel is cut off, the date is smudged), otherwise null.
+"""
+
+_LABEL_FIELDS = ["name", "brand", "size_text", "quantity", "unit", "count", "storage", "storage_text", "upc",
+                 "other_text", "ingredients", "expiration_text", "expiration_date"]
+_LABEL_PROPERTIES = {
+    **{k: _INFO_PROPERTIES[k] for k in _LABEL_FIELDS if k in _INFO_PROPERTIES},
+    "name": {"type": ["string", "null"], "maxLength": 120},
+    "ingredients": {"type": ["string", "null"], "maxLength": 2000},
+    "expiration_text": {"type": ["string", "null"], "maxLength": 100},
+    "expiration_date": {"type": ["string", "null"], "pattern": r"^\d{4}-\d{2}-\d{2}$"},
+    **{k: v for k, v in _NUTRITION_PROPERTIES.items() if k != "notes"},
+    "notes": {"type": ["string", "null"], "maxLength": 300},
+}
+
+_label_timers: dict[int, threading.Timer] = {}
+_label_lock = threading.Lock()
+# Products whose photos are waiting to be read together, or being read
+_label_pending: set[int] = set()
+# ...and those photos, by product
+_label_photos: dict[int, list[int]] = {}
+
+
+def label_is_running(product_id: int) -> bool:
+    with _label_lock:
+        return product_id in _label_pending
+
+
+def _label_photo_ids(conn: sqlite3.Connection, product_id: int) -> list[int]:
+    """The photos read together for a product: its newest LABEL_MAX_PHOTOS,
+    leaving out pictures from Amazon's order pages (stock photos)."""
+    rows = conn.execute("SELECT id FROM product_photos WHERE product_id=? AND COALESCE(match_source, '') != 'amazon' "
+                        "ORDER BY id DESC LIMIT ?", (product_id, LABEL_MAX_PHOTOS)).fetchall()
+    return sorted(r[0] for r in rows)
+
+
+def schedule_label_read(db_path: str, product_id: int, delay: float = LABEL_DELAY) -> None:
+    """Read all of a product's photos together, `delay` seconds from now
+    (restarting the wait if one is already scheduled), so a set's photos
+    arriving one after another are read in one call. Marks the product's
+    label and photos as being read meanwhile."""
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        ids = _label_photo_ids(conn, product_id)
+        if not ids:
+            raise PhotoError("This product has no photos to read")
+        conn.execute("INSERT INTO product_labels (product_id, status, started_at) VALUES (?, 'reading', ?) "
+                     "ON CONFLICT(product_id) DO UPDATE SET status='reading', error=NULL, started_at=excluded.started_at",
+                     (product_id, _now()))
+        conn.executemany("UPDATE product_photos SET info_status='reading', info_error=NULL WHERE id=? AND together=1",
+                         [(i,) for i in ids])
+        conn.commit()
+    finally:
+        conn.close()
+    with _label_lock:
+        old = _label_timers.pop(product_id, None)
+        if old:
+            old.cancel()
+        _label_pending.add(product_id)
+        _label_photos[product_id] = ids
+        t = threading.Timer(delay, _label_bg, args=(db_path, product_id))
+        t.daemon = True
+        _label_timers[product_id] = t
+        t.start()
+
+
+def _label_bg(db_path: str, product_id: int) -> None:
+    with _label_lock:
+        _label_timers.pop(product_id, None)
+    try:
+        with _match_lock:   # one model call at a time
+            read_label(db_path, product_id)
+    except Exception as e:
+        # Also recorded on product_labels and shown on the product's page
+        print(f"Reading product {product_id}'s photos failed: {e}", flush=True)
+    finally:
+        with _label_lock:
+            if product_id not in _label_timers:   # not scheduled again meanwhile
+                _label_pending.discard(product_id)
+                _label_photos.pop(product_id, None)
+
+
+def read_label(db_path: str, product_id: int) -> dict:
+    """Send every photo of the product to the model in one call and copy what
+    it found to the product: name, size, count and storage (apply_info), the
+    Nutrition Facts (unless they were corrected by hand), and the ingredients
+    and expiration date (product_labels). Records the facts it couldn't find
+    anywhere (missing_json). Returns the reading."""
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        ids = _label_photo_ids(conn, product_id)
+        try:
+            if not ids:
+                raise PhotoError("This product has no photos to read")
+            images = []
+            for pid_ in ids:
+                path = conn.execute("SELECT image_path FROM product_photos WHERE id=?", (pid_,)).fetchone()[0]
+                with open(path, "rb") as f:
+                    images.append(receipts._shrink_for_model(f.read()))
+            data = _call_model(images, _LABEL_PROMPT.replace("{n}", str(len(images))), dict(_LABEL_PROPERTIES))
+            info = {k: data.get(k) for k in _LABEL_FIELDS}
+            size = parse_size(info.get("size_text"))
+            if size:
+                info["quantity"], info["unit"] = size
+            if info.get("count") is None:
+                info["count"] = parse_count(info.get("size_text"))
+            if info.get("unit") not in receipts.PACKAGE_UNITS:
+                info["quantity"] = info["unit"] = None
+            for k in ("ingredients", "expiration_text", "expiration_date"):
+                info[k] = (info.get(k) or "").strip() or None
+            if info["expiration_date"]:
+                try:
+                    datetime.date.fromisoformat(info["expiration_date"])
+                except ValueError:
+                    info["expiration_date"] = None
+            facts = {k: data.get(k) for k in NUTRITION_KEYS}
+
+            apply_info(conn, product_id, info)
+            edited = conn.execute("SELECT edited_at FROM product_nutrition WHERE product_id=?",
+                                  (product_id,)).fetchone()
+            has_panel = facts.get("calories") is not None
+            if has_panel and not (edited and edited[0]):
+                save_nutrition(conn, product_id, facts, photo_id=ids[-1], notes=data.get("notes"))
+            # Keep an ingredients list or date read before if none is found this time
+            old = conn.execute("SELECT ingredients, expiration_text, expiration_date FROM product_labels "
+                               "WHERE product_id=?", (product_id,)).fetchone() or (None, None, None)
+            ingredients = info["ingredients"] or old[0]
+            exp_text, exp_date = ((info["expiration_text"], info["expiration_date"]) if info["expiration_text"]
+                                  else (old[1], old[2]))
+            missing = missing_facts(conn, product_id, ingredients, exp_text)
+            full = {**info, "nutrition": facts if has_panel else None}
+            now = _now()
+            conn.execute(
+                "UPDATE product_labels SET status='done', error=NULL, read_at=?, photo_ids=?, info_json=?, "
+                "missing_json=?, notes=?, ingredients=?, expiration_text=?, expiration_date=? WHERE product_id=?",
+                (now, json.dumps(ids), json.dumps(full), json.dumps(missing), data.get("notes"),
+                 ingredients, exp_text, exp_date, product_id))
+            conn.executemany(
+                "UPDATE product_photos SET info_status='done', info_error=NULL, info_json=?, model_notes=?, "
+                "processed_at=?, info_used_at=? WHERE id=? AND together=1",
+                [(json.dumps({k: info.get(k) for k in INFO_FIELDS}), data.get("notes"), now, now, i) for i in ids])
+            return full
+        except Exception as e:
+            msg = str(e) if isinstance(e, PhotoError) else f"{type(e).__name__}: {e}"
+            conn.execute("UPDATE product_labels SET status='error', error=?, read_at=? WHERE product_id=?",
+                         (msg, _now(), product_id))
+            conn.executemany("UPDATE product_photos SET info_status='error', info_error=? WHERE id=? AND together=1",
+                             [(msg, i) for i in ids])
+            raise
+        finally:
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def is_grocery(zone: str | None) -> bool:
+    return zone in (None, "Grocery")
+
+
+def missing_facts(conn: sqlite3.Connection, product_id: int, ingredients=None, expiration_text=None) -> list[str]:
+    """The FACTS a product still has nothing for, from any source (a reading,
+    or entered by hand)."""
+    p = conn.execute("SELECT quantity, count, zone FROM products WHERE id=?", (product_id,)).fetchone()
+    if p is None:
+        return []
+    out = []
+    if p[0] is None and p[1] is None:
+        out.append("net_weight")
+    if is_grocery(p[2]):
+        if not conn.execute("SELECT 1 FROM product_nutrition WHERE product_id=?", (product_id,)).fetchone():
+            out.append("nutrition")
+        if not ingredients:
+            out.append("ingredients")
+        if not expiration_text:
+            out.append("expiration")
+    return out
+
+
+def label_json(conn: sqlite3.Connection, product_id: int) -> dict | None:
+    """How reading the product's photos together went, and what it found
+    that has no other home (ingredients, expiration date), with the facts not
+    found (missing, as {key, title}); None if they were never read together."""
+    cur = conn.execute("SELECT * FROM product_labels WHERE product_id=?", (product_id,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    r = dict(zip([c[0] for c in cur.description], tuple(row)))
+    if r["status"] == "reading" and not label_is_running(product_id):
+        r["status"], r["error"] = "error", "Reading was interrupted (the server restarted); read them again"
+    try:
+        r["info"] = json.loads(r.pop("info_json")) if r.get("info_json") else None
+        r["photo_ids"] = json.loads(r["photo_ids"]) if r.get("photo_ids") else []
+        keys = json.loads(r.pop("missing_json")) if r.get("missing_json") else []
+    except ValueError as e:
+        r["status"], r["error"], r["info"], keys = "error", f"Stored reading is not valid JSON: {e}", None, []
+    # Facts filled in since (e.g. by hand) aren't missing any more
+    still = set(missing_facts(conn, product_id, r["ingredients"], r["expiration_text"]))
+    r["missing"] = [{"key": k, "title": FACTS[k]} for k in keys if k in still and k in FACTS]
+    return r

@@ -4,10 +4,12 @@ import PhotosUI
 import Combine
 
 // Product pictures. The tab lists the items bought recently (on scanned
-// receipts) that have no picture yet; older ones only come back when they're
-// bought again. Tapping one opens the camera for each part of its package in
-// turn: the label (its picture), the Nutrition Facts and the net weight. The
-// server reads each photo and copies what it read to the product. Photos
+// receipts) that have no picture yet, or whose photos didn't show something
+// (its net weight, Nutrition Facts, ingredients or expiration date); older
+// ones only come back when they're bought again. Tapping one opens the camera
+// for as many photos of the package as wanted (the front first: it's the
+// picture). The server reads all of a product's photos together and fills in
+// whatever it finds; what it couldn't find is shown on the item's row. Photos
 // sent are listed below; "Change" moves one to another product.
 
 private let photosAppGroupDefaults = UserDefaults(suiteName: "group.io.github.priestc.SmartHomeNotify")!
@@ -52,8 +54,14 @@ enum PhotoKind: String, CaseIterable, Codable {
     }
 }
 
-/// An item bought recently whose product still needs a photo: its label, or
-/// (when it has one) the net weight or Nutrition Facts it has no data for.
+/// A fact about a product that none of its photos showed, e.g. "Ingredients"
+struct MissingFact: Codable, Hashable {
+    let key: String     // net_weight, nutrition, ingredients, expiration
+    let title: String
+}
+
+/// An item bought recently whose product still needs photos: it has no
+/// picture, or its photos didn't show everything looked for.
 struct NeedingItem: Codable, Identifiable {
     let product_id: Int
     let name: String
@@ -65,6 +73,9 @@ struct NeedingItem: Codable, Identifiable {
     var photo_kinds: [String]   // photos it already has (e.g. nutrition)
     var missing: [String]?      // the photos the server still wants (nil from older servers)
     var taken: [String]? = nil  // photos taken on this phone since the list was loaded
+    var has_picture: Bool? = nil
+    var missing_facts: [MissingFact]? = nil  // what no photo showed yet (nil from older servers)
+    var label_error: String? = nil           // why reading its photos failed
     var id: Int { product_id }
 
     /// The photos still to take
@@ -109,6 +120,8 @@ struct PhotoTakenFor: Codable {
     let receiptId: Int
     let label: String       // the item's name
     var kind: String? = nil // PhotoKind; nil from older versions of the app
+    /// One of a set of photos read all together by the server
+    var together: Bool? = nil
 }
 
 /// A photo still being sent from this device. It's also saved on the phone
@@ -222,21 +235,19 @@ final class ProductPhotosStore: ObservableObject {
         needingLoaded = true
     }
 
-    /// Items to photograph, leaving out those with every photo they need taken or still being sent
+    /// Items to photograph, leaving out those photographed since the list was
+    /// loaded or still being sent: the server lists them again if their
+    /// photos turn out not to show everything.
     var needingShown: [NeedingItem] {
         needing.filter { item in
-            item.kindsToTake.contains { kind in
-                !pending.contains { $0.takenFor?.productId == item.product_id && $0.takenFor?.kind == kind.rawValue }
-            }
+            (item.taken ?? []).isEmpty && !pending.contains { $0.takenFor?.productId == item.product_id }
         }
     }
 
-    /// A photo of `kind` was taken for `productId`; shown on its row until the list is reloaded.
-    func noteTaken(productId: Int, kind: PhotoKind) {
+    /// Photos were taken for `productId`; hidden from the list until it's reloaded.
+    func noteTaken(productId: Int) {
         guard let i = needing.firstIndex(where: { $0.product_id == productId }) else { return }
-        var done = needing[i].taken ?? []
-        if !done.contains(kind.rawValue) { done.append(kind.rawValue) }
-        needing[i].taken = done
+        needing[i].taken = ["photos"]
     }
 
     func refresh() async {
@@ -302,6 +313,7 @@ final class ProductPhotosStore: ObservableObject {
         if let t = pending[i].takenFor {
             path += "?product_id=\(t.productId)&receipt_id=\(t.receiptId)"
             if let kind = t.kind { path += "&kind=\(kind)" }
+            if t.together == true { path += "&together=1" }
         }
         pending[i].error = nil
         pending[i].progress = UploadProgress()
@@ -352,10 +364,9 @@ final class ProductPhotosStore: ObservableObject {
 
 // MARK: - Tab root
 
-/// Photographing one item: the camera once per part of its package.
+/// Photographing one item: as many photos of its package as wanted.
 struct CaptureSession: Identifiable {
     let item: NeedingItem
-    let kinds: [PhotoKind]
     var id: Int { item.product_id }
 }
 
@@ -377,10 +388,10 @@ struct ProductPhotosView: View {
     /// Shared with the Receipts tab, which reloads the list when a receipt has been read.
     @EnvironmentObject private var store: ProductPhotosStore
     @State private var capture: CaptureSession?
-    @State private var libraryItem: PhotosPickerItem?
+    @State private var libraryItems: [PhotosPickerItem] = []
     @State private var showLibrary = false
-    /// The item and part of the package a photo chosen from the library is for
-    @State private var libraryTarget: (item: NeedingItem, kind: PhotoKind)?
+    /// The item the photos chosen from the library are of
+    @State private var libraryTarget: NeedingItem?
     @State private var errorMessage: String?
     @State private var changing: ProductPhoto?
 
@@ -419,13 +430,11 @@ struct ProductPhotosView: View {
                         ForEach(group.items) { item in
                             Button { startCapture(item) } label: { NeedingRow(item: item) }
                                 .contextMenu {
-                                    ForEach(PhotoKind.allCases, id: \.self) { kind in
-                                        Button {
-                                            libraryTarget = (item, kind)
-                                            showLibrary = true
-                                        } label: {
-                                            Label("\(kind.title) from Library", systemImage: "photo")
-                                        }
+                                    Button {
+                                        libraryTarget = item
+                                        showLibrary = true
+                                    } label: {
+                                        Label("Choose Photos from Library", systemImage: "photo.on.rectangle")
                                     }
                                 }
                         }
@@ -433,7 +442,7 @@ struct ProductPhotosView: View {
                         Text(group.title)
                     } footer: {
                         if index == groups.count - 1 {
-                            Text("Items bought in the last \(store.needingDays) days without a picture. Tap one to photograph its label, Nutrition Facts and net weight; touch and hold to choose photos from the library instead. Older items get a picture only when they're bought again.")
+                            Text("Items bought in the last \(store.needingDays) days without a picture, or whose photos didn't show everything. Tap one and take as many photos of the package as you like (the front first), then tap Done: they're all read together. Touch and hold to choose photos from the library instead. Older items come back only when they're bought again.")
                         }
                     }
                 }
@@ -497,26 +506,31 @@ struct ProductPhotosView: View {
             }
             .fullScreenCover(item: $capture) { session in
                 ProductCaptureView(session: session,
-                                   onPhoto: { kind, image in upload(image, for: session.item, kind: kind) },
+                                   onPhoto: { index, image in upload(image, for: session.item, index: index) },
                                    onDone: { capture = nil })
             }
-            .photosPicker(isPresented: $showLibrary, selection: $libraryItem, matching: .images)
-            .onChange(of: libraryItem) { _, picked in
-                guard let picked, let target = libraryTarget else { return }
-                libraryItem = nil
+            .photosPicker(isPresented: $showLibrary, selection: $libraryItems, maxSelectionCount: 10,
+                          selectionBehavior: .ordered, matching: .images)
+            .onChange(of: libraryItems) { _, picked in
+                guard !picked.isEmpty, let target = libraryTarget else { return }
+                libraryItems = []
                 libraryTarget = nil
                 Task {
-                    do {
-                        guard let data = try await picked.loadTransferable(type: Data.self),
-                              let image = UIImage(data: data) else {
-                            errorMessage = "Could not load that photo."
-                            return
+                    var images: [UIImage] = []
+                    for item in picked {
+                        do {
+                            guard let data = try await item.loadTransferable(type: Data.self),
+                                  let image = UIImage(data: data) else {
+                                errorMessage = "Could not load one of the photos."
+                                continue
+                            }
+                            images.append(image)
+                        } catch {
+                            errorMessage = "Could not load one of the photos: \(error.localizedDescription)"
                         }
-                        errorMessage = nil
-                        upload(image, for: target.item, kind: target.kind)
-                    } catch {
-                        errorMessage = "Could not load that photo: \(error.localizedDescription)"
                     }
+                    if images.count == picked.count { errorMessage = nil }
+                    for (i, image) in images.enumerated() { upload(image, for: target, index: i) }
                 }
             }
         }
@@ -524,19 +538,24 @@ struct ProductPhotosView: View {
 
     private func startCapture(_ item: NeedingItem) {
         if hasCamera {
-            capture = CaptureSession(item: item, kinds: item.kindsToTake)
+            capture = CaptureSession(item: item)
         } else {
-            // No camera (e.g. the simulator): choose the first photo it needs from the library
-            libraryTarget = (item, item.kindsToTake.first ?? .front)
+            // No camera (e.g. the simulator): choose the photos from the library
+            libraryTarget = item
             showLibrary = true
         }
     }
 
-    private func upload(_ image: UIImage, for item: NeedingItem, kind: PhotoKind) {
-        store.noteTaken(productId: item.product_id, kind: kind)
+    /// The `index`th photo of a set taken for `item`. The first is its
+    /// picture (the front) if it has none yet; the server reads them all together.
+    private func upload(_ image: UIImage, for item: NeedingItem, index: Int) {
+        store.noteTaken(productId: item.product_id)
+        let isPicture = index == 0 && !(item.has_picture ?? false)
         Task {
             await store.upload(image, takenFor: PhotoTakenFor(productId: item.product_id, receiptId: item.receipt_id,
-                                                              label: item.name, kind: kind.rawValue))
+                                                              label: item.name,
+                                                              kind: isPicture ? PhotoKind.front.rawValue : "other",
+                                                              together: true))
         }
     }
 }
@@ -558,13 +577,26 @@ private struct NeedingRow: View {
                     .filter { k in !item.kindsToTake.contains { $0.rawValue == k } }
                     .sorted { (PhotoKind(rawValue: $0)?.order ?? 9) < (PhotoKind(rawValue: $1)?.order ?? 9) }
                     .map { PhotoKind.title(of: $0) }
-                if !has.isEmpty {
-                    Label("Has \(has.joined(separator: ", "))", systemImage: "checkmark.circle")
-                        .font(.caption).foregroundColor(.green)
-                }
-                if !item.needsText.isEmpty && item.kindsToTake != [.front] {
-                    Label("Needs \(item.needsText)", systemImage: "camera.viewfinder")
-                        .font(.caption).foregroundColor(.orange)
+                if let facts = item.missing_facts {
+                    if item.has_picture == true && !facts.isEmpty {
+                        Label("Not found: \(facts.map(\.title).joined(separator: ", "))",
+                              systemImage: "questionmark.circle")
+                            .font(.caption).foregroundColor(.orange)
+                    }
+                    if let err = item.label_error {
+                        Label("Reading its photos failed: \(err)", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption).foregroundColor(.red)
+                    }
+                } else {
+                    // Older server
+                    if !has.isEmpty {
+                        Label("Has \(has.joined(separator: ", "))", systemImage: "checkmark.circle")
+                            .font(.caption).foregroundColor(.green)
+                    }
+                    if !item.needsText.isEmpty && item.kindsToTake != [.front] {
+                        Label("Needs \(item.needsText)", systemImage: "camera.viewfinder")
+                            .font(.caption).foregroundColor(.orange)
+                    }
                 }
             }
             Spacer()
@@ -573,39 +605,32 @@ private struct NeedingRow: View {
     }
 }
 
-/// The camera once per part of the package: "Label of Great Value 2% Milk".
-/// Skip moves on to the next part; Cancel stops (the item stays in the list
-/// until its label is photographed).
+/// The camera again and again for as many photos of the package as wanted;
+/// Done (or Cancel) stops. The server reads them all together.
 private struct ProductCaptureView: View {
     let session: CaptureSession
-    let onPhoto: (PhotoKind, UIImage) -> Void
+    let onPhoto: (Int, UIImage) -> Void
     let onDone: () -> Void
-    @State private var index = 0
+    @State private var count = 0
 
     var body: some View {
-        if index < session.kinds.count {
-            let kind = session.kinds[index]
-            CameraPicker(prompt: "\(kind.title)\n\(session.item.name)",
-                         detail: "\(index + 1) of \(session.kinds.count) · \(kind.hint)",
-                         onSkip: next,
-                         skipTitle: "Skip \(kind.title)") { image in
-                if let image {
-                    onPhoto(kind, image)
-                    next()
-                } else {
-                    onDone()
-                }
+        let first = count == 0 && !(session.item.has_picture ?? false)
+        let wanted = (session.item.missing_facts ?? []).map(\.title)
+        CameraPicker(prompt: "\(first ? "Front" : "Photo \(count + 1)")\n\(session.item.name)",
+                     detail: first
+                        ? "The front of the package first. Then as many as you like of the rest: Nutrition Facts, ingredients, net weight, expiration date."
+                        : "\(count) taken. Anything else on the package\(wanted.isEmpty ? "" : " (looking for \(wanted.joined(separator: ", ")))"), or Done.",
+                     onSkip: onDone,
+                     skipTitle: count == 0 ? "Cancel" : "Done (\(count) photo\(count == 1 ? "" : "s"))") { image in
+            if let image {
+                onPhoto(count, image)
+                count += 1
+            } else {
+                onDone()
             }
-            .id(index)   // a fresh camera for each part
-            .ignoresSafeArea()
-        } else {
-            Color.black.ignoresSafeArea().onAppear(perform: onDone)
         }
-    }
-
-    private func next() {
-        index += 1
-        if index >= session.kinds.count { onDone() }
+        .id(count)   // a fresh camera for each photo
+        .ignoresSafeArea()
     }
 }
 
