@@ -13075,7 +13075,7 @@ _SOLAR_PAGE = r"""<!DOCTYPE html>
         <span>First and last light</span>
         <span class="seg" id="sun-seg"><button class="btn-sm" data-days="90">90 days</button> <button class="btn-sm on" data-days="365">Year</button> <button class="btn-sm" data-days="3660">All</button></span>
       </div>
-      <div class="chart-box" style="height:300px"><canvas id="sun-chart"></canvas></div>
+      <div class="chart-box" style="height:360px"><canvas id="sun-chart"></canvas></div>
       <div class="muted" id="sun-note">The first and last minute each day that the panels produce anything at all.</div>
     </div>
 
@@ -13262,8 +13262,8 @@ async function loadSun() {
   const pts = k => data.days.filter(d => d[k]).map(d => ({x: new Date(d.day + 'T12:00:00'), y: toMin(d[k])}));
   const first = pts('first'), last = pts('last');
   const ds = [
-    {label: 'Last light (dusk)', data: last, borderColor: '#3d4a63', backgroundColor: '#3d4a63'},
-    {label: 'First light (dawn)', data: first, borderColor: C.prod, backgroundColor: C.prod},
+    {label: 'Last light (dusk)', data: last, yAxisID: 'yDusk', borderColor: '#3d4a63', backgroundColor: '#3d4a63'},
+    {label: 'First light (dawn)', data: first, yAxisID: 'yDawn', borderColor: C.prod, backgroundColor: C.prod},
   ];
   for (const d of ds) Object.assign(d, {borderWidth: 2, pointRadius: data.days.length > 120 ? 0 : 2.5, pointHoverRadius: 4, tension: 0.2, spanGaps: false});
   const byDay = Object.fromEntries(data.days.map(d => [d.day, d]));
@@ -13283,7 +13283,9 @@ async function loadSun() {
                                         return a != null && b != null ? `Producing for ${Math.floor((b - a) / 60)}h ${Math.round((b - a) % 60)}m` : ''; }}}},
       scales: {
         x: {type: 'time', time: {unit: data.days.length > 60 ? 'month' : 'day', tooltipFormat: 'EEE, MMM d'}, grid: {color: gridColor}},
-        y: {grid: {color: gridColor}, ticks: {stepSize: 60, callback: v => hhmm(v)}},
+        // dusk on top, dawn below, each scaled to its own range so the seasonal drift shows
+        yDusk: {stack: 'sun', stackWeight: 1, offset: true, grace: 5, grid: {color: gridColor}, ticks: {maxTicksLimit: 5, callback: v => hhmm(v)}},
+        yDawn: {stack: 'sun', stackWeight: 1, offset: true, grace: 5, grid: {color: gridColor}, ticks: {maxTicksLimit: 5, callback: v => hhmm(v)}},
       },
     },
   });
