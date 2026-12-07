@@ -275,8 +275,8 @@ def save_upload(db_path: str, image: bytes, media_type: str) -> int:
         conn.close()
 
 
-def _shrink_for_model(image: bytes) -> bytes:
-    """Downscale so the longest side is at most MODEL_MAX_DIMENSION; returns JPEG bytes."""
+def _shrink_for_model(image: bytes, max_dimension: int = MODEL_MAX_DIMENSION) -> bytes:
+    """Downscale so the longest side is at most max_dimension; returns JPEG bytes."""
     import cv2
     import numpy as np
 
@@ -284,7 +284,7 @@ def _shrink_for_model(image: bytes) -> bytes:
     if img is None:
         raise ReceiptError("Could not decode the uploaded image")
     h, w = img.shape[:2]
-    scale = MODEL_MAX_DIMENSION / max(h, w)
+    scale = max_dimension / max(h, w)
     if scale >= 1:
         return image
     img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)

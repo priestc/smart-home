@@ -781,6 +781,18 @@ GROCERY_FACTS = ("nutrition", "ingredients", "expiration")
 LABEL_DELAY = 20
 # The most photos sent in one model call (the newest)
 LABEL_MAX_PHOTOS = 8
+# Image tokens all the photos of one call may use together. Ollama on tank2
+# runs with an 8192-token context, and the prompt and answer need ~2500 of it;
+# the vision model spends about one token per 32x32 pixels, so a 1600 px
+# photo alone is ~1900 tokens. More photos are each sent smaller.
+LABEL_IMAGE_TOKENS = 5500
+
+
+def label_max_dimension(n: int) -> int:
+    """The longest side each of `n` photos read together is shrunk to (for a
+    4:3 photo), keeping them within LABEL_IMAGE_TOKENS."""
+    side = 32 * (LABEL_IMAGE_TOKENS / (0.75 * max(n, 1))) ** 0.5
+    return int(min(receipts.MODEL_MAX_DIMENSION, side))
 
 _LABEL_PROMPT = f"""These {{n}} photos are all of the same grocery or household product, taken at home from different sides of its package (the front, the back, the Nutrition Facts panel, the ingredients, where the size or the expiration date is printed...). Read what's printed on them, using whichever photo shows each thing best, for a household product list. If something is printed on none of the photos, or can't be read, use null for it: never guess.
 
@@ -895,10 +907,11 @@ def read_label(db_path: str, product_id: int) -> dict:
             if not ids:
                 raise PhotoError("This product has no photos to read")
             images = []
+            dim = label_max_dimension(len(ids))
             for pid_ in ids:
                 path = conn.execute("SELECT image_path FROM product_photos WHERE id=?", (pid_,)).fetchone()[0]
                 with open(path, "rb") as f:
-                    images.append(receipts._shrink_for_model(f.read()))
+                    images.append(receipts._shrink_for_model(f.read(), dim))
             data = _call_model(images, _LABEL_PROMPT.replace("{n}", str(len(images))), dict(_LABEL_PROPERTIES))
             info = {k: data.get(k) for k in _LABEL_FIELDS}
             size = parse_size(info.get("size_text"))
