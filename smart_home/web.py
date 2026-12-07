@@ -5008,6 +5008,7 @@ def api_batteries():
     """Battery installs in the sensors, the batteries that can be chosen for
     them, and the per-brand drain benchmark (see batteries.summary)."""
     from smart_home import batteries as _batteries
+    from smart_home import labels as _labels
     with _conn() as conn:
         return jsonify(_batteries.summary(conn, {a: l for a, l in _labels.load().items() if l}))
 
