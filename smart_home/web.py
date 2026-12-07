@@ -1100,11 +1100,12 @@ def history_month():
                 strftime('%Y', ts) AS year,
                 CAST(strftime('%s', '2000' || substr(ts, 5)) AS INTEGER) / ? * ? AS bucket,
                 label,
-                ROUND(AVG(temp_f), 1) AS temp_f
+                ROUND(AVG(temp_f), 1) AS temp_f,
+                ROUND(AVG(battery), 0) AS battery
             FROM readings
             WHERE strftime('%m', ts) = ?
               AND temp_f IS NOT NULL AND label IS NOT NULL
-              AND label NOT LIKE 'outside-shade-%'
+              AND """ + _sensor_filter() + """
             GROUP BY bucket, label, year
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs, month_str)).fetchall()
@@ -1112,7 +1113,8 @@ def history_month():
     for r in rows:
         d = dict(r)
         ts = _dt.datetime.utcfromtimestamp(d["bucket"]).strftime("%Y-%m-%d %H:%M:%S")
-        result.append({"year": d["year"], "ts": ts, "label": d["label"], "temp_f": d["temp_f"]})
+        result.append({"year": d["year"], "ts": ts, "label": d["label"],
+                       "temp_f": d["temp_f"], "battery": d["battery"]})
     return jsonify(result)
 
 
@@ -1225,10 +1227,11 @@ def history_year():
                 strftime('%Y', ts) AS year,
                 CAST(strftime('%s', '2000' || substr(ts, 5)) AS INTEGER) / ? * ? AS bucket,
                 label,
-                ROUND(AVG(temp_f), 1) AS temp_f
+                ROUND(AVG(temp_f), 1) AS temp_f,
+                ROUND(AVG(battery), 0) AS battery
             FROM readings
             WHERE temp_f IS NOT NULL AND label IS NOT NULL
-              AND label NOT LIKE 'outside-shade-%'
+              AND """ + _sensor_filter() + """
             GROUP BY bucket, label, year
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs)).fetchall()
@@ -1236,7 +1239,8 @@ def history_year():
     for r in rows:
         d = dict(r)
         ts = _dt.datetime.utcfromtimestamp(d["bucket"]).strftime("%Y-%m-%d %H:%M:%S")
-        result.append({"year": d["year"], "ts": ts, "label": d["label"], "temp_f": d["temp_f"]})
+        result.append({"year": d["year"], "ts": ts, "label": d["label"],
+                       "temp_f": d["temp_f"], "battery": d["battery"]})
     return jsonify(result)
 
 
@@ -4927,13 +4931,13 @@ async function loadChart() {
     document.getElementById('btn-prev').disabled = peek.length === 0;
     document.getElementById('btn-next').disabled = offsetMs >= 0;
   } else if (mode === "month") {
-    data = await fetchJSON(`/api/history/month?month=${activeMonth}&bucket_minutes=${getBucket()}`);
+    data = await fetchJSON(`/api/history/month?month=${activeMonth}&bucket_minutes=${getBucket()}&sensors=physical`);
     const xMin = new Date(2000, activeMonth - 1, 1), xMax = new Date(2000, activeMonth, 0, 23, 59, 59);
     batteryChart.options.scales.x.min = xMin;
     batteryChart.options.scales.x.max = xMax;
     batteryChart.options.scales.x.time.unit = "day";
   } else {
-    data = await fetchJSON(`/api/history/year?bucket_minutes=${getBucket()}`);
+    data = await fetchJSON(`/api/history/year?bucket_minutes=${getBucket()}&sensors=physical`);
     batteryChart.options.scales.x.min = new Date(2000, 0, 1);
     batteryChart.options.scales.x.max = new Date(2000, 11, 31, 23, 59, 59);
     batteryChart.options.scales.x.time.unit = "month";
@@ -4942,17 +4946,23 @@ async function loadChart() {
   const allLabels = [...new Set(data.map(r => r.label).filter(Boolean))].sort();
   const isMonth = mode !== "recent";
 
-  // Battery datasets
+  // Battery datasets. The month and year views overlay every year on one axis,
+  // so each year of a sensor gets its own line there (older years dashed).
+  const years = isMonth ? [...new Set(data.map(r => r.year))].sort() : [null];
   batteryChart.data.datasets = allLabels
     .filter(lbl => activeBattery.has(lbl))
-    .map(lbl => {
+    .flatMap(lbl => years.map(yr => {
       const color = colorMap[lbl] || COLORS[0];
       const pts = data
-        .filter(r => r.label === lbl)
+        .filter(r => r.label === lbl && (yr === null || r.year === yr))
         .map(r => ({ x: new Date(r.ts), y: r.battery ?? null }))
         .sort((a, b) => a.x - b.x);
-      return { label: lbl, data: pts, borderColor: color, backgroundColor: 'transparent', borderWidth: 1.5, pointRadius: 0, tension: 0 };
-    });
+      if (!pts.some(p => p.y != null)) return null;
+      const latest = yr === null || yr === years[years.length - 1];
+      return { label: years.length > 1 ? `${lbl} ${yr}` : lbl, data: pts, borderColor: color,
+               borderDash: latest ? [] : [5, 4], backgroundColor: 'transparent', borderWidth: 1.5, pointRadius: 0, tension: 0 };
+    }))
+    .filter(Boolean);
   batteryChart.update();
 
 }
