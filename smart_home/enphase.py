@@ -34,6 +34,7 @@ TOKEN_URL = "https://entrez.enphaseenergy.com/tokens"
 RENEW_BEFORE = 7 * 86400  # renew a token this long before it expires
 POLL_SECONDS = 60
 INVERTER_EVERY = 5  # polls between microinverter reads (they report every 5 min)
+SUN_OFF_MINUTES = 30  # production must stay at 0 this long to count as "solar power off"
 
 
 class EnphaseError(Exception):
@@ -211,7 +212,60 @@ def poll(conn: sqlite3.Connection, cfg: dict, with_inverters: bool) -> tuple[dic
         (ts, ts),
     )
     conn.commit()
+    record_sun_events(conn)
     return reading, cfg
+
+
+def record_sun_events(conn: sqlite3.Connection) -> int:
+    """Record 'solar_off' at the first gateway reading where production hits
+    0 W at the end of the day, and 'solar_on' at the first reading where it
+    lifts off 0 W in the morning. A drop to 0 only counts once it has stayed
+    at 0 for SUN_OFF_MINUTES, so the dawn flicker (on, 0 for a few minutes,
+    on again) isn't recorded. Scans the gateway readings since the last such
+    event (all of them the first time, which backfills history).
+    Returns the number of events added."""
+    last = conn.execute(
+        "SELECT ts, event_type FROM temperature_events WHERE event_type IN ('solar_off','solar_on') "
+        "ORDER BY ts DESC LIMIT 1"
+    ).fetchone()
+    state = last[1] if last else None
+    rows = conn.execute(
+        "SELECT ts, production_w FROM solar_readings WHERE source IS NULL AND production_w IS NOT NULL "
+        "AND ts > ? ORDER BY ts",
+        (last[0] if last else "",),
+    ).fetchall()
+    hold = datetime.timedelta(minutes=SUN_OFF_MINUTES)
+    parse = lambda t: datetime.datetime.strptime(t, "%Y-%m-%d %H:%M:%S")
+    added = 0
+    prev = None  # (ts, watts) of the reading before
+    for i, (ts, w) in enumerate(rows):
+        if w <= 0 and state != "solar_off" and (state == "solar_on" or (prev and prev[1] > 0)):
+            # Does it stay at 0 for the hold time? Not enough readings yet → decide later.
+            end = parse(ts) + hold
+            later = [(t, x) for t, x in rows[i + 1:] if parse(t) <= end]
+            if any(x > 0 for _, x in later):
+                prev = (ts, w)
+                continue
+            if parse(rows[-1][0]) < end:
+                break
+            details = f"Last {prev[1]:.0f} W at {prev[0][11:]}" if prev and prev[1] > 0 else ""
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO temperature_events (ts, event_type, value, details) VALUES (?,?,NULL,?)",
+                (ts, "solar_off", details),
+            )
+            added += cur.rowcount
+            state = "solar_off"
+        elif w > 0 and state != "solar_on" and (state == "solar_off" or (prev and prev[1] <= 0)):
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO temperature_events (ts, event_type, value, details) VALUES (?,?,NULL,?)",
+                (ts, "solar_on", f"{w:.0f} W"),
+            )
+            added += cur.rowcount
+            state = "solar_on"
+        prev = (ts, w)
+    if added:
+        conn.commit()
+    return added
 
 
 def record_error(conn: sqlite3.Connection, err: str) -> None:
