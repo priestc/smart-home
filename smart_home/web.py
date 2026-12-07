@@ -4694,7 +4694,7 @@ _SENSORS_PAGE = """\
     table.bt { width: 100%; border-collapse: collapse; font-size: .85rem; }
     table.bt th { text-align: left; font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; padding: .4rem .5rem; border-bottom: 1px solid #e0e8f0; }
     table.bt td { padding: .45rem .5rem; border-bottom: 1px solid #f0f4f8; vertical-align: middle; }
-    table.bt td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    table.bt td.num, table.bt th.num { text-align: right; font-variant-numeric: tabular-nums; }
     table.bt select { max-width: 30rem; width: 100%; border: 1px solid #d0dce8; border-radius: 6px; padding: .25rem .4rem; font-size: .82rem; background: #fff; color: #1a2535; }
     table.bt select.unset { border-color: #e07820; background: #fff6ee; }
     .note { font-size: .78rem; color: #7a90a8; margin-top: .6rem; }
