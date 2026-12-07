@@ -144,8 +144,9 @@ def summary(conn: sqlite3.Connection, labels: dict[str, str]) -> dict:
             "ORDER BY ts DESC LIMIT 1", (ins["installed_ts"], end, ins["address"])).fetchone()
         last_ts = row[0] if row else None
         last = conn.execute(
-            "SELECT AVG(battery) FROM readings WHERE ts > datetime(?, '-1 hour') AND ts <= ? "
-            "AND address = ? AND battery IS NOT NULL", (last_ts, last_ts, ins["address"])).fetchone()[0] if last_ts else None
+            "SELECT AVG(battery) FROM readings WHERE ts > datetime(?, '-1 hour') AND ts >= ? AND ts <= ? "
+            "AND address = ? AND battery IS NOT NULL",
+            (last_ts, ins["installed_ts"], last_ts, ins["address"])).fetchone()[0] if last_ts else None
         days = ((datetime.datetime.fromisoformat(last_ts) - datetime.datetime.fromisoformat(ins["installed_ts"]))
                 .total_seconds() / 86400) if last_ts else 0
         ins["start_pct"] = round(first) if first is not None else None
