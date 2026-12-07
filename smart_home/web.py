@@ -4734,6 +4734,14 @@ _SENSORS_PAGE = """\
     <div class="note">A replacement is found when a sensor's battery level jumps up; a sensor's first reading is its first battery. Each replacement is a fresh battery: choose the purchase it came from. Installs marked Other are left out of the brand benchmarks.</div>
   </div>
   <div class="chart-wrap">
+    <h2>Dead batteries</h2>
+    <table class="bt">
+      <thead><tr><th>Sensor</th><th>Battery</th><th>In service</th><th class="num">Lifetime</th><th class="num">On time to death</th><th class="num">Offline</th><th class="num">Not recorded</th><th class="num">Offline spells</th><th class="num">Level</th><th class="num">Drain per on-day</th></tr></thead>
+      <tbody id="dead"><tr><td colspan="10">Loading&hellip;</td></tr></tbody>
+    </table>
+    <div class="note">A battery is dead once it's replaced. On: the sensor was reporting. Offline: it was silent while the other sensors reported. Not recorded: nothing was being logged (the monitor or Bluetooth was down), so it isn't known whether the sensor was on.</div>
+  </div>
+  <div class="chart-wrap">
     <h2>Battery brands</h2>
     <table class="bt">
       <thead><tr><th>Brand</th><th class="num">Installs</th><th class="num">Days in service</th><th class="num">Used</th><th class="num">Drain</th><th class="num">Projected life</th></tr></thead>
@@ -4963,6 +4971,27 @@ function renderBatteries(info) {
       <td class="num">${g.projected_days == null ? '—' : g.projected_days + ' days (' + (g.projected_days / 365).toFixed(1) + ' yr)'}</td>
     </tr>`).join('') || '<tr><td colspan="6">Choose the batteries above to see brands here.</td></tr>';
 }
+function fmtDur(min) {
+  const d = Math.floor(min / 1440), h = Math.floor((min % 1440) / 60), m = min % 60;
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} m` : `${m} m`;
+}
+function durPct(min, total) {
+  return `${fmtDur(min)}<br><span style="color:#7a90a8;font-size:.75rem">${total ? (100 * min / total).toFixed(1) : 0}%</span>`;
+}
+function renderDead(info) {
+  document.getElementById('dead').innerHTML = info.dead.map(d => `<tr>
+      <td>${esc(d.label)}</td>
+      <td>${esc(d.brand || '')}</td>
+      <td>${esc(fmtTs(d.installed_ts))} →<br>${esc(fmtTs(d.removed_ts))}</td>
+      <td class="num">${fmtDur(d.total_min)}</td>
+      <td class="num"><b>${durPct(d.on_min, d.total_min)}</b></td>
+      <td class="num">${durPct(d.off_min, d.total_min)}</td>
+      <td class="num">${durPct(d.unknown_min, d.total_min)}</td>
+      <td class="num">${d.off_spells}<br><span style="color:#7a90a8;font-size:.75rem">longest ${fmtDur(d.longest_off_min)}</span></td>
+      <td class="num">${d.start_pct ?? '?'}% → ${d.end_pct ?? '?'}%</td>
+      <td class="num">${d.pct_per_on_day == null ? '—' : d.pct_per_on_day.toFixed(2) + '%/day'}</td>
+    </tr>`).join('') || '<tr><td colspan="10">No battery has died yet.</td></tr>';
+}
 async function loadBatteries() {
   try {
     batteryInfo = await fetchJSON('/api/batteries');
@@ -4971,6 +5000,7 @@ async function loadBatteries() {
     return;
   }
   renderBatteries(batteryInfo);
+  renderDead(batteryInfo);
 }
 async function chooseBattery(id, choice) {
   try {

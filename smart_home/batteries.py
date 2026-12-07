@@ -17,6 +17,7 @@ The drain rate of each install (percent per day) is what benchmarks a brand.
 from __future__ import annotations
 
 import datetime
+import json
 import sqlite3
 
 JUMP_PCT = 15          # the level after a replacement is this far above the level before
@@ -44,6 +45,15 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             receipt_item_id INTEGER REFERENCES receipt_items(id),  -- the purchase, for 'new'
             ignored         INTEGER NOT NULL DEFAULT 0,  -- not really a replacement
             UNIQUE(address, installed_ts)
+        )
+    """)
+    # A dead battery's on/off statistics never change once it's out: kept here
+    # (see dead_stats), keyed by the install and when it ended.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS battery_dead_stats (
+            install_id INTEGER PRIMARY KEY REFERENCES battery_installs(id) ON DELETE CASCADE,
+            removed_ts TEXT NOT NULL,
+            stats      TEXT NOT NULL   -- JSON, see dead_stats
         )
     """)
     conn.commit()
@@ -101,6 +111,50 @@ def detect(conn: sqlite3.Connection, addresses: dict[str, str]) -> list[dict]:
                           "before_pct": round(before), "after_pct": round(after)})
     conn.commit()
     return added
+
+
+def dead_stats(conn: sqlite3.Connection, ins: dict) -> dict:
+    """On/off statistics of a battery that's been replaced, from its install
+    to its removal, a minute at a time (the monitor writes a row a minute):
+
+    on_min       the sensor reported
+    off_min      the sensor was silent while other sensors reported (it was offline)
+    unknown_min  nothing reported at all (the monitor or the Bluetooth scanner
+                 was down), so whether the sensor was on isn't known
+    off_spells   how many times it went offline, and longest_off_min the longest
+    last_on_ts   its last reading
+    """
+    cached = conn.execute("SELECT removed_ts, stats FROM battery_dead_stats WHERE install_id = ?",
+                          (ins["id"],)).fetchone()
+    if cached and cached[0] == ins["removed_ts"]:
+        return json.loads(cached[1])
+    rows = conn.execute("""
+        SELECT ts, MAX(address = ? AND temp_f IS NOT NULL),
+               MAX(temp_f IS NOT NULL AND COALESCE(address, '') != 'derived')
+        FROM readings WHERE ts >= ? AND ts < ? GROUP BY ts ORDER BY ts
+    """, (ins["address"], ins["installed_ts"], ins["removed_ts"])).fetchall()
+    total = round((datetime.datetime.fromisoformat(ins["removed_ts"])
+                   - datetime.datetime.fromisoformat(ins["installed_ts"])).total_seconds() / 60)
+    on = off = spells = longest = run = 0
+    last_on = None
+    for ts, me, anyone in rows:
+        if me:
+            on += 1
+            last_on = ts
+            run = 0
+        elif anyone:
+            off += 1
+            if run == 0:
+                spells += 1
+            run += 1
+            longest = max(longest, run)
+        # a minute nobody reported doesn't end an offline spell, nor start one
+    stats = {"total_min": total, "on_min": on, "off_min": off, "unknown_min": max(0, total - on - off),
+             "off_spells": spells, "longest_off_min": longest, "last_on_ts": last_on}
+    conn.execute("INSERT OR REPLACE INTO battery_dead_stats (install_id, removed_ts, stats) VALUES (?, ?, ?)",
+                 (ins["id"], ins["removed_ts"], json.dumps(stats)))
+    conn.commit()
+    return stats
 
 
 def _purchases(conn) -> list[dict]:
@@ -177,10 +231,22 @@ def summary(conn: sqlite3.Connection, labels: dict[str, str]) -> dict:
         g["pct_per_day"] = round(rate, 3)
         g["projected_days"] = round(100 / rate) if rate > 0 else None
 
+    dead = []
+    for ins in installs:
+        if not ins["removed_ts"] or ins["kind"] == "other":
+            continue
+        st = dead_stats(conn, ins)
+        on_days = st["on_min"] / 1440
+        dead.append({**{k: ins[k] for k in ("id", "label", "brand", "kind", "installed_ts", "removed_ts",
+                                           "start_pct", "end_pct", "used_pct")},
+                     **st,
+                     "pct_per_on_day": round(ins["used_pct"] / on_days, 3) if on_days >= 1 and ins["used_pct"] is not None else None})
+
     for p in purchases:
         p["used"] = used.get(p["receipt_item_id"], 0)
     return {
         "installs": sorted(installs, key=lambda x: x["installed_ts"], reverse=True),
+        "dead": sorted(dead, key=lambda x: x["removed_ts"], reverse=True),
         "purchases": purchases,
         "brands": sorted(brands.values(), key=lambda g: g["pct_per_day"]),
     }
