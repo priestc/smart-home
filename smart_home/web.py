@@ -13112,7 +13112,7 @@ _SOLAR_PAGE = r"""<!DOCTYPE html>
         <span>First and last light</span>
         <span class="seg" id="sun-seg"><button class="btn-sm" data-days="90">90 days</button> <button class="btn-sm on" data-days="365">Year</button> <button class="btn-sm" data-days="3660">All</button></span>
       </div>
-      <div class="chart-box" style="height:360px"><canvas id="sun-chart"></canvas></div>
+      <div class="chart-box" style="height:440px"><canvas id="sun-chart"></canvas></div>
       <div class="muted" id="sun-note">The first and last minute each day that the panels produce anything at all.</div>
     </div>
 
@@ -13332,7 +13332,7 @@ async function loadSun() {
       scales: {
         x: {type: 'time', time: {unit: data.days.length > 60 ? 'month' : 'day', tooltipFormat: 'EEE, MMM d'}, grid: {color: gridColor}},
         // cloudiness at the bottom, then dusk, dawn on top; each time panel scaled to its own range so the seasonal drift shows
-        yCloud: {stack: 'sun', stackWeight: 0.7, offset: true, min: 0, max: 100, grid: {color: gridColor}, ticks: {stepSize: 50, callback: v => v + '%'}},
+        yCloud: {stack: 'sun', stackWeight: 1, offset: true, min: 0, max: 100, grid: {color: gridColor}, ticks: {stepSize: 50, callback: v => v + '%'}},
         yDusk: {stack: 'sun', stackWeight: 1, offset: true, grace: 5, grid: {color: gridColor}, ticks: {maxTicksLimit: 5, callback: v => hhmm(v)}},
         yDawn: {stack: 'sun', stackWeight: 1, offset: true, grace: 5, grid: {color: gridColor}, ticks: {maxTicksLimit: 5, callback: v => hhmm(v)}},
       },
