@@ -91,7 +91,11 @@ def detect(conn: sqlite3.Connection, addresses: dict[str, str]) -> list[dict]:
             "SELECT battery FROM readings WHERE ts < ? AND address = ? AND battery IS NOT NULL "
             "ORDER BY ts DESC LIMIT 1", (hours[0][0] + ":00:00", address)).fetchone()
         prev = before[0] if before else None
+        skip_to = 0
         for i, (h, avg) in enumerate(hours):
+            if i < skip_to:  # the hour after a jump: it's the new level, not another jump
+                prev = avg
+                continue
             nxt = hours[i + 1][1] if i + 1 < len(hours) else None
             if prev is not None and nxt is not None and avg - prev >= JUMP_PCT and nxt - prev >= JUMP_PCT:
                 # The install is the first reading in that hour that's up by the jump
@@ -107,6 +111,7 @@ def detect(conn: sqlite3.Connection, addresses: dict[str, str]) -> list[dict]:
                 if cur.rowcount:
                     added.append({"address": address, "label": label, "installed_ts": ts,
                                   "before_pct": round(prev), "after_pct": round(nxt)})
+                skip_to = i + 2
             prev = avg
     conn.commit()
     return added
