@@ -12945,6 +12945,27 @@ def api_solar_intensity():
                     'points': [{'ts': b, 'w': round(w, 1)} for b, w in rows]})
 
 
+@app.get("/api/solar/sun")
+def api_solar_sun():
+    """Each day's first flicker of production (dawn, 'solar_on') and last
+    flicker (dusk, 'solar_off') as local times, for the last ?days= days
+    (default 365)."""
+    try:
+        days = max(1, min(int(request.args.get('days', 365)), 3660))
+    except ValueError:
+        return jsonify({'error': 'days must be a number'}), 400
+    start = (datetime.date.today() - datetime.timedelta(days=days - 1)).isoformat()
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT ts, event_type, details FROM temperature_events "
+            "WHERE event_type IN ('solar_on','solar_off') AND ts >= ? ORDER BY ts", (start,)).fetchall()
+    by_day: dict[str, dict] = {}
+    for ts, typ, details in rows:
+        d = by_day.setdefault(ts[:10], {'day': ts[:10], 'first': None, 'last': None})
+        d['first' if typ == 'solar_on' else 'last'] = ts[11:19]
+    return jsonify({'start': start, 'days': list(by_day.values())})
+
+
 @app.get("/api/solar/inverters")
 def api_solar_inverters():
     """Each microinverter's latest report and today's peak."""
@@ -13050,6 +13071,15 @@ _SOLAR_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <div class="section-title">
+        <span>First and last light</span>
+        <span class="seg" id="sun-seg"><button class="btn-sm" data-days="90">90 days</button> <button class="btn-sm on" data-days="365">Year</button> <button class="btn-sm" data-days="3660">All</button></span>
+      </div>
+      <div class="chart-box" style="height:300px"><canvas id="sun-chart"></canvas></div>
+      <div class="muted" id="sun-note">The first and last minute each day that the panels produce anything at all.</div>
+    </div>
+
+    <div class="card">
       <div class="section-title">Panels <span id="panels-sub" style="text-transform:none;letter-spacing:0;font-weight:400"></span></div>
       <div id="panels"></div>
     </div>
@@ -13089,7 +13119,8 @@ let status = null;
 let hasCons = false;
 let day = ymd(new Date());
 let dailyDays = 30;
-let dayChart = null, dailyChart = null;
+let sunDays = 365;
+let dayChart = null, dailyChart = null, sunChart = null;
 
 Chart.defaults.font.family = 'system-ui, sans-serif';
 Chart.defaults.color = '#4a5d72';
@@ -13185,7 +13216,7 @@ async function loadDay() {
 }
 
 async function loadDaily() {
-  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', +b.dataset.days === dailyDays));
+  document.querySelectorAll('.seg:not(#sun-seg) button').forEach(b => b.classList.toggle('on', +b.dataset.days === dailyDays));
   let data;
   try { data = await api('/api/solar/daily?days=' + dailyDays); setError('daily', null); }
   catch (e) { setError('daily', 'Couldn’t load daily totals: ' + e.message); return; }
@@ -13219,6 +13250,43 @@ async function loadDaily() {
     rows.map(d => `<tr><td>${fmtDay(d.day)}</td><td class="num">${kwh(d.production_kwh)}</td>
       ${cons ? `<td class="num">${kwh(d.consumption_kwh)}</td><td class="num">${kwh(d.export_kwh)}</td><td class="num">${kwh(d.import_kwh)}</td>` : ''}
       <td class="num">${kw(d.peak_w)}</td></tr>`).join('') + '</tbody></table>' : '<div class="muted">No readings yet.</div>';
+}
+
+const hhmm = m => { if (m == null) return '—'; const h = Math.floor(m / 60), mm = Math.round(m % 60); return new Date(2000, 0, 1, h, mm).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}); };
+const toMin = t => { if (!t) return null; const [h, m, s] = t.split(':').map(Number); return h * 60 + m + s / 60; };
+async function loadSun() {
+  document.querySelectorAll('#sun-seg button').forEach(b => b.classList.toggle('on', +b.dataset.days === sunDays));
+  let data;
+  try { data = await api('/api/solar/sun?days=' + sunDays); setError('sun', null); }
+  catch (e) { setError('sun', 'Couldn’t load first and last light: ' + e.message); return; }
+  const pts = k => data.days.filter(d => d[k]).map(d => ({x: new Date(d.day + 'T12:00:00'), y: toMin(d[k])}));
+  const first = pts('first'), last = pts('last');
+  const ds = [
+    {label: 'Last light (dusk)', data: last, borderColor: '#3d4a63', backgroundColor: '#3d4a63'},
+    {label: 'First light (dawn)', data: first, borderColor: C.prod, backgroundColor: C.prod},
+  ];
+  for (const d of ds) Object.assign(d, {borderWidth: 2, pointRadius: data.days.length > 120 ? 0 : 2.5, pointHoverRadius: 4, tension: 0.2, spanGaps: false});
+  const byDay = Object.fromEntries(data.days.map(d => [d.day, d]));
+  if (sunChart) sunChart.destroy();
+  document.getElementById('sun-note').textContent = data.days.length
+    ? 'The first and last minute each day that the panels produce anything at all. Cloudy evenings end early.'
+    : 'No days recorded yet.';
+  sunChart = new Chart(document.getElementById('sun-chart'), {
+    type: 'line', data: {datasets: ds},
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: {mode: 'x', intersect: false},
+      plugins: {legend: {position: 'top', align: 'start', labels: {boxWidth: 12, boxHeight: 12}},
+                tooltip: {callbacks: {label: c => `${c.dataset.label}: ${hhmm(c.parsed.y)}`,
+                                      footer: items => { const d = byDay[ymd(new Date(items[0].parsed.x))];
+                                        const a = d && toMin(d.first), b = d && toMin(d.last);
+                                        return a != null && b != null ? `Producing for ${Math.floor((b - a) / 60)}h ${Math.round((b - a) % 60)}m` : ''; }}}},
+      scales: {
+        x: {type: 'time', time: {unit: data.days.length > 60 ? 'month' : 'day', tooltipFormat: 'EEE, MMM d'}, grid: {color: gridColor}},
+        y: {grid: {color: gridColor}, ticks: {stepSize: 60, callback: v => hhmm(v)}},
+      },
+    },
+  });
 }
 
 async function loadPanels() {
@@ -13262,7 +13330,8 @@ document.getElementById('day-prev').onclick = () => { const d = new Date(day + '
 document.getElementById('day-next').onclick = () => { const d = new Date(day + 'T12:00:00'); d.setDate(d.getDate() + 1); day = ymd(d); loadDay(); };
 document.getElementById('day-today').onclick = () => { day = ymd(new Date()); loadDay(); };
 document.getElementById('day-pick').onchange = e => { if (e.target.value) { day = e.target.value; loadDay(); } };
-document.querySelectorAll('.seg button').forEach(b => b.onclick = () => { dailyDays = +b.dataset.days; loadDaily(); });
+document.querySelectorAll('.seg:not(#sun-seg) button').forEach(b => b.onclick = () => { dailyDays = +b.dataset.days; loadDaily(); });
+document.querySelectorAll('#sun-seg button').forEach(b => b.onclick = () => { sunDays = +b.dataset.days; loadSun(); });
 
 let movedSetup = false;
 async function refresh() {
@@ -13278,7 +13347,7 @@ async function refresh() {
   const today = ymd(new Date());
   await Promise.all([day === today ? loadDay() : null, loadDaily(), loadPanels()]);
 }
-refresh();
+refresh().then(loadSun);
 setInterval(refresh, 60 * 1000);
 </script>
 </body>
