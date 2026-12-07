@@ -4906,7 +4906,7 @@ async function loadChart() {
     .map(lbl => ({
       label: lbl,
       data: data.filter(r => r.label === lbl)
-                .map(r => ({ x: new Date(r.ts), y: r.battery ?? null }))
+                .map(r => ({ x: new Date(r.ts).getTime(), y: r.battery ?? null }))  // numbers: with parsing off, the time scale needs them to find its own range
                 .sort((a, b) => a.x - b.x),
       borderColor: colorMap[lbl] || COLORS[0], backgroundColor: 'transparent',
       borderWidth: 1.5, pointRadius: 0, tension: 0,
@@ -4915,8 +4915,8 @@ async function loadChart() {
   // A triangle where each battery went in
   const marks = (batteryInfo?.installs || [])
     .filter(ins => ins.how === 'jump' && activeBattery.has(ins.label))
-    .map(ins => ({ x: new Date(ins.installed_ts.replace(' ', 'T')), y: ins.after_pct }))
-    .filter(p => !xMin || p.x >= xMin);
+    .map(ins => ({ x: new Date(ins.installed_ts.replace(' ', 'T')).getTime(), y: ins.after_pct }))
+    .filter(p => !xMin || p.x >= xMin.getTime());
   if (marks.length) batteryChart.data.datasets.push({
     label: 'Battery replaced', type: 'scatter', data: marks, pointStyle: 'triangle',
     pointRadius: 7, borderColor: '#1a2535', backgroundColor: '#1a2535', showLine: false,
