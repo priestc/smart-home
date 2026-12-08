@@ -207,7 +207,11 @@ _PHYSICAL_ONLY = "COALESCE(address, '') != 'derived'"
 
 
 def _sensor_filter() -> str:
-    return _PHYSICAL_ONLY if request.args.get("sensors") == "physical" else _HIDE_PROBES
+    # ?sensors=all (the differentials page): everything, the probes included.
+    sensors = request.args.get("sensors")
+    if sensors == "all":
+        return "1"
+    return _PHYSICAL_ONLY if sensors == "physical" else _HIDE_PROBES
 
 
 @app.get("/api/current")
@@ -1200,7 +1204,7 @@ def history_month():
     bucket_secs = bucket_minutes * 60
     month_str = f"{month:02d}"
     with _conn() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT
                 strftime('%Y', ts) AS year,
                 CAST(strftime('%s', '2000' || substr(ts, 5)) AS INTEGER) / ? * ? AS bucket,
@@ -1209,7 +1213,7 @@ def history_month():
             FROM readings
             WHERE strftime('%m', ts) = ?
               AND temp_f IS NOT NULL AND label IS NOT NULL
-              AND label NOT LIKE 'outside-shade-%'
+              AND {_sensor_filter()}
             GROUP BY bucket, label, year
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs, month_str)).fetchall()
@@ -1245,7 +1249,7 @@ def history_day():
     bucket_secs = bucket_minutes * 60
     date_str = f"{year:04d}-{month:02d}-{day:02d}"
     with _conn() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT
                 CAST(strftime('%s', ts) AS INTEGER) / ? * ? AS bucket,
                 label,
@@ -1253,7 +1257,7 @@ def history_day():
             FROM readings
             WHERE DATE(ts) = ?
               AND temp_f IS NOT NULL AND label IS NOT NULL
-              AND label NOT LIKE 'outside-shade-%'
+              AND {_sensor_filter()}
             GROUP BY bucket, label
             ORDER BY bucket ASC
         """, (bucket_secs, bucket_secs, date_str)).fetchall()
@@ -2297,6 +2301,7 @@ _DIFF_PAGE = """\
   <div class="btn-group">
     <div class="range-btns" id="sensor-btns">
       <button onclick="setSensorMode('diff', this)" id="btn-diff" class="active">Inside/outside difference</button>
+      <button onclick="setSensorMode('east-west', this)" id="btn-east-west" class="active">East/west shade difference</button>
     </div>
   </div>
   <div class="btn-group">
@@ -2329,7 +2334,8 @@ _DIFF_PAGE = """\
       <button onclick="setMonth(12)">Dec</button>
     </div>
   </div>
-  <div class="chart-wrap"><h2>Differential (&deg;F)</h2><canvas id="chart" height="120"></canvas></div>
+  <div class="chart-wrap" id="wrap-diff"><h2>Inside/outside difference (&deg;F)</h2><canvas id="chart-diff" height="120"></canvas></div>
+  <div class="chart-wrap" id="wrap-east-west"><h2>East/west shade difference (&deg;F) &mdash; east probe minus west probe</h2><canvas id="chart-east-west" height="120"></canvas></div>
 <script>
 function showNetworkError(msg) {
   let el = document.getElementById('_net_err');
@@ -2378,7 +2384,7 @@ function getBucket() {
   if (mode === "recent") return BUCKETS.recent[resolution][rangeDays] || 60;
   return BUCKETS[mode][resolution];
 }
-const activeModes = new Set(['diff']);
+const activeModes = new Set(['diff', 'east-west']);
 function setSensorMode(mode, btn) {
   if (activeModes.has(mode)) {
     activeModes.delete(mode);
@@ -2393,133 +2399,80 @@ function isIndoorLabel(l) {
   const lo = l.toLowerCase();
   return lo.startsWith('indoor-') || lo.startsWith('inside-');
 }
-function splitDiff(allPts, crossings) {
-  const crossTimes = crossings
-    .map(ev => new Date(ev.ts.replace(' ', 'T')))
-    .sort((a, b) => a - b);
-  if (!crossTimes.length) {
-    return {
-      warmer: allPts.map(p => ({ x: p.x, y: p.y > 0 ? p.y : null })),
-      cooler:  allPts.map(p => ({ x: p.x, y: p.y < 0 ? p.y : null })),
-    };
-  }
-  const pts = [...allPts];
-  for (const ev of crossings) {
-    const t = new Date(ev.ts.replace(' ', 'T'));
-    pts.push({ x: t, y: 0, _crossing: true, _parityTemp: ev.value });
-  }
-  pts.sort((a, b) => a.x - b.x);
-  const beforeFirst = allPts.filter(p => p.x < crossTimes[0]);
-  const initialAvg = beforeFirst.length
-    ? beforeFirst.reduce((s, p) => s + p.y, 0) / beforeFirst.length
-    : 0;
-  const startsWarmer = initialAvg >= 0;
+function normLabel(l) { return l.toLowerCase().replace(/[_\\s]/g,'-'); }
+// Red wherever the differential is above zero, blue wherever it is below.
+// Where the line crosses zero between two readings, a point is interpolated on
+// the zero line and added to both series, so each colour runs right up to the
+// crossing with no gap and no overlap. Missing readings (y null) break both lines.
+function splitDiff(allPts) {
   const warmer = [], cooler = [];
-  for (const p of pts) {
-    if (p._crossing) {
-      warmer.push({ x: p.x, y: 0, _parity: true, _parityTemp: p._parityTemp });
-      cooler.push({ x: p.x, y: 0, _parityHidden: true });
+  let prev = null;
+  for (const p of allPts) {
+    if (p.y == null) {
+      warmer.push({ x: p.x, y: null });
+      cooler.push({ x: p.x, y: null });
+      prev = null;
       continue;
     }
-    const nCrossed = crossTimes.filter(t => t <= p.x).length;
-    const isWarmerSide = startsWarmer ? nCrossed % 2 === 0 : nCrossed % 2 !== 0;
-    warmer.push({ x: p.x, y: isWarmerSide ? p.y : null });
-    cooler.push({ x: p.x, y: isWarmerSide ? null : p.y });
+    if (prev && ((prev.y > 0 && p.y < 0) || (prev.y < 0 && p.y > 0))) {
+      const f = prev.y / (prev.y - p.y);
+      const x = new Date(+prev.x + f * (p.x - prev.x));
+      const ref = (prev.ref != null && p.ref != null) ? prev.ref + f * (p.ref - prev.ref) : null;
+      warmer.push({ x, y: 0, _parity: true, _parityTemp: ref });
+      cooler.push({ x, y: 0, _parityHidden: true });
+    }
+    warmer.push({ x: p.x, y: p.y >= 0 ? p.y : null });
+    cooler.push({ x: p.x, y: p.y <= 0 ? p.y : null });
+    prev = p;
   }
   return { warmer, cooler };
 }
-function buildSensorDatasets(data, events, isMonth) {
-  const allLabels = [...new Set(data.map(r => r.label).filter(Boolean))];
-  const indoorLabels = allLabels.filter(isIndoorLabel);
+// Average reading per timestamp across the given labels.
+function avgByTs(rows, labels) {
+  const acc = {};
+  rows.filter(r => labels.includes(r.label) && r.temp_f != null)
+    .forEach(r => { (acc[r.ts] ??= []).push(r.temp_f); });
+  const out = {};
+  for (const [ts, vals] of Object.entries(acc)) out[ts] = vals.reduce((a,b)=>a+b,0) / vals.length;
+  return out;
+}
+// (average of posLabels) minus (average of negLabels) at every timestamp;
+// ref is the negLabels value, reported as the parity temperature at a crossing.
+function diffPoints(rows, posLabels, negLabels) {
+  const a = avgByTs(rows, posLabels), b = avgByTs(rows, negLabels);
+  const allTs = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...allTs]
+    .map(ts => ({ x: new Date(ts), y: (a[ts] != null && b[ts] != null) ? a[ts] - b[ts] : null, ref: b[ts] }))
+    .sort((p, q) => p.x - q.x);
+}
+function buildDiffDatasets(data, isMonth, posLabels, negLabels, warmLabel, coolLabel) {
   const datasets = [];
-  function makePoints(rows, labelKey, tsKey) {
-    const byKey = {};
-    for (const row of rows) {
-      const k = isMonth ? `${row[labelKey]} ${row.year}` : row[labelKey];
-      (byKey[k] ??= []).push({ x: new Date(row[tsKey]), y: row.temp_f });
-    }
-    return byKey;
-  }
-  if (activeModes.has('diff')) {
-    const shadeLbl = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-shade');
-    if (shadeLbl && indoorLabels.length > 0) {
-      if (isMonth) {
-        const years = [...new Set(data.map(r => r.year).filter(Boolean))].sort();
-        years.forEach((year, yi) => {
-          const shadeMap = {};
-          data.filter(r => r.label === shadeLbl && r.year === year).forEach(r => { shadeMap[r.ts] = r.temp_f; });
-          const indoorMap = {};
-          data.filter(r => indoorLabels.includes(r.label) && r.year === year && r.temp_f != null)
-            .forEach(r => { (indoorMap[r.ts] ??= []).push(r.temp_f); });
-          const allPts = Object.entries(indoorMap)
-            .filter(([ts]) => shadeMap[ts] != null)
-            .map(([ts, vals]) => ({ x: new Date(ts), y: vals.reduce((a,b)=>a+b,0)/vals.length - shadeMap[ts] }))
-            .sort((a,b) => a.x - b.x);
-          const dash = yi > 0 ? [4,3] : [];
-          const { warmer, cooler } = splitDiff(allPts, []);
-          datasets.push({ label: `Degrees warmer inside ${year}`, backgroundColor: 'transparent',
-            data: warmer, borderColor: '#e74c3c', borderWidth: 1.5, pointRadius: 0, tension: 0, borderDash: dash });
-          datasets.push({ label: `Degrees cooler inside ${year}`, backgroundColor: 'transparent',
-            data: cooler, borderColor: '#2980b9', borderWidth: 1.5, pointRadius: 0, tension: 0, borderDash: dash });
-        });
-      } else {
-        const shadeMap = {};
-        data.filter(r => r.label === shadeLbl).forEach(r => { shadeMap[r.ts] = r.temp_f; });
-        const indoorMap = {};
-        data.filter(r => indoorLabels.includes(r.label) && r.temp_f != null)
-          .forEach(r => { (indoorMap[r.ts] ??= []).push(r.temp_f); });
-        const allTs = new Set([...Object.keys(indoorMap), ...Object.keys(shadeMap)]);
-        const allPts = [...allTs]
-          .map(ts => { const sv = shadeMap[ts], iv = indoorMap[ts]; return { x: new Date(ts), y: (sv != null && iv) ? iv.reduce((a,b)=>a+b,0)/iv.length - sv : null }; })
-          .sort((a,b) => a.x - b.x);
-        const ioCrossings = events.filter(e => e.event_type === 'inside_outside_parity');
-        const { warmer, cooler } = splitDiff(allPts, ioCrossings);
-        datasets.push({ label: 'Degrees warmer inside', backgroundColor: 'transparent',
-          data: warmer, borderColor: '#e74c3c', borderWidth: 1.5, pointRadius: 0, tension: 0 });
-        datasets.push({ label: 'Degrees cooler inside', backgroundColor: 'transparent',
-          data: cooler, borderColor: '#2980b9', borderWidth: 1.5, pointRadius: 0, tension: 0 });
-      }
-    }
-  }
-  if (activeModes.has('sun-shade-diff')) {
-    const shadeLbl = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-shade');
-    const sunLbl   = allLabels.find(l => l.toLowerCase().replace(/[_\\s]/g,'-') === 'outside-shade-east');
-    if (shadeLbl && sunLbl) {
-      if (isMonth) {
-        const years = [...new Set(data.map(r => r.year).filter(Boolean))].sort();
-        years.forEach((year, yi) => {
-          const shadeMap = {}, sunMap = {};
-          data.filter(r => r.label === shadeLbl && r.year === year).forEach(r => { shadeMap[r.ts] = r.temp_f; });
-          data.filter(r => r.label === sunLbl   && r.year === year).forEach(r => { sunMap[r.ts]   = r.temp_f; });
-          const allPts = Object.keys(sunMap)
-            .filter(ts => shadeMap[ts] != null)
-            .map(ts => ({ x: new Date(ts), y: sunMap[ts] - shadeMap[ts] }))
-            .sort((a,b) => a.x - b.x);
-          const dash = yi > 0 ? [4,3] : [];
-          const { warmer, cooler } = splitDiff(allPts, []);
-          datasets.push({ label: `Degrees warmer in sun ${year}`, backgroundColor: 'transparent',
-            data: warmer, borderColor: '#e74c3c', borderWidth: 1.5, pointRadius: 0, tension: 0, borderDash: dash });
-          datasets.push({ label: `Degrees cooler in sun ${year}`, backgroundColor: 'transparent',
-            data: cooler, borderColor: '#2980b9', borderWidth: 1.5, pointRadius: 0, tension: 0, borderDash: dash });
-        });
-      } else {
-        const shadeMap = {}, sunMap = {};
-        data.filter(r => r.label === shadeLbl).forEach(r => { shadeMap[r.ts] = r.temp_f; });
-        data.filter(r => r.label === sunLbl  ).forEach(r => { sunMap[r.ts]   = r.temp_f; });
-        const allTs = new Set([...Object.keys(sunMap), ...Object.keys(shadeMap)]);
-        const allPts = [...allTs]
-          .map(ts => ({ x: new Date(ts), y: (sunMap[ts] != null && shadeMap[ts] != null) ? sunMap[ts] - shadeMap[ts] : null }))
-          .sort((a,b) => a.x - b.x);
-        const ssCrossings = events.filter(e => e.event_type === 'sun_shade_parity');
-        const { warmer, cooler } = splitDiff(allPts, ssCrossings);
-        datasets.push({ label: 'Degrees warmer in sun', backgroundColor: 'transparent',
-          data: warmer, borderColor: '#e74c3c', borderWidth: 1.5, pointRadius: 0, tension: 0 });
-        datasets.push({ label: 'Degrees cooler in sun', backgroundColor: 'transparent',
-          data: cooler, borderColor: '#2980b9', borderWidth: 1.5, pointRadius: 0, tension: 0 });
-      }
-    }
-  }
+  const groups = isMonth
+    ? [...new Set(data.map(r => r.year).filter(Boolean))].sort().map(y => [` ${y}`, data.filter(r => r.year === y)])
+    : [['', data]];
+  groups.forEach(([suffix, rows], gi) => {
+    const dash = gi > 0 ? [4,3] : [];
+    const { warmer, cooler } = splitDiff(diffPoints(rows, posLabels, negLabels));
+    datasets.push({ label: warmLabel + suffix, backgroundColor: 'transparent',
+      data: warmer, borderColor: '#e74c3c', borderWidth: 1.5, pointRadius: 0, tension: 0, borderDash: dash });
+    datasets.push({ label: coolLabel + suffix, backgroundColor: 'transparent',
+      data: cooler, borderColor: '#2980b9', borderWidth: 1.5, pointRadius: 0, tension: 0, borderDash: dash });
+  });
   return datasets;
+}
+function insideOutsideDatasets(data, isMonth) {
+  const allLabels = [...new Set(data.map(r => r.label).filter(Boolean))];
+  const shadeLbl = allLabels.find(l => normLabel(l) === 'outside-shade');
+  const indoorLabels = allLabels.filter(isIndoorLabel);
+  if (!shadeLbl || !indoorLabels.length) return [];
+  return buildDiffDatasets(data, isMonth, indoorLabels, [shadeLbl], 'Degrees warmer inside', 'Degrees cooler inside');
+}
+function eastWestDatasets(data, isMonth) {
+  const allLabels = [...new Set(data.map(r => r.label).filter(Boolean))];
+  const eastLbl = allLabels.find(l => normLabel(l) === 'outside-shade-east');
+  const westLbl = allLabels.find(l => normLabel(l) === 'outside-shade-west');
+  if (!eastLbl || !westLbl) return [];
+  return buildDiffDatasets(data, isMonth, [eastLbl], [westLbl], 'Degrees warmer on east side', 'Degrees warmer on west side');
 }
 function localISO(d) {
   // Absolute instant (UTC, "Z"); the server converts it to its own local time.
@@ -2576,7 +2529,8 @@ Chart.Interaction.modes.nearestXPerDataset = function(chart, e, options, useFina
   });
   return items;
 };
-const chart = new Chart(document.getElementById("chart"), {
+function makeChart(canvasId) {
+  return new Chart(document.getElementById(canvasId), {
   type: "line", data: { datasets: [] },
   options: {
     animation: false, parsing: false,
@@ -2586,10 +2540,11 @@ const chart = new Chart(document.getElementById("chart"), {
       tooltip: {
         enabled: false,
         external: function({ chart, tooltip }) {
-          let el = document.getElementById('chartjs-tt');
+          const ttId = chart.canvas.id + '-tt';
+          let el = document.getElementById(ttId);
           if (!el) {
             el = document.createElement('div');
-            el.id = 'chartjs-tt';
+            el.id = ttId;
             el.style.cssText = 'position:absolute;pointer-events:none;background:rgba(0,0,0,.75);color:#fff;border-radius:6px;padding:6px 10px;font-size:12px;font-family:system-ui,sans-serif;white-space:nowrap;z-index:10;';
             chart.canvas.parentNode.style.position = 'relative';
             chart.canvas.parentNode.appendChild(el);
@@ -2626,47 +2581,46 @@ const chart = new Chart(document.getElementById("chart"), {
     }
   }
 });
+}
+const charts = { diff: makeChart("chart-diff"), "east-west": makeChart("chart-east-west") };
+function setXAxis(xMin, xMax, unit, stepSize) {
+  for (const c of Object.values(charts)) {
+    c.options.scales.x.min = xMin;
+    c.options.scales.x.max = xMax;
+    c.options.scales.x.time.unit = unit;
+    if (stepSize != null) c.options.scales.x.ticks.stepSize = stepSize;
+  }
+}
 async function loadChart() {
+  for (const m of Object.keys(charts))
+    document.getElementById('wrap-' + m).style.display = activeModes.has(m) ? '' : 'none';
+  let data, isMonth;
+  // sensors=all includes the outside-shade-east/west probes, which the other
+  // pages hide; the east/west chart is built from them.
   if (mode === "recent") {
     const xMax = new Date(Date.now() + offsetMs);
     const xMin = new Date(xMax - rangeDays * 86400000);
-    const params = `start=${localISO(xMin)}&end=${localISO(xMax)}&bucket_minutes=${getBucket()}`;
-    const [data, events] = await Promise.all([
-      fetchJSON(`/api/history?${params}`),
-      fetchJSON(`/api/events?start=${localISO(xMin)}&end=${localISO(xMax)}&limit=200`),
-    ]);
-    chart.data.datasets = buildSensorDatasets(data, events, false);
-    chart.options.scales.x.min = xMin;
-    chart.options.scales.x.max = xMax;
-    if (rangeDays === 0.125) {
-      chart.options.scales.x.time.unit = "minute";
-      chart.options.scales.x.ticks.stepSize = 30;
-    } else if (rangeDays === 1) {
-      chart.options.scales.x.time.unit = "hour";
-      chart.options.scales.x.ticks.stepSize = 1;
-    } else {
-      chart.options.scales.x.time.unit = "day";
-      chart.options.scales.x.ticks.stepSize = 1;
-    }
+    const params = `start=${localISO(xMin)}&end=${localISO(xMax)}&bucket_minutes=${getBucket()}&sensors=all`;
+    data = await fetchJSON(`/api/history?${params}`);
+    isMonth = false;
+    if (rangeDays === 0.125) setXAxis(xMin, xMax, "minute", 30);
+    else if (rangeDays === 1) setXAxis(xMin, xMax, "hour", 1);
+    else setXAxis(xMin, xMax, "day", 1);
     const peek = await fetchJSON(`/api/history?end=${localISO(xMin)}&limit=1&bucket_minutes=${getBucket()}`);
     document.getElementById('btn-prev').disabled = peek.length === 0;
     document.getElementById('btn-next').disabled = offsetMs >= 0;
   } else if (mode === "month") {
-    const data = await fetchJSON(`/api/history/month?month=${activeMonth}&bucket_minutes=${getBucket()}`);
-    chart.data.datasets = buildSensorDatasets(data, [], true);
-    const xMin = new Date(2000, activeMonth - 1, 1);
-    const xMax = new Date(2000, activeMonth, 0, 23, 59, 59);
-    chart.options.scales.x.min = xMin;
-    chart.options.scales.x.max = xMax;
-    chart.options.scales.x.time.unit = "day";
+    data = await fetchJSON(`/api/history/month?month=${activeMonth}&bucket_minutes=${getBucket()}&sensors=all`);
+    isMonth = true;
+    setXAxis(new Date(2000, activeMonth - 1, 1), new Date(2000, activeMonth, 0, 23, 59, 59), "day");
   } else {
-    const data = await fetchJSON(`/api/history/year?bucket_minutes=${getBucket()}`);
-    chart.data.datasets = buildSensorDatasets(data, [], true);
-    chart.options.scales.x.min = new Date(2000, 0, 1);
-    chart.options.scales.x.max = new Date(2000, 11, 31, 23, 59, 59);
-    chart.options.scales.x.time.unit = "month";
+    data = await fetchJSON(`/api/history/year?bucket_minutes=${getBucket()}&sensors=all`);
+    isMonth = true;
+    setXAxis(new Date(2000, 0, 1), new Date(2000, 11, 31, 23, 59, 59), "month");
   }
-  chart.update();
+  charts.diff.data.datasets = activeModes.has('diff') ? insideOutsideDatasets(data, isMonth) : [];
+  charts['east-west'].data.datasets = activeModes.has('east-west') ? eastWestDatasets(data, isMonth) : [];
+  for (const c of Object.values(charts)) c.update();
 }
 loadColors().then(loadChart);
 setInterval(() => loadColors().then(loadChart), 30000);
