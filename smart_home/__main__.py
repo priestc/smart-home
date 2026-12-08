@@ -677,9 +677,13 @@ def relay_log(db):
                      else "yellow" if isinstance(min_free, int) and min_free < 60 * 1024
                      else "bright_black")
             buf = f"buf {mem.get('buf_n', '?')}×={_kb('buf_bytes')}"
+            if "fs_free" in mem:
+                buf += f" (flash {_kb('fs_free')} free)"
             parts.append(click.style(
                 f"heap {_kb('free')} free (min {_kb('min_free')}, block {_kb('max_alloc')})"
                 f"  {buf}  max-post {_kb('max_payload')}", fg=color))
+        if labeled.get("_buf_error"):
+            parts.append(click.style(f"BUFFER ERROR: {labeled['_buf_error']}", fg="red", bold=True))
 
         # Show server-to-relay commands
         server_cmd = _json.loads(row["server_cmd"]) if row["server_cmd"] else {}

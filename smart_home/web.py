@@ -233,6 +233,128 @@ def current():
     return jsonify([dict(r) for r in rows])
 
 
+class _RelayDev:
+    __slots__ = ("name", "address")
+
+
+class _RelayAdv:
+    __slots__ = ("local_name", "manufacturer_data", "service_data", "rssi")
+
+
+def _relay_normalize_uuid(s: str) -> str:
+    s = s.lower().strip()
+    if len(s) == 4:   # "181a"
+        return f"0000{s}-0000-1000-8000-00805f9b34fb"
+    if len(s) == 8:   # "0000181a"
+        return f"{s}-0000-1000-8000-00805f9b34fb"
+    return s
+
+
+def _ingest_buffered_batch(conn, relay_id: str, bd: dict, label_map: dict, now_utc: str) -> int:
+    """Store the sensor readings from one batch a relay buffered while it
+    couldn't reach the server, and log it for `smart-home relay-log`.
+    Returns how many readings were inserted."""
+    from smart_home.scanner import is_govee_h5074, is_pvvx_lywsd03mmc
+    from smart_home.decoder import decode_advertisement, decode_pvvx_advertisement
+    from smart_home.db import insert_reading
+
+    bd_adverts = bd.get("advertisements") or []
+    bd_raw_ts = bd.get("batch_ts")
+    bd_ts_local = None
+    if bd_raw_ts:
+        try:
+            bd_dt_utc = datetime.datetime.strptime(bd_raw_ts, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=datetime.timezone.utc
+            )
+            bd_dt_local = bd_dt_utc.astimezone().replace(second=0, microsecond=0)
+            bd_ts_local = bd_dt_local.strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            pass
+    bd_inserted = 0
+    bd_labeled: dict = {"_buffered": True}
+    for adv_json in bd_adverts:
+        address = (adv_json.get("address") or "").upper()
+        name = adv_json.get("name") or ""
+        manufacturer_data = {}
+        for k, v in (adv_json.get("manufacturer_data") or {}).items():
+            try:
+                manufacturer_data[int(k)] = bytes.fromhex(v)
+            except (ValueError, TypeError):
+                pass
+        service_data = {}
+        for k, v in (adv_json.get("service_data") or {}).items():
+            try:
+                service_data[_relay_normalize_uuid(k)] = bytes.fromhex(v)
+            except (ValueError, TypeError):
+                pass
+        rssi = adv_json.get("rssi")
+        dev = _RelayDev(); dev.name = name; dev.address = address
+        adv = _RelayAdv(); adv.local_name = name
+        adv.manufacturer_data = manufacturer_data
+        adv.service_data = service_data; adv.rssi = rssi
+        reading = None
+        if is_govee_h5074(dev, adv):
+            reading = decode_advertisement(address, name, manufacturer_data, rssi)
+        elif is_pvvx_lywsd03mmc(dev, adv):
+            reading = decode_pvvx_advertisement(address, name, service_data, rssi)
+        if reading is not None:
+            reading.label = label_map.get(address)
+            if reading.label:
+                insert_reading(conn, reading, bd_ts_local)
+                bd_inserted += 1
+                if rssi is not None:
+                    bd_labeled[reading.label] = rssi
+    conn.execute(
+        "INSERT INTO relay_log (ts, relay_id, batch_ts, n_adverts, n_inserted, labeled_json, rev) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (now_utc, relay_id, bd_raw_ts, len(bd_adverts), bd_inserted,
+         json.dumps(bd_labeled), bd.get("rev")),
+    )
+    return bd_inserted
+
+
+@app.post("/api/ble-relay/buffered")
+def ble_relay_buffered():
+    """Receive batches a relay stored in flash while the server was unreachable.
+
+    Relays (rev77+) send these in small chunks after a live POST succeeds:
+    {"relay_id": ..., "rev": ..., "batches": [<batch JSON object>, ...]}.
+    Only a 200 tells the relay to delete the batches, so anything that isn't
+    a client error must not return 200 without storing them.
+    """
+    from smart_home import relay as _relay
+    from smart_home import labels as _labels
+
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return jsonify({"error": "missing or invalid Authorization header"}), 401
+    relay_cfg = _relay.find_relay_by_token(auth[len("Bearer "):])
+    if relay_cfg is None:
+        return jsonify({"error": "unknown token"}), 401
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("batches"), list):
+        return jsonify({"error": "body must be a JSON object with a 'batches' list"}), 400
+
+    label_map = _labels.load()
+    now_utc = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    inserted = 0
+    rejected = 0
+    with _conn() as conn:
+        for bd in data["batches"]:
+            if not isinstance(bd, dict):
+                rejected += 1
+                continue
+            inserted += _ingest_buffered_batch(conn, relay_cfg["id"], bd, label_map, now_utc)
+    if rejected:
+        print(f"[ble-relay] relay={relay_cfg['id']} buffered: rejected {rejected} "
+              f"malformed batch(es) of {len(data['batches'])}", flush=True)
+    print(f"[ble-relay] relay={relay_cfg['id']} buffered chunk: {len(data['batches'])} "
+          f"batches, {inserted} readings, body_len={request.content_length}", flush=True)
+    return jsonify({"ok": True, "batches": len(data["batches"]),
+                    "inserted": inserted, "rejected": rejected})
+
+
 @app.post("/api/ble-relay")
 def ble_relay():
     """Receive batched BLE advertisements from ESP32 relay devices."""
@@ -480,6 +602,9 @@ def ble_relay():
             labeled_seen["_buffered"] = True
         if isinstance(data.get("mem"), dict):   # rev76+: heap headroom for sizing the buffer
             labeled_seen["_mem"] = {**data["mem"], "buf_n": data.get("buffer_size")}
+        if data.get("buf_error"):                # rev77+: flash buffer problem
+            labeled_seen["_buf_error"] = str(data["buf_error"])
+            print(f"[ble-relay] relay={relay_cfg['id']} buffer error: {data['buf_error']}", flush=True)
         cur = conn.execute(
             "INSERT INTO relay_log (ts, relay_id, batch_ts, n_adverts, n_inserted, presence_json, labeled_json, rev) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -515,60 +640,7 @@ def ble_relay():
                 bd = raw_batch if isinstance(raw_batch, dict) else _json.loads(raw_batch)
             except Exception:
                 continue
-            bd_adverts = bd.get("advertisements") or []
-            bd_raw_ts = bd.get("batch_ts")
-            bd_ts_local = None
-            if bd_raw_ts:
-                try:
-                    bd_dt_utc = datetime.datetime.strptime(bd_raw_ts, "%Y-%m-%d %H:%M:%S").replace(
-                        tzinfo=datetime.timezone.utc
-                    )
-                    bd_dt_local = bd_dt_utc.astimezone().replace(second=0, microsecond=0)
-                    bd_ts_local = bd_dt_local.strftime("%Y-%m-%d %H:%M:%S")
-                except (ValueError, TypeError):
-                    pass
-            bd_inserted = 0
-            bd_labeled: dict = {"_buffered": True}
-            for adv_json in bd_adverts:
-                address = (adv_json.get("address") or "").upper()
-                name = adv_json.get("name") or ""
-                raw_mfr = adv_json.get("manufacturer_data") or {}
-                manufacturer_data = {}
-                for k, v in raw_mfr.items():
-                    try:
-                        manufacturer_data[int(k)] = bytes.fromhex(v)
-                    except (ValueError, TypeError):
-                        pass
-                raw_svc = adv_json.get("service_data") or {}
-                service_data = {}
-                for k, v in raw_svc.items():
-                    try:
-                        service_data[_normalize_uuid(k)] = bytes.fromhex(v)
-                    except (ValueError, TypeError):
-                        pass
-                rssi = adv_json.get("rssi")
-                dev = _Dev(); dev.name = name; dev.address = address
-                adv = _Adv(); adv.local_name = name
-                adv.manufacturer_data = manufacturer_data
-                adv.service_data = service_data; adv.rssi = rssi
-                reading = None
-                if is_govee_h5074(dev, adv):
-                    reading = decode_advertisement(address, name, manufacturer_data, rssi)
-                elif is_pvvx_lywsd03mmc(dev, adv):
-                    reading = decode_pvvx_advertisement(address, name, service_data, rssi)
-                if reading is not None:
-                    reading.label = label_map.get(address)
-                    if reading.label:
-                        insert_reading(conn, reading, bd_ts_local)
-                        bd_inserted += 1
-                        if rssi is not None:
-                            bd_labeled[reading.label] = rssi
-            conn.execute(
-                "INSERT INTO relay_log (ts, relay_id, batch_ts, n_adverts, n_inserted, labeled_json, rev) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (now_utc, relay_cfg["id"], bd_raw_ts, len(bd_adverts), bd_inserted,
-                 _json.dumps(bd_labeled), bd.get("rev")),
-            )
+            _ingest_buffered_batch(conn, relay_cfg["id"], bd, label_map, now_utc)
 
 
     response: dict = {
