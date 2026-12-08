@@ -12841,7 +12841,9 @@ def api_solar_status():
     if not cfg:
         return jsonify({'configured': False, 'default_host': 'envoy.local'})
     with _conn() as conn:
-        status = conn.execute("SELECT last_attempt, last_ok, last_error FROM solar_status WHERE id=1").fetchone()
+        status = conn.execute(
+            "SELECT last_attempt, last_ok, last_error, gap_error FROM solar_status WHERE id=1").fetchone()
+        gaps = _enphase.find_gaps(conn)
         latest = conn.execute(
             "SELECT ts, production_w, consumption_w, net_w, inverters_active FROM solar_readings "
             "ORDER BY ts DESC LIMIT 1").fetchone()
@@ -12853,7 +12855,9 @@ def api_solar_status():
         'host': cfg.get('host'), 'serial': cfg.get('serial'), 'email': cfg.get('email'),
         'auto_renew': bool(cfg.get('password')),
         'token_expires': cfg.get('token_expires'),
-        **(dict(status) if status else {'last_attempt': None, 'last_ok': None, 'last_error': None}),
+        **(dict(status) if status else {'last_attempt': None, 'last_ok': None, 'last_error': None,
+                                        'gap_error': None}),
+        'unfilled_gaps': [{'start': g['start'], 'end': g['end']} for g in gaps],
         'latest': dict(latest) if latest else None,
         'today': totals[0] if totals else None,
         'first_reading': first,
@@ -13192,14 +13196,22 @@ function renderGateway(st) {
   const renew = st.auto_renew ? `renewed automatically with ${esc(st.email)}` : '<span class="warn">pasted token, not renewed automatically</span>';
   const poll = st.last_error ? `<span class="bad">&#9888; Last poll failed ${ago(st.last_attempt)}: ${esc(st.last_error)}</span>`
              : st.last_ok ? `<span class="ok">Last read ${ago(st.last_ok)}</span>` : '<span class="warn">Not polled yet — the monitor reads it every minute</span>';
+  const span = g => `${new Date(g.start).toLocaleString()} – ${new Date(g.end).toLocaleString()}`;
+  const gaps = st.gap_error ? `<span class="bad">&#9888; Filling from Enlighten failed: ${esc(st.gap_error)}</span>`
+             : st.unfilled_gaps.length ? `<span class="warn">${st.unfilled_gaps.map(span).join('<br>')}<br>`
+               + `missing readings, to be filled from Enlighten once it has them (checked every half hour)</span>`
+             : !st.auto_renew ? 'Missing readings can’t be filled from Enlighten without the login saved'
+             : '<span class="ok">None in the last few days</span>';
   document.getElementById('gateway').innerHTML = `<table><tbody>
     <tr><td>Address</td><td>${esc(st.host)}</td></tr>
     <tr><td>Serial</td><td>${esc(st.serial)}</td></tr>
     <tr><td>Status</td><td>${poll}</td></tr>
     <tr><td>Token</td><td>${exp ? `expires ${exp.toLocaleDateString()} (${days} days)` : 'unknown expiry'} · ${renew}</td></tr>
     <tr><td>Recording since</td><td>${st.first_reading ? new Date(st.first_reading).toLocaleString() : '—'}</td></tr>
+    <tr><td>Gaps</td><td>${gaps}</td></tr>
   </tbody></table>`;
   if (st.last_error) setError('poll', 'Solar poll failed: ' + st.last_error); else setError('poll', null);
+  setError('gaps', st.gap_error ? 'Filling gaps in the readings from Enlighten failed: ' + st.gap_error : null);
 }
 
 async function loadStatus() {
@@ -13236,7 +13248,7 @@ async function loadDay() {
   const start = new Date(day + 'T00:00:00'), end = new Date(start); end.setDate(end.getDate() + 1);
   const nCloud = rs.filter(r => r.source === 'enlighten').length, nGw = rs.length - nCloud;
   document.getElementById('day-note').textContent = !rs.length ? 'No readings this day.'
-    : [nGw ? `${nGw} readings from the gateway, one a minute` : '', nCloud ? `${nCloud} 15-minute averages from Enlighten (before the gateway was connected)` : ''].filter(Boolean).join(' · ') + '.';
+    : [nGw ? `${nGw} readings from the gateway, one a minute` : '', nCloud ? `${nCloud} 15-minute averages from Enlighten (where the gateway’s readings are missing)` : ''].filter(Boolean).join(' · ') + '.';
   if (dayChart) dayChart.destroy();
   dayChart = new Chart(document.getElementById('day-chart'), {
     type: 'line', data: {datasets: ds},

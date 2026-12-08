@@ -243,6 +243,16 @@ def record_sun_events(conn: sqlite3.Connection) -> int:
     lit = None      # the latest reading above 0 W
     for ts, w in rows:
         event = None
+        if prev and parse(ts) - parse(prev[0]) >= night:
+            # A gap in the readings: the gateway or network was down. If the
+            # panels had already gone dark before it, that was dusk. Either
+            # way dawn (or dusk) inside the gap wasn't seen, so start over.
+            if state != "solar_off" and lit and prev[1] <= 0:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO temperature_events (ts, event_type, value, details) "
+                    "VALUES (?,?,NULL,?)", (lit[0], "solar_off", f"{lit[1]:.0f} W"))
+                added += cur.rowcount
+            state, lit, prev = None, None, None
         if w > 0:
             if state == "solar_off" or (state is None and prev and prev[1] <= 0):
                 event = (ts, "solar_on", f"{w:.0f} W")
@@ -271,7 +281,118 @@ def record_error(conn: sqlite3.Connection, err: str) -> None:
     conn.commit()
 
 
+def record_gap_error(conn: sqlite3.Connection, err: str | None) -> None:
+    conn.execute(
+        "INSERT INTO solar_status (id, gap_error) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET gap_error=excluded.gap_error", (err,))
+    conn.commit()
+
+
 # ── Backfill from Enlighten ───────────────────────────────────────────────
+
+def enlighten_production(cfg: dict, start_day: str, end_day: str) -> tuple[int, list, int | None]:
+    """Enlighten's 15-minute production for local days start_day..end_day.
+    Returns (system_id, [(interval end unix time, Wh, interval seconds)],
+    last_report) — last_report is when the gateway last uploaded (unix
+    time). Enlighten pads intervals it hasn't heard about yet with 0, so
+    only intervals ending before last_report are real."""
+    if not (cfg.get("email") and cfg.get("password")):
+        raise EnphaseError("Reading Enlighten needs the Enlighten login saved on the Solar page")
+    with httpx.Client(timeout=60, follow_redirects=True) as c:
+        login = _enlighten_login(c, cfg["email"], cfg["password"])
+        sid = login.get("system_id")
+        if not sid:
+            raise EnphaseError(f"Enlighten login didn't say which system is yours: {list(login)}")
+        url = f"https://enlighten.enphaseenergy.com/pv/systems/{sid}/daily_energy"
+        try:
+            r = c.get(url, params={"start_date": start_day, "end_date": end_day},
+                      headers={"Accept": "application/json"})
+            r.raise_for_status()
+            data = r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            raise EnphaseError(f"Couldn't read Enlighten's daily energy: {e}") from e
+    intervals = []
+    for day in data.get("stats") or []:
+        t0, step = int(day["start_time"]), int(day.get("interval_length") or 900)
+        for i, wh in enumerate(day.get("production") or []):
+            if wh is not None:
+                intervals.append((t0 + (i + 1) * step, float(wh), step))
+    intervals.sort()
+    last = data.get("last_report_date")
+    return sid, intervals, int(last) if isinstance(last, (int, float)) else None
+
+
+GAP_MINUTES = 20        # a longer stretch without gateway readings is a gap to fill
+GAP_LOOKBACK_DAYS = 4   # gaps older than this that Enlighten never filled are given up on
+GAP_SETTLE = 30 * 60    # Enlighten must have heard from the gateway this long after a gap
+
+
+def find_gaps(conn: sqlite3.Connection) -> list[dict]:
+    """Stretches of the last GAP_LOOKBACK_DAYS longer than GAP_MINUTES with no
+    gateway reading (the gateway or network was down, or the monitor wasn't
+    running) and not yet filled from Enlighten. Each has the gateway's
+    lifetime production counter at both ends."""
+    since = (datetime.datetime.now() - datetime.timedelta(days=GAP_LOOKBACK_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    rows = conn.execute(
+        "SELECT g.p_ts, g.p_wh, g.ts, g.production_wh FROM ("
+        "  SELECT ts, production_wh, LAG(ts) OVER w AS p_ts, LAG(production_wh) OVER w AS p_wh"
+        "  FROM solar_readings WHERE source IS NULL AND production_wh IS NOT NULL AND ts >= ?"
+        "  WINDOW w AS (ORDER BY ts)) g "
+        "WHERE g.p_ts IS NOT NULL AND (julianday(g.ts) - julianday(g.p_ts)) * 1440 > ? "
+        "AND NOT EXISTS (SELECT 1 FROM solar_readings f WHERE f.source = 'enlighten' "
+        "                AND f.ts > g.p_ts AND f.ts < g.ts)",
+        (since, GAP_MINUTES),
+    ).fetchall()
+    return [{"start": a, "start_wh": awh, "end": b, "end_wh": bwh} for a, awh, b, bwh in rows]
+
+
+def fill_gaps(conn: sqlite3.Connection, cfg: dict) -> list[dict]:
+    """Fill gaps in the gateway's readings with Enlighten's 15-minute
+    production (source 'enlighten'): the gateway keeps uploading to Enphase's
+    cloud once it's back online, including what it measured while it was cut
+    off. Each interval ending inside a gap becomes a row with its average
+    power. Its production_wh is the gateway's counter before the gap plus the
+    share of the gap's energy produced by then, so the counter still meets
+    the reading after the gap and daily totals don't change. A gap Enlighten
+    hasn't caught up on yet is left for the next try. Returns what was done
+    per gap: {'start', 'end', 'n_rows', 'kwh'} or {'start', 'end', 'waiting': why}."""
+    gaps = find_gaps(conn)
+    if not gaps:
+        return []
+    parse = lambda t: datetime.datetime.strptime(t, "%Y-%m-%d %H:%M:%S")
+    _, intervals, last_report = enlighten_production(
+        cfg, gaps[0]["start"][:10], max(g["end"] for g in gaps)[:10])
+    out = []
+    for g in gaps:
+        t0, t1 = parse(g["start"]).timestamp(), parse(g["end"]).timestamp()
+        res = {"start": g["start"], "end": g["end"]}
+        if last_report is None or last_report < t1 + GAP_SETTLE:
+            out.append({**res, "waiting": "Enlighten hasn't caught up with the gap yet"})
+            continue
+        inside = [iv for iv in intervals if t0 < iv[0] < t1]
+        if not inside:
+            out.append({**res, "waiting": "Enlighten has no intervals inside the gap"})
+            continue
+        meter = max(0.0, g["end_wh"] - g["start_wh"])  # the gateway's own count across the gap
+        # Energy of the intervals inside, plus the part of the one running over the gap's end
+        cloud = sum(wh for _, wh, _ in inside)
+        tail = next((iv for iv in intervals if iv[0] >= t1), None)
+        cloud_total = cloud + (tail[1] * (t1 - (tail[0] - tail[2])) / tail[2] if tail else 0)
+        if meter > 50 and cloud_total < meter * 0.5:
+            out.append({**res, "waiting": f"Enlighten has {cloud_total:.0f} Wh for the gap but the "
+                                          f"gateway counted {meter:.0f} Wh; not all uploaded yet"})
+            continue
+        scale = meter / cloud_total if cloud_total > 0 else 0.0
+        rows, done = [], 0.0
+        for end, wh, step in inside:
+            done += wh
+            ts = datetime.datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M:%S")
+            rows.append((ts, wh * 3600 / step, min(g["start_wh"] + done * scale, g["end_wh"]), "enlighten"))
+        conn.executemany(
+            "INSERT INTO solar_readings (ts, production_w, production_wh, source) VALUES (?,?,?,?)", rows)
+        conn.commit()
+        out.append({**res, "n_rows": len(rows), "kwh": round(cloud / 1000, 3)})
+    return out
 
 def backfill(conn: sqlite3.Connection, cfg: dict, start_day: str, end_day: str) -> dict:
     """Fill the time before the first gateway reading with Enlighten's
@@ -289,30 +410,11 @@ def backfill(conn: sqlite3.Connection, cfg: dict, start_day: str, end_day: str) 
     first_ts, counter = first[0], first[1]
     first_t = datetime.datetime.fromisoformat(first_ts).timestamp()
 
-    with httpx.Client(timeout=60, follow_redirects=True) as c:
-        login = _enlighten_login(c, cfg["email"], cfg["password"])
-        sid = login.get("system_id")
-        if not sid:
-            raise EnphaseError(f"Enlighten login didn't say which system is yours: {list(login)}")
-        url = f"https://enlighten.enphaseenergy.com/pv/systems/{sid}/daily_energy"
-        try:
-            r = c.get(url, params={"start_date": start_day, "end_date": end_day},
-                      headers={"Accept": "application/json"})
-            r.raise_for_status()
-            data = r.json()
-        except (httpx.HTTPError, ValueError) as e:
-            raise EnphaseError(f"Couldn't read Enlighten's daily energy: {e}") from e
+    sid, all_intervals, _ = enlighten_production(cfg, start_day, end_day)
+    intervals = [iv for iv in all_intervals if iv[0] <= first_t]
 
-    intervals = []  # (end unix time, Wh)
-    for day in data.get("stats") or []:
-        t0, step = int(day["start_time"]), int(day.get("interval_length") or 900)
-        for i, wh in enumerate(day.get("production") or []):
-            end = t0 + (i + 1) * step
-            if wh is not None and end <= first_t:
-                intervals.append((end, float(wh), step))
-    intervals.sort()
-
-    conn.execute("DELETE FROM solar_readings WHERE source = 'enlighten'")
+    # Only the rows before the gateway: rows filling later gaps stay
+    conn.execute("DELETE FROM solar_readings WHERE source = 'enlighten' AND ts < ?", (first_ts,))
     after = sum(wh for _, wh, _ in intervals)  # energy between each row and the first gateway reading
     rows = []
     for end, wh, step in intervals:

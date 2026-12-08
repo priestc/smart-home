@@ -2355,6 +2355,8 @@ def monitor(duration, verbose, db, no_db):
         from smart_home import enphase as _enphase
         n = 0
         last_err = None
+        GAP_CHECK_POLLS = 30  # ~half an hour
+        gap_waiting = set()  # gaps already reported as waiting, so it's said once
         while True:
             cfg = _enphase.load_config()
             if cfg and cfg.get("token") and conn:
@@ -2378,6 +2380,34 @@ def monitor(duration, verbose, db, no_db):
                     if str(e) != last_err:  # don't repeat the same failure every minute
                         click.echo(f"[{datetime.datetime.now():%H:%M:%S}] Solar poll failed: {e}")
                     last_err = str(e)
+                # Fill gaps in the readings (gateway/network/monitor down) from
+                # Enlighten, every GAP_CHECK_POLLS polls while there are any.
+                if not last_err and cfg.get("password") and n % GAP_CHECK_POLLS == 1:
+                    def _fill():
+                        c = open_db(db)
+                        try:
+                            if not _enphase.find_gaps(c):
+                                return []
+                            try:
+                                done = _enphase.fill_gaps(c, cfg)
+                            except Exception as e:
+                                _enphase.record_gap_error(c, str(e))
+                                raise
+                            _enphase.record_gap_error(c, None)
+                            return done
+                        finally:
+                            c.close()
+                    try:
+                        for g in await asyncio.to_thread(_fill):
+                            msg = (f"waiting ({g['waiting']})" if "waiting" in g
+                                   else f"filled with {g['n_rows']} Enlighten readings, {g['kwh']} kWh")
+                            if "waiting" not in g or g["start"] not in gap_waiting:
+                                click.echo(f"[{datetime.datetime.now():%H:%M:%S}] Solar gap "
+                                           f"{g['start']} to {g['end']}: {msg}")
+                            if "waiting" in g:
+                                gap_waiting.add(g["start"])
+                    except Exception as e:
+                        click.echo(f"[{datetime.datetime.now():%H:%M:%S}] Solar gap fill failed: {e}")
             await asyncio.sleep(_enphase.POLL_SECONDS)
 
     async def gmail_bill_loop():

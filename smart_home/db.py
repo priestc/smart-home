@@ -373,6 +373,11 @@ def open_db(path: str) -> sqlite3.Connection:
             last_error   TEXT
         )
     """)
+    try:  # the last failure filling gaps in the readings from Enlighten (enphase.fill_gaps)
+        conn.execute("ALTER TABLE solar_status ADD COLUMN gap_error TEXT")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
     conn.execute("""
         CREATE TABLE IF NOT EXISTS softener_level_reminders (
             id      INTEGER PRIMARY KEY AUTOINCREMENT,
