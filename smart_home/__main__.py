@@ -1034,6 +1034,23 @@ def update_relay(relay_name):
     click.echo(f"\nDone. Relay '{relay_id}' flashed with v{new_ver} (rev{new_rev}).")
 
 
+@main.command("flash-gui")
+def flash_gui():
+    """Open a window that watches USB for an ESP32 relay and updates its firmware.
+
+    USB plug/unplug events show up in real time, so it also tells you
+    quickly whether a cable carries data or only power.
+    """
+    try:
+        from smart_home import flash_gui as _gui
+    except ImportError as e:
+        click.echo(f"Can't start the GUI: {e}\n"
+                   "On Debian/Ubuntu, install Tk with: sudo apt install python3-tk",
+                   err=True)
+        raise SystemExit(1)
+    _gui.run()
+
+
 @main.command("import")
 @click.argument("zipfile_path", metavar="ZIPFILE")
 @click.option("--label", required=True, help="Label to assign to all imported readings.")

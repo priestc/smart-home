@@ -143,8 +143,49 @@ def read_chip_mac(port: str) -> str | None:
     return None
 
 
-def flash_firmware(port: str, print_fn=print) -> None:
-    """Write firmware binaries to ESP32. NVS config is preserved (no reset)."""
+def firmware_files() -> list[tuple[str, str]]:
+    """(flash offset, path) for each binary that flash_firmware writes, in order."""
+    files = []
+    if _BOOT_BIN.exists():
+        files.append(("0x1000", str(_BOOT_BIN)))
+    if _PART_BIN.exists():
+        files.append(("0x8000", str(_PART_BIN)))
+    files.append(("0x10000", str(_APP_BIN)))
+    return files
+
+
+def _run_streaming(cmd: list[str], output_fn) -> None:
+    """Run cmd, passing each line of its combined output to output_fn as it
+    arrives. esptool redraws its progress bar with \\r, so that ends a line too.
+    Raises CalledProcessError on a non-zero exit."""
+    import os
+    import re
+    import subprocess
+
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    buf = ""
+    while True:
+        chunk = os.read(proc.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        buf += chunk.decode(errors="replace")
+        *lines, buf = re.split(r"\r\n|\r|\n", buf)
+        for line in lines:
+            if line.strip():
+                output_fn(line)
+    if buf.strip():
+        output_fn(buf)
+    code = proc.wait()
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
+
+
+def flash_firmware(port: str, print_fn=print, output_fn=None) -> None:
+    """Write firmware binaries to ESP32. NVS config is preserved (no reset).
+
+    esptool's output goes straight to the terminal unless output_fn is given,
+    in which case it's called with each line of output instead."""
     import subprocess
     import time
 
@@ -152,11 +193,8 @@ def flash_firmware(port: str, print_fn=print) -> None:
         raise FileNotFoundError(firmware_missing_message())
 
     flash_args = ["-z"]
-    if _BOOT_BIN.exists():
-        flash_args += ["0x1000", str(_BOOT_BIN)]
-    if _PART_BIN.exists():
-        flash_args += ["0x8000", str(_PART_BIN)]
-    flash_args += ["0x10000", str(_APP_BIN)]
+    for offset, path in firmware_files():
+        flash_args += [offset, path]
 
     esptool_cmd = _resolve_esptool()
 
@@ -167,7 +205,10 @@ def flash_firmware(port: str, print_fn=print) -> None:
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         try:
-            subprocess.run(flash_cmd, check=True)
+            if output_fn is None:
+                subprocess.run(flash_cmd, check=True)
+            else:
+                _run_streaming(flash_cmd, output_fn)
             break
         except subprocess.CalledProcessError:
             if attempt < max_attempts:
