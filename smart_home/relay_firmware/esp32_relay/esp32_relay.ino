@@ -58,8 +58,8 @@
 struct BufSeg { uint16_t id; uint16_t count; uint16_t bytes; };
 struct SegInfo { uint16_t count; uint16_t bytes; uint32_t last_ts; };   // segFilter() result
 
-#define FIRMWARE_VERSION      "1.7.71"
-#define FIRMWARE_REV          78
+#define FIRMWARE_VERSION      "1.7.72"
+#define FIRMWARE_REV          79
 #define BAUD_RATE              115200
 #define SCAN_SECONDS           15
 #define PROVISION_TIMEOUT_MS   60000UL
@@ -67,17 +67,19 @@ struct SegInfo { uint16_t count; uint16_t bytes; uint32_t last_ts; };   // segFi
 #define HTTP_TIMEOUT_MS        2000
 // Offline buffer, kept in the LittleFS ("spiffs") partition: 896 KB with the
 // huge_app scheme. RAM can't hold it: free heap is only ~30 KB with WiFi + BLE
-// running. Batches (~1 KB of JSON each) are appended one per line to segment
-// files of at most SEG_BYTES, so each segment fills one 4 KB flash block
-// instead of every batch taking a block of its own. A segment is also the unit
-// sent back to the server, so a drain POST body is never much over 4 KB.
-// With ~1 KB batches, 3 fit per segment and ~207 segments fit in flash (~620
-// batches). The cap sits below that so, normally, the count is the limit and
-// thinning stays even; flash only becomes the limit with bigger batches.
+// running. Batches (~600 bytes of JSON each with 4 tracked sensors) are
+// appended one per line to segment files of at most SEG_BYTES: ~3 per segment
+// instead of every batch taking a flash block of its own. A segment is also the
+// unit sent back to the server. Segments are 2 KB rather than a full 4 KB block
+// because sending a 4 KB segment took free heap down to ~8 KB (the network
+// stack buffers the whole request); the cost is half-empty flash blocks.
+// With ~600-byte batches, 3 fit per segment and ~207 segments fit in flash
+// (~620 batches). The cap sits below that so, normally, the count is the limit
+// and thinning stays even; flash only becomes the limit with bigger batches.
 #define MAX_BUFFER             540           // 4.5 h at 30 s; the RAM index costs 4 bytes per batch
 #define BUF_DIR                "/seg"
 #define LEGACY_BUF_DIR         "/buf"        // rev77 stored one file per batch here
-#define SEG_BYTES              4000
+#define SEG_BYTES              2000
 #define BUF_MIN_FREE_BYTES     (16 * 1024)   // flash kept free for LittleFS metadata
 #define DRAIN_MAX_SEGMENTS     10            // drain POSTs per cycle
 #define DRAIN_MAX_MS           6000UL        // and at most this long per cycle
@@ -1147,7 +1149,8 @@ static void drainBuffer() {
 // ── Bench-test commands (USB serial, 115200) ────────────────────────────────
 //   OFFLINE <seconds>  behave as if WiFi were down: batches go to the flash buffer
 //   BUFTEST <count> [pad]  store <count> test batches padded with [pad] bytes
-//                      (default 900, ~1 KB batches) and no advertisements
+//                      (default 900, ~1 KB batches; 450 is ~600 bytes, like
+//                      real ones) and no advertisements
 //                      (the server inserts nothing for them) to exercise
 //                      packing, eviction and draining without waiting hours
 

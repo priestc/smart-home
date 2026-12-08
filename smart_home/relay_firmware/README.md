@@ -16,9 +16,11 @@ more than a handful of ~1 KB batches.
 
 Storage details (rev78+, `esp32_relay.ino`):
 
-- LittleFS on the 896 KB data partition of the `huge_app` scheme. Batches are
-  appended one per line to segment files of at most 4,000 bytes (`SEG_BYTES`),
-  so each fills one 4 KB flash block; ~3 typical batches per segment.
+- LittleFS on the 896 KB data partition of the `huge_app` scheme. Batches
+  (~600 bytes with 4 tracked sensors) are appended one per line to segment
+  files of at most 2,000 bytes (`SEG_BYTES`), ~3 per segment. Each file still
+  takes a 4 KB flash block; 4 KB segments packed twice as many, but sending
+  one took free heap down to ~8 KB.
 - Capped at **540 batches** (`MAX_BUFFER`): 4.5 hours at full resolution,
   below the ~620 that fit, so normally the count is the limit and thinning
   stays even. Only a 4-byte timestamp per batch is kept in RAM.
@@ -27,8 +29,8 @@ Storage details (rev78+, `esp32_relay.ino`):
   evicting single batches might not free a block at all.
 - Stored batches survive reboots and firmware updates. After a successful live
   POST they're sent oldest-first to `/api/ble-relay/buffered`, one segment per
-  POST (~4 KB body), up to 10 segments or 6 s per cycle (~25–30 batches per
-  cycle in practice).
+  POST (NDJSON streamed from the file, ~2 KB), up to 10 segments or 6 s per
+  cycle.
 - Bench-test over USB serial: `OFFLINE <seconds>` simulates a WiFi outage;
   `BUFTEST <count> [pad]` stores test batches with no sensor data.
 
