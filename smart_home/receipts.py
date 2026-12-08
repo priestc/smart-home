@@ -45,7 +45,9 @@ from smart_home import db, delegated, gpu_monitor
 
 # Photos are read through the service delegator on this machine (see
 # delegated.py). Its "receipt-reader" task picks the model (a local Ollama
-# vision model, qwen3-vl:8b-instruct) and logs each call with GPU readings.
+# vision model: qwen3.5:9b since 2026-12-08, falling back to
+# qwen3-vl:8b-instruct; the task's options turn Qwen3.5's thinking off) and
+# logs each call with GPU readings.
 AI_TASK = "receipt-reader"
 # Longest side of the copy sent to the model. Image tokens grow with pixel
 # count and dominate processing time; receipt text stays legible at this size.
