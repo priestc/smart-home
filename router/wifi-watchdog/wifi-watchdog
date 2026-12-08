@@ -159,6 +159,7 @@ pass() {
 		f=$(capture "$r" "$reason")
 		sset "$r.action" "$what"
 		if [ "$DRY_RUN" = 1 ]; then
+			sset "$r.action" "$what (not done: dry run)"
 			log "$r: $reason; would be $what (dry run). Details: $f"
 			notify hang "$r" "$reason; would be $what (dry run)"
 			continue
