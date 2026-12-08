@@ -321,7 +321,8 @@ def _ingest_buffered_batch(conn, relay_id: str, bd: dict, label_map: dict, now_u
 def ble_relay_buffered():
     """Receive batches a relay stored in flash while the server was unreachable.
 
-    Relays (rev77+) send these in small chunks after a live POST succeeds:
+    Relays send these in small chunks after a live POST succeeds: rev78+ as
+    NDJSON (one batch object per line), rev77 as
     {"relay_id": ..., "rev": ..., "batches": [<batch JSON object>, ...]}.
     Only a 200 tells the relay to delete the batches, so anything that isn't
     a client error must not return 200 without storing them.
@@ -336,26 +337,39 @@ def ble_relay_buffered():
     if relay_cfg is None:
         return jsonify({"error": "unknown token"}), 401
 
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not isinstance(data.get("batches"), list):
-        return jsonify({"error": "body must be a JSON object with a 'batches' list"}), 400
+    rejected = 0
+    if request.mimetype == "application/x-ndjson":
+        # rev78+: the relay streams a stored segment file as-is, one batch per
+        # line, so it never has to hold the request body in RAM.
+        batches = []
+        for line in request.get_data(as_text=True).splitlines():
+            if not line.strip():
+                continue
+            try:
+                batches.append(json.loads(line))
+            except ValueError:
+                rejected += 1
+    else:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get("batches"), list):
+            return jsonify({"error": "body must be NDJSON, or a JSON object with a 'batches' list"}), 400
+        batches = data["batches"]
 
     label_map = _labels.load()
     now_utc = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
     inserted = 0
-    rejected = 0
     with _conn() as conn:
-        for bd in data["batches"]:
+        for bd in batches:
             if not isinstance(bd, dict):
                 rejected += 1
                 continue
             inserted += _ingest_buffered_batch(conn, relay_cfg["id"], bd, label_map, now_utc)
     if rejected:
         print(f"[ble-relay] relay={relay_cfg['id']} buffered: rejected {rejected} "
-              f"malformed batch(es) of {len(data['batches'])}", flush=True)
-    print(f"[ble-relay] relay={relay_cfg['id']} buffered chunk: {len(data['batches'])} "
+              f"malformed batch(es)", flush=True)
+    print(f"[ble-relay] relay={relay_cfg['id']} buffered chunk: {len(batches)} "
           f"batches, {inserted} readings, body_len={request.content_length}", flush=True)
-    return jsonify({"ok": True, "batches": len(data["batches"]),
+    return jsonify({"ok": True, "batches": len(batches) + rejected,
                     "inserted": inserted, "rejected": rejected})
 
 

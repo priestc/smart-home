@@ -8,14 +8,34 @@ Python scripts that visualise the offline-buffer algorithm used by the relay.
 ## Background
 
 Each relay POSTs a BLE scan batch to the server every 30 seconds.  When WiFi
-is unavailable the batch is stored in RAM.  Because the ESP32 has limited heap
-(~150–200 KB available at runtime with the BLE and WiFi stacks loaded), the
-buffer is capped at **60 entries** (`MAX_BUFFER` in `esp32_relay.ino`).
+is down, or the server doesn't accept the POST, the relay keeps scanning and
+stores the batch in **flash**, not RAM: with WiFi and BLE running only ~30 KB
+of heap is free (min ~18 KB, largest block ~21 KB; relays report these in
+every POST and `smart-home relay-log` shows them), far too little to hold
+more than a handful of ~1 KB batches.
 
-The challenge: a 60-entry cap at one reading per 30 s covers only **30 minutes**
-of full-resolution data.  For longer outages the firmware needs to decide which
-readings to keep so that, when WiFi returns, the server receives the best
-possible picture of what happened during the gap.
+Storage details (rev78+, `esp32_relay.ino`):
+
+- LittleFS on the 896 KB data partition of the `huge_app` scheme. Batches are
+  appended one per line to segment files of at most 4,000 bytes (`SEG_BYTES`),
+  so each fills one 4 KB flash block; ~3 typical batches per segment.
+- Capped at **540 batches** (`MAX_BUFFER`): 4.5 hours at full resolution,
+  below the ~620 that fit, so normally the count is the limit and thinning
+  stays even. Only a 4-byte timestamp per batch is kept in RAM.
+- If flash runs short first (bigger batches), neighbouring segments are merged
+  when they fit in one block, otherwise a whole interior segment is dropped;
+  evicting single batches might not free a block at all.
+- Stored batches survive reboots and firmware updates. After a successful live
+  POST they're sent oldest-first to `/api/ble-relay/buffered`, one segment per
+  POST (~4 KB body), up to 10 segments or 6 s per cycle (~25–30 batches per
+  cycle in practice).
+- Bench-test over USB serial: `OFFLINE <seconds>` simulates a WiFi outage;
+  `BUFTEST <count> [pad]` stores test batches with no sensor data.
+
+Even 540 entries cover only **4.5 hours** of full-resolution data.  For longer
+outages the firmware needs to decide which readings to keep so that, when the
+server is reachable again, it receives the best possible picture of what
+happened during the gap.
 
 ### The eviction algorithm — min-merged-gap
 

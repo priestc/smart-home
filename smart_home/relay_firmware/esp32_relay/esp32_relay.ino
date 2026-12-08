@@ -11,10 +11,11 @@
  *
  * Offline resilience:
  *   - NTP-synced clock (UTC) stamps every scan batch.
- *   - Failed batches are stored in flash (LittleFS, one file per batch, up to
- *     MAX_BUFFER of them), so they survive reboots and firmware updates. Once
- *     the server answers again they're sent oldest-first in small chunks to
- *     /api/ble-relay/buffered, a few chunks per cycle.
+ *   - Scanning continues while WiFi is down; those batches, and any the server
+ *     doesn't accept, are stored in flash (LittleFS), packed several per
+ *     segment file, up to MAX_BUFFER of them. They survive reboots and firmware
+ *     updates. Once the server answers again they're sent oldest-first, one
+ *     segment per POST, to /api/ble-relay/buffered, a few segments per cycle.
  *   - g_presence_last_seen tracks when each named device was last seen locally.
  *
  * Presence detection:
@@ -52,23 +53,34 @@
 #include <string>
 #include <vector>
 
-#define FIRMWARE_VERSION      "1.7.70"
-#define FIRMWARE_REV          77
+// Flash-buffer index types. Defined up here because the Arduino builder
+// generates function prototypes before the first function in the file.
+struct BufSeg { uint16_t id; uint16_t count; uint16_t bytes; };
+struct SegInfo { uint16_t count; uint16_t bytes; uint32_t last_ts; };   // segFilter() result
+
+#define FIRMWARE_VERSION      "1.7.71"
+#define FIRMWARE_REV          78
 #define BAUD_RATE              115200
 #define SCAN_SECONDS           15
 #define PROVISION_TIMEOUT_MS   60000UL
 #define BOOT_PROBE_MS          3000UL
 #define HTTP_TIMEOUT_MS        2000
 // Offline buffer, kept in the LittleFS ("spiffs") partition: 896 KB with the
-// huge_app scheme. Each stored batch is a file, and LittleFS gives every file
-// at least one 4 KB block, so ~200 files fit. RAM can't hold more than a few
-// dozen: free heap is only ~30 KB with WiFi + BLE running.
-#define MAX_BUFFER             200
-#define BUF_DIR                "/buf"
+// huge_app scheme. RAM can't hold it: free heap is only ~30 KB with WiFi + BLE
+// running. Batches (~1 KB of JSON each) are appended one per line to segment
+// files of at most SEG_BYTES, so each segment fills one 4 KB flash block
+// instead of every batch taking a block of its own. A segment is also the unit
+// sent back to the server, so a drain POST body is never much over 4 KB.
+// With ~1 KB batches, 3 fit per segment and ~207 segments fit in flash (~620
+// batches). The cap sits below that so, normally, the count is the limit and
+// thinning stays even; flash only becomes the limit with bigger batches.
+#define MAX_BUFFER             540           // 4.5 h at 30 s; the RAM index costs 4 bytes per batch
+#define BUF_DIR                "/seg"
+#define LEGACY_BUF_DIR         "/buf"        // rev77 stored one file per batch here
+#define SEG_BYTES              4000
 #define BUF_MIN_FREE_BYTES     (16 * 1024)   // flash kept free for LittleFS metadata
-#define DRAIN_CHUNK_BYTES      4096          // stored JSON per drain POST (largest heap block is ~22 KB)
-#define DRAIN_MAX_CHUNKS       6             // drain POSTs per cycle
-#define DRAIN_MAX_MS           5000UL        // and at most this long per cycle
+#define DRAIN_MAX_SEGMENTS     10            // drain POSTs per cycle
+#define DRAIN_MAX_MS           6000UL        // and at most this long per cycle
 
 // GATT UUIDs — full 128-bit form matches what Python pool.py uses and avoids
 // 16-bit→128-bit expansion mismatches in the Bluedroid BLEUUID comparator.
@@ -118,10 +130,11 @@ static std::map<std::string, DevInfo> g_seen;
 
 static String g_scan_ts;
 static std::map<std::string, String> g_presence_last_seen;
-// Index of the batches stored in flash, sorted oldest first. The file for each
-// is BUF_DIR/<epoch seconds>; only the index lives in RAM (8 bytes per entry).
-struct BufEntry { uint32_t ts; uint32_t len; };
-static std::vector<BufEntry> g_buf;
+// RAM index of the flash buffer. g_buf_ts holds the epoch time of every stored
+// batch, oldest first; g_segs lists the segment files (BUF_DIR/<id>) in the same
+// order, so batch i lives in the segment whose running count first exceeds i.
+static std::vector<uint32_t> g_buf_ts;
+static std::vector<BufSeg>   g_segs;
 static bool   g_fs_ok = false;
 static String g_buf_error;             // reported to the server in every POST until it clears
 static size_t g_max_payload_len = 0;   // largest POST body built since boot (bytes)
@@ -391,6 +404,18 @@ static void provisionMode() {
 
 // ── WiFi + NTP ────────────────────────────────────────────────────────────────
 
+// SNTP has to be configured once WiFi is up. connectWiFi() does it at boot, but
+// a relay that boots during a WiFi outage would otherwise never get the time,
+// and without it, batches can't be stamped or buffered.
+static bool g_time_configured = false;
+
+static void ensureTimeSync() {
+    if (g_time_configured || WiFi.status() != WL_CONNECTED) return;
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    g_time_configured = true;
+    Serial.println("NTP configured after WiFi came up");
+}
+
 static void connectWiFi() {
     String hostname = String("smart-home-relay-") + g_id;
     hostname.replace("_", "-");
@@ -414,6 +439,7 @@ static void connectWiFi() {
 
     // NTP time sync (UTC, no DST offset)
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    g_time_configured = true;
     Serial.print("NTP sync");
     struct tm ti;
     int ntpTries = 0;
@@ -638,7 +664,7 @@ static String buildPayload(bool include_presence, bool pool_offline = false,
     doc["rev"] = FIRMWARE_REV;
     if (g_scan_ts.length()) doc["batch_ts"] = g_scan_ts;
     if (buffered) doc["buffered"] = true;
-    if (!buffered) doc["buffer_size"] = (int)g_buf.size();
+    if (!buffered) doc["buffer_size"] = (int)g_buf_ts.size();
 
     JsonArray arr = doc["advertisements"].to<JsonArray>();
     for (auto& kv : g_seen) {
@@ -674,7 +700,7 @@ static String buildPayload(bool include_presence, bool pool_offline = false,
     // Left out of buffered entries: they'd be stale, and they cost buffer space.
     if (!buffered) {
         uint32_t buf_bytes = 0;
-        for (const auto& e : g_buf) buf_bytes += e.len;
+        for (const auto& s : g_segs) buf_bytes += s.bytes;
         JsonObject mem = doc["mem"].to<JsonObject>();
         mem["free"]        = ESP.getFreeHeap();      // free heap now
         mem["min_free"]    = ESP.getMinFreeHeap();   // lowest free heap since boot
@@ -682,7 +708,7 @@ static String buildPayload(bool include_presence, bool pool_offline = false,
         mem["buf_bytes"]   = buf_bytes;              // JSON stored in the flash buffer
         mem["max_payload"] = (uint32_t)g_max_payload_len;
         if (g_fs_ok) {
-            mem["fs_free"] = (uint32_t)(LittleFS.totalBytes() - LittleFS.usedBytes());
+            mem["fs_free"] = (uint32_t)fsFree();
         }
         if (g_buf_error.length()) doc["buf_error"] = g_buf_error;
     }
@@ -723,8 +749,8 @@ static long tsToSecs(const String& ts) {
     return (long)mktime(&t);
 }
 
-static String bufPath(uint32_t ts) {
-    return String(BUF_DIR) + "/" + String(ts);
+static String segPath(uint16_t id) {
+    return String(BUF_DIR) + "/" + String(id);
 }
 
 static void setBufError(const String& msg) {
@@ -732,44 +758,171 @@ static void setBufError(const String& msg) {
     Serial.println("Buffer error: " + msg);
 }
 
-// Mount LittleFS (formatting it on first use) and rebuild the index from the
-// files already stored, so batches buffered before a reboot are still sent.
+// LittleFS.usedBytes() walks the whole filesystem, which got slow enough with
+// ~100 segments to make each store take most of a second. So usage is cached:
+// measured at boot, after a rescan, after each drain cycle and every 16 stores,
+// and adjusted by one block whenever a segment file is created or removed.
+#define FS_BLOCK 4096
+static size_t g_fs_used = 0;
+
+static void fsMeasure() {
+    g_fs_used = LittleFS.usedBytes();
+}
+
+static size_t fsFree() {
+    size_t total = LittleFS.totalBytes();
+    return g_fs_used < total ? total - g_fs_used : 0;
+}
+
+// Epoch seconds of a stored batch, from its "batch_ts" field; 0 if missing.
+static uint32_t lineTs(const String& line) {
+    int idx = line.indexOf("\"batch_ts\":\"");
+    if (idx < 0 || idx + 12 + 19 > (int)line.length()) return 0;
+    return (uint32_t)tsToSecs(line.substring(idx + 12, idx + 12 + 19));
+}
+
+// A line is kept if it's a complete batch, newer than after_ts and than the
+// line kept before it, and isn't skip_ts (the batch being evicted).
+static bool keepLine(const String& line, uint32_t after_ts, uint32_t skip_ts,
+                     uint32_t& last, uint32_t& ts) {
+    ts = lineTs(line);
+    if (!line.startsWith("{") || !line.endsWith("}")) return false;
+    if (ts == 0 || ts <= after_ts || ts <= last || ts == skip_ts) return false;
+    last = ts;
+    return true;
+}
+
+// Read segment `id`, keeping the lines keepLine() accepts (a torn last line
+// from a power cut fails it). The file is rewritten only when something was
+// dropped. Appends kept timestamps to ts_out if given. Returns false if the
+// file can't be read or rewritten.
+static bool segFilter(uint16_t id, uint32_t after_ts, uint32_t skip_ts,
+                      SegInfo& out, std::vector<uint32_t>* ts_out) {
+    out = {0, 0, 0};
+    File f = LittleFS.open(segPath(id), "r");
+    if (!f) return false;
+    String data = f.readString();
+    f.close();
+
+    // Pass 1: count what survives.
+    bool changed = false;
+    uint32_t last = 0, ts;
+    int pos = 0;
+    while (pos < (int)data.length()) {
+        int nl = data.indexOf('\n', pos);
+        if (nl < 0) { changed = true; break; }           // torn tail
+        if (keepLine(data.substring(pos, nl), after_ts, skip_ts, last, ts)) {
+            out.count++;
+            out.bytes += nl - pos + 1;
+            out.last_ts = ts;
+            if (ts_out) ts_out->push_back(ts);
+        } else {
+            changed = true;
+        }
+        pos = nl + 1;
+    }
+    if (!changed) return true;
+
+    // Pass 2: write the survivors to a temp file and swap it in.
+    if (out.count == 0) { LittleFS.remove(segPath(id)); return true; }
+    String tmp = segPath(id) + ".tmp";
+    File w = LittleFS.open(tmp, "w");
+    if (!w) return false;
+    size_t written = 0;
+    last = 0;
+    pos = 0;
+    while (pos < (int)data.length()) {
+        int nl = data.indexOf('\n', pos);
+        if (nl < 0) break;
+        String line = data.substring(pos, nl);
+        if (keepLine(line, after_ts, skip_ts, last, ts)) {
+            written += w.print(line);
+            written += w.print('\n');
+        }
+        pos = nl + 1;
+    }
+    w.close();
+    if (written != out.bytes) { LittleFS.remove(tmp); return false; }
+    LittleFS.remove(segPath(id));
+    return LittleFS.rename(tmp, segPath(id));
+}
+
+// Rebuild the RAM index from the segment files, repairing torn or out-of-order
+// lines. Used at boot, and to recover if the index and flash ever disagree.
+static void bufferRescan() {
+    g_buf_ts.clear();
+    g_segs.clear();
+    std::vector<uint16_t> ids;
+    File dir = LittleFS.open(BUF_DIR);
+    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+        String name = f.name();
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) name = name.substring(slash + 1);
+        f.close();
+        unsigned long id = strtoul(name.c_str(), nullptr, 10);
+        if (name.endsWith(".tmp") || id == 0 || id > 65535)
+            LittleFS.remove(String(BUF_DIR) + "/" + name);   // interrupted rewrite or stray file
+        else
+            ids.push_back((uint16_t)id);
+    }
+    dir.close();
+    std::sort(ids.begin(), ids.end());
+
+    uint32_t last = 0;
+    for (uint16_t id : ids) {
+        SegInfo s;
+        if (!segFilter(id, last, 0, s, &g_buf_ts)) {
+            setBufError(String("can't read buffer segment ") + id + " - discarded");
+            LittleFS.remove(segPath(id));
+            continue;
+        }
+        if (s.count == 0) continue;
+        g_segs.push_back({id, s.count, s.bytes});
+        last = s.last_ts;
+    }
+    fsMeasure();
+}
+
+// Mount LittleFS (formatting it on first use) and load what's already stored,
+// so batches buffered before a reboot are still sent.
 static void bufferInit() {
     if (!LittleFS.begin(true)) {
         setBufError("LittleFS mount failed - offline readings can't be buffered");
         return;
     }
     g_fs_ok = true;
+
+    // rev77's one-file-per-batch layout: drop it (a relay is normally on the
+    // bench with an empty buffer when it's reflashed).
+    if (LittleFS.exists(LEGACY_BUF_DIR)) {
+        int dropped = 0;
+        File dir = LittleFS.open(LEGACY_BUF_DIR);
+        std::vector<String> names;
+        for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+            String name = f.name();
+            int slash = name.lastIndexOf('/');
+            names.push_back(slash >= 0 ? name.substring(slash + 1) : name);
+            f.close();
+        }
+        dir.close();
+        for (const auto& n : names) {
+            LittleFS.remove(String(LEGACY_BUF_DIR) + "/" + n);
+            dropped++;
+        }
+        LittleFS.rmdir(LEGACY_BUF_DIR);
+        if (dropped) setBufError(String("discarded ") + dropped + " batches stored by older firmware");
+    }
+
     if (!LittleFS.exists(BUF_DIR) && !LittleFS.mkdir(BUF_DIR)) {
         setBufError("can't create " BUF_DIR);
         g_fs_ok = false;
         return;
     }
-    File dir = LittleFS.open(BUF_DIR);
-    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
-        String name = f.name();                    // basename on core 3.x
-        int slash = name.lastIndexOf('/');
-        if (slash >= 0) name = name.substring(slash + 1);
-        uint32_t ts = (uint32_t)strtoul(name.c_str(), nullptr, 10);
-        uint32_t len = f.size();
-        f.close();
-        if (ts == 0 || len == 0) {                 // not ours, or a torn write
-            LittleFS.remove(String(BUF_DIR) + "/" + name);
-            continue;
-        }
-        g_buf.push_back({ts, len});
-    }
-    dir.close();
-    std::sort(g_buf.begin(), g_buf.end(),
-              [](const BufEntry& a, const BufEntry& b) { return a.ts < b.ts; });
-    Serial.printf("Buffer: %u batches in flash, %u KB of flash free\n",
-                  (unsigned)g_buf.size(),
-                  (unsigned)((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024));
-}
-
-static void bufferRemoveAt(size_t i) {
-    LittleFS.remove(bufPath(g_buf[i].ts));
-    g_buf.erase(g_buf.begin() + i);
+    g_buf_ts.reserve(MAX_BUFFER);   // one allocation up front, no growth spikes later
+    bufferRescan();
+    Serial.printf("Buffer: %u batches in %u segments, %u KB of flash free\n",
+                  (unsigned)g_buf_ts.size(), (unsigned)g_segs.size(),
+                  (unsigned)(fsFree() / 1024));
 }
 
 // Drop one batch to make room. Removes the interior batch whose removal leaves
@@ -777,22 +930,107 @@ static void bufferRemoveAt(size_t i) {
 // spread over the outage as possible. The oldest and newest are kept, so the
 // buffer always spans the whole outage.
 static void bufferEvictOne() {
-    size_t n = g_buf.size();
+    size_t n = g_buf_ts.size();
     if (n == 0) return;
-    if (n < 3) { bufferRemoveAt(0); return; }
-    size_t victim = 1;
-    uint32_t min_merged = UINT32_MAX;
-    for (size_t i = 1; i + 1 < n; i++) {
-        uint32_t merged = g_buf[i + 1].ts - g_buf[i - 1].ts;
-        if (merged < min_merged) { min_merged = merged; victim = i; }
+    size_t victim = 0;
+    uint32_t min_merged = 0;
+    if (n >= 3) {
+        victim = 1;
+        min_merged = UINT32_MAX;
+        for (size_t i = 1; i + 1 < n; i++) {
+            uint32_t merged = g_buf_ts[i + 1] - g_buf_ts[i - 1];
+            if (merged < min_merged) { min_merged = merged; victim = i; }
+        }
     }
-    Serial.printf("Buffer full: evicting batch %u (merged gap %us)\n",
-                  (unsigned)victim + 1, (unsigned)min_merged);
-    bufferRemoveAt(victim);
+
+    size_t base = 0, si = 0;
+    while (si < g_segs.size() && base + g_segs[si].count <= victim) base += g_segs[si++].count;
+    if (si == g_segs.size()) { bufferRescan(); return; }
+
+    SegInfo s;
+    uint32_t after = base > 0 ? g_buf_ts[base - 1] : 0;
+    bool ok = segFilter(g_segs[si].id, after, g_buf_ts[victim], s, nullptr);
+    if (!ok || s.count != g_segs[si].count - 1) {
+        setBufError(String("buffer index out of step with segment ") + g_segs[si].id + " - rescanned");
+        bufferRescan();
+        return;
+    }
+    Serial.printf("Buffer full: evicted batch %u of %u (merged gap %us)\n",
+                  (unsigned)victim + 1, (unsigned)n, (unsigned)min_merged);
+    g_buf_ts.erase(g_buf_ts.begin() + victim);
+    if (s.count == 0) {
+        g_segs.erase(g_segs.begin() + si);
+        g_fs_used = g_fs_used > FS_BLOCK ? g_fs_used - FS_BLOCK : 0;
+    } else {
+        g_segs[si].count = s.count;
+        g_segs[si].bytes = s.bytes;
+    }
 }
 
-static size_t fsFree() {
-    return LittleFS.totalBytes() - LittleFS.usedBytes();
+// Index of the first batch in segment si.
+static size_t segBase(size_t si) {
+    size_t base = 0;
+    for (size_t i = 0; i < si; i++) base += g_segs[i].count;
+    return base;
+}
+
+// Free a flash block without losing data: append a segment to its older
+// neighbour when both fit in one block. Order is kept because neighbours are
+// consecutive in time. Returns false if no neighbouring pair fits.
+static bool bufferCompactOne() {
+    for (size_t i = 0; i + 1 < g_segs.size(); i++) {
+        if (g_segs[i].bytes + g_segs[i + 1].bytes > SEG_BYTES) continue;
+        File src = LittleFS.open(segPath(g_segs[i + 1].id), "r");
+        String data = src ? src.readString() : String();
+        if (src) src.close();
+        if (data.length() != g_segs[i + 1].bytes) {
+            setBufError(String("buffer segment ") + g_segs[i + 1].id + " changed size - rescanned");
+            bufferRescan();
+            return true;                           // state changed; let the caller re-check
+        }
+        File dst = LittleFS.open(segPath(g_segs[i].id), "a");
+        size_t written = dst ? dst.print(data) : 0;
+        if (dst) dst.close();
+        if (written != data.length()) {
+            setBufError(String("flash write failed while compacting segment ") + g_segs[i].id);
+            bufferRescan();                        // drops the torn tail and the duplicates it would leave
+            return false;
+        }
+        LittleFS.remove(segPath(g_segs[i + 1].id));
+        g_segs[i].count += g_segs[i + 1].count;
+        g_segs[i].bytes += g_segs[i + 1].bytes;
+        g_segs.erase(g_segs.begin() + i + 1);
+        g_fs_used = g_fs_used > FS_BLOCK ? g_fs_used - FS_BLOCK : 0;
+        return true;
+    }
+    return false;
+}
+
+// Free a flash block by deleting a whole segment: the interior one whose
+// removal leaves the smallest gap in time (the oldest if there are fewer than
+// three). Used when flash, not the batch count, is the limit and nothing can
+// be compacted; costs a file removal rather than a rewrite.
+static void bufferDropSegment() {
+    size_t n = g_segs.size();
+    if (n == 0) return;
+    size_t victim = 0;
+    if (n >= 3) {
+        uint32_t best = UINT32_MAX;
+        size_t base = g_segs[0].count;             // first batch of segment 1
+        for (size_t i = 1; i + 1 < n; i++) {
+            uint32_t before = g_buf_ts[base - 1];
+            uint32_t after  = g_buf_ts[base + g_segs[i].count];
+            if (after - before < best) { best = after - before; victim = i; }
+            base += g_segs[i].count;
+        }
+    }
+    size_t base = segBase(victim);
+    Serial.printf("Flash full: dropped segment %u (%u batches)\n",
+                  (unsigned)g_segs[victim].id, (unsigned)g_segs[victim].count);
+    LittleFS.remove(segPath(g_segs[victim].id));
+    g_buf_ts.erase(g_buf_ts.begin() + base, g_buf_ts.begin() + base + g_segs[victim].count);
+    g_segs.erase(g_segs.begin() + victim);
+    g_fs_used = g_fs_used > FS_BLOCK ? g_fs_used - FS_BLOCK : 0;
 }
 
 static void bufferPush(const String& payload) {
@@ -802,108 +1040,184 @@ static void bufferPush(const String& payload) {
         Serial.println("Buffer: no NTP time yet - batch dropped");
         return;
     }
-
-    // Make room first: one 4 KB block per file, plus headroom for metadata.
-    while (!g_buf.empty() &&
-           (g_buf.size() >= MAX_BUFFER || fsFree() < BUF_MIN_FREE_BYTES + payload.length() + 4096))
-        bufferEvictOne();
-
-    File f = LittleFS.open(bufPath(ts), "w");
-    size_t written = f ? f.print(payload) : 0;
-    if (f) f.close();
-    if (written != payload.length()) {
-        LittleFS.remove(bufPath(ts));
-        setBufError(String("flash write failed (") + written + "/" + payload.length() +
-                    " bytes, " + fsFree() + " free)");
+    if (!g_buf_ts.empty() && ts <= g_buf_ts.back()) {
+        Serial.println("Buffer: batch isn't newer than the last stored one - dropped");
         return;
     }
-    g_buf_error = "";
 
-    // Same second as an existing batch (rare) overwrote its file: update in place.
-    auto it = std::lower_bound(g_buf.begin(), g_buf.end(), ts,
-                               [](const BufEntry& e, uint32_t v) { return e.ts < v; });
-    if (it != g_buf.end() && it->ts == ts) it->len = payload.length();
-    else g_buf.insert(it, {ts, (uint32_t)payload.length()});
-    Serial.printf("Buffer: %u/%d batches in flash\n", (unsigned)g_buf.size(), MAX_BUFFER);
+    if (g_buf_ts.size() % 16 == 0) fsMeasure();
+    size_t need = payload.length() + 1;            // + newline
+    auto newSeg = [&]() { return g_segs.empty() || g_segs.back().bytes + need > SEG_BYTES; };
+    // Make room. Over the batch cap: thin evenly, one batch at a time. Short of
+    // flash: merge segments if possible, else drop a whole segment, either of
+    // which frees a block at once (evicting single batches might free none).
+    for (int guard = 0; guard < 16 && !g_buf_ts.empty(); guard++) {
+        if (g_buf_ts.size() >= MAX_BUFFER) { bufferEvictOne(); continue; }
+        if (fsFree() >= BUF_MIN_FREE_BYTES + need + (newSeg() ? FS_BLOCK : 0)) break;
+        if (!bufferCompactOne()) bufferDropSegment();
+    }
+    if (fsFree() < need + FS_BLOCK) {
+        setBufError(String("flash full (") + fsFree() + " bytes free) - batch dropped");
+        return;
+    }
+
+    bool fresh = newSeg();
+    uint16_t id = g_segs.empty() ? 1 : g_segs.back().id + (fresh ? 1 : 0);
+    if (id == 0) {                                 // ids exhausted: only after ~65k segments without a drain
+        setBufError("buffer segment ids exhausted - batch dropped");
+        return;
+    }
+    File f = LittleFS.open(segPath(id), fresh ? "w" : "a");
+    size_t written = 0;
+    if (f) {
+        written += f.print(payload);
+        written += f.print('\n');
+        f.close();
+    }
+    if (written != need) {
+        setBufError(String("flash write failed (") + written + "/" + need +
+                    " bytes, " + fsFree() + " free)");
+        bufferRescan();                            // drops the torn line, keeps the rest
+        return;
+    }
+    if (g_buf_error.startsWith("flash")) g_buf_error = "";
+
+    g_buf_ts.push_back(ts);
+    if (fresh) {
+        g_segs.push_back({id, 1, (uint16_t)need});
+        g_fs_used += FS_BLOCK;
+    }
+    else { g_segs.back().count++; g_segs.back().bytes += need; }
+    Serial.printf("Buffer: %u batches in %u segments\n",
+                  (unsigned)g_buf_ts.size(), (unsigned)g_segs.size());
 }
 
-// POST up to DRAIN_CHUNK_BYTES of stored batches (oldest first) to
-// /api/ble-relay/buffered. Each file already holds one batch's JSON object, so
-// the body is assembled by concatenation: no JsonDocument copy, no escaping,
-// and only one chunk in RAM at a time. Returns how many batches were delivered
-// (and removed), 0 on failure.
-static size_t drainChunk() {
-    String body;
-    body.reserve(DRAIN_CHUNK_BYTES + 512);
-    body += "{\"relay_id\":\"";
-    body += g_id;
-    body += "\",\"rev\":";
-    body += FIRMWARE_REV;
-    body += ",\"batches\":[";
-
-    size_t count = 0, bytes = 0;
-    while (count < g_buf.size()) {
-        const BufEntry& e = g_buf[count];
-        if (count > 0 && bytes + e.len > DRAIN_CHUNK_BYTES) break;
-        File f = LittleFS.open(bufPath(e.ts), "r");
-        String json = f ? f.readString() : String();
-        if (f) f.close();
-        if (json.length() == 0 || json[0] != '{') {
-            // Unreadable or corrupt: drop it rather than block the queue forever.
-            setBufError(String("dropped unreadable buffered batch ") + e.ts);
-            bufferRemoveAt(count);
-            continue;
-        }
-        if (count > 0) body += ',';
-        body += json;
-        bytes += json.length();
-        count++;
+// POST the oldest segment to /api/ble-relay/buffered. The file is streamed
+// as-is (NDJSON: one batch per line), so the body is never held in RAM; only
+// HTTPClient's small send buffer is. The segment is deleted only after a 200.
+// Returns false to stop draining this cycle.
+static bool drainSegment() {
+    BufSeg seg = g_segs.front();
+    File f = LittleFS.open(segPath(seg.id), "r");
+    if (!f) {
+        setBufError(String("buffer segment ") + seg.id + " missing - rescanned");
+        bufferRescan();
+        return false;
     }
-    body += "]}";
-    if (count == 0) return 0;
+    size_t size = f.size();
 
     HTTPClient http;
     http.begin(String(g_url) + "/api/ble-relay/buffered");
-    http.addHeader("Content-Type", "application/json");
+    http.addHeader("Content-Type", "application/x-ndjson");
     http.addHeader("Authorization", String("Bearer ") + g_token);
     http.setTimeout(HTTP_TIMEOUT_MS * 2);
-    int code = http.POST(body);
+    int code = http.sendRequest("POST", &f, size);
+    f.close();
     if (code != 200) {
         Serial.printf("Drain POST failed: %d (%s)\n", code,
                       code > 0 ? http.getString().c_str() : "no response");
         if (code > 0) setBufError(String("server rejected buffered batches: HTTP ") + code);
         http.end();
-        return 0;
+        return false;
     }
     http.end();
     if (g_buf_error.startsWith("server rejected")) g_buf_error = "";
-    for (size_t i = 0; i < count; i++) LittleFS.remove(bufPath(g_buf[i].ts));
-    g_buf.erase(g_buf.begin(), g_buf.begin() + count);
-    return count;
+
+    LittleFS.remove(segPath(seg.id));
+    g_buf_ts.erase(g_buf_ts.begin(), g_buf_ts.begin() + seg.count);
+    g_segs.erase(g_segs.begin());
+    g_fs_used = g_fs_used > FS_BLOCK ? g_fs_used - FS_BLOCK : 0;
+    return true;
 }
 
-// Called after a successful live POST: send a few chunks, within a time budget
-// so the next scan slot isn't delayed.
+// Called after a successful live POST: send a few segments, within a time
+// budget so the next scan slot isn't delayed.
 static void drainBuffer() {
-    if (g_buf.empty()) return;
+    if (g_segs.empty()) return;
     unsigned long t0 = millis();
-    size_t sent = 0;
-    for (int i = 0; i < DRAIN_MAX_CHUNKS && !g_buf.empty() && millis() - t0 < DRAIN_MAX_MS; i++) {
-        size_t n = drainChunk();
-        if (n == 0) break;
-        sent += n;
-    }
+    size_t before = g_buf_ts.size();
+    for (int i = 0; i < DRAIN_MAX_SEGMENTS && !g_segs.empty() && millis() - t0 < DRAIN_MAX_MS; i++)
+        if (!drainSegment()) break;
+    fsMeasure();
     Serial.printf("Drained %u buffered batches in %lums, %u left\n",
-                  (unsigned)sent, millis() - t0, (unsigned)g_buf.size());
+                  (unsigned)(before - g_buf_ts.size()), millis() - t0,
+                  (unsigned)g_buf_ts.size());
+}
+
+// ── Bench-test commands (USB serial, 115200) ────────────────────────────────
+//   OFFLINE <seconds>  behave as if WiFi were down: batches go to the flash buffer
+//   BUFTEST <count> [pad]  store <count> test batches padded with [pad] bytes
+//                      (default 900, ~1 KB batches) and no advertisements
+//                      (the server inserts nothing for them) to exercise
+//                      packing, eviction and draining without waiting hours
+
+static unsigned long g_sim_offline_until = 0;
+
+static bool simulatedOffline() {
+    return g_sim_offline_until != 0 && (long)(g_sim_offline_until - millis()) > 0;
+}
+
+static void pollSerialCommands() {
+    while (Serial.available()) {
+        String cmd = Serial.readStringUntil('\n');
+        cmd.trim();
+        if (cmd.startsWith("OFFLINE ")) {
+            long secs = cmd.substring(8).toInt();
+            g_sim_offline_until = secs > 0 ? millis() + secs * 1000UL : 0;
+            Serial.printf("OFFLINE: simulating no WiFi for %lds\n", secs);
+        } else if (cmd.startsWith("BUFTEST ")) {
+            String args = cmd.substring(8);
+            args.trim();
+            int n = args.toInt();
+            int sp = args.indexOf(' ');
+            int pad_len = sp > 0 ? args.substring(sp + 1).toInt() : 900;
+            if (pad_len < 0 || pad_len > 3800) { Serial.println("BUFTEST: pad must be 0-3800"); continue; }
+            time_t now = time(nullptr);
+            if (n <= 0 || n > 1000) { Serial.println("BUFTEST: count must be 1-1000"); continue; }
+            if (now < 1600000000) { Serial.println("BUFTEST: no NTP time yet"); continue; }
+            uint32_t base = (uint32_t)now - (uint32_t)(n + 1) * 30;
+            if (!g_buf_ts.empty() && g_buf_ts.back() >= base) {
+                Serial.println("BUFTEST: buffer holds newer batches - let it drain first");
+                continue;
+            }
+            String saved_ts = g_scan_ts;
+            String pad;
+            pad.reserve(pad_len);
+            for (int i = 0; i < pad_len; i++) pad += 'x';
+            unsigned long t0 = millis();
+            for (int i = 0; i < n; i++) {
+                time_t ts = base + (time_t)i * 30;
+                struct tm tmv;
+                gmtime_r(&ts, &tmv);
+                char buf[20];
+                strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+                g_scan_ts = buf;
+                bufferPush(String("{\"relay_id\":\"") + g_id + "\",\"rev\":" + FIRMWARE_REV +
+                           ",\"batch_ts\":\"" + g_scan_ts + "\",\"buffered\":true," +
+                           "\"advertisements\":[],\"test_padding\":\"" + pad + "\"}");
+                delay(1);   // let other tasks run
+            }
+            g_scan_ts = saved_ts;
+            g_last_cycle_start_ms = millis();   // a deliberate bulk load, not a hung cycle
+            Serial.printf("BUFTEST: pushed %d test batches in %lums - %u stored in %u segments, "
+                          "%u KB flash free, heap %u (min %u)\n",
+                          n, millis() - t0, (unsigned)g_buf_ts.size(), (unsigned)g_segs.size(),
+                          (unsigned)(fsFree() / 1024), ESP.getFreeHeap(), ESP.getMinFreeHeap());
+        }
+    }
 }
 
 static void postBatch(bool pool_offline = false, const String& pool_hex = "", int8_t pool_rssi = 0, bool pool_seen = false, bool pool_skip = false) {
     Serial.printf("Scan: %u devices  buffer: %u  fw=%s  rev=%d\n",
-                  (unsigned)g_seen.size(), (unsigned)g_buf.size(),
+                  (unsigned)g_seen.size(), (unsigned)g_buf_ts.size(),
                   FIRMWARE_VERSION, FIRMWARE_REV);
 
     if (g_seen.empty() && !pool_offline && pool_hex.length() == 0 && !pool_skip) return;
 
+    if (WiFi.status() != WL_CONNECTED || simulatedOffline()) {
+        bufferPush(buildPayload(false, pool_offline, pool_hex, pool_rssi, pool_seen, pool_skip, true));
+        return;
+    }
     if (!httpPost(buildPayload(true, pool_offline, pool_hex, pool_rssi, pool_seen, pool_skip), true)) {
         bufferPush(buildPayload(false, pool_offline, pool_hex, pool_rssi, pool_seen, pool_skip, true));
     } else {
@@ -975,6 +1289,7 @@ static void doPoolMonitorCycle() {
     static bool s_pool_last_read_ok  = false;
     static int  s_pool_skip_counter  = 0;
 
+    pollSerialCommands();
     checkAppWatchdog();
     g_last_cycle_start_ms = millis();  // watchdog measures from here to next cycle start
     g_pool_status = "";  // clear each cycle so stale statuses don't persist
@@ -994,10 +1309,11 @@ static void doPoolMonitorCycle() {
             Serial.println("BLE-YC01:WiFi lost — reconnecting...");
             WiFi.reconnect();
         }
-        delay(5000);
-        return;
+        // Keep scanning: this cycle's batch goes to the flash buffer.
+    } else {
+        s_pool_wifi_fails = 0;
+        ensureTimeSync();
     }
-    s_pool_wifi_fails = 0;
 
     // ── Step 1: BLE scan ──────────────────────────────────────────────────────
     // Scan first so we know the YC01's current address/type before connecting.
@@ -1314,6 +1630,7 @@ void loop() {
     // in the non-pool-monitor path since there is no GATT work here.
     sleepUntilNextSlot();
 
+    pollSerialCommands();
     checkAppWatchdog();
     g_last_cycle_start_ms = millis();
 
@@ -1329,10 +1646,11 @@ void loop() {
             Serial.println("WiFi lost — reconnecting...");
             WiFi.reconnect();
         }
-        delay(5000);
-        return;
+        // Keep scanning: this cycle's batch goes to the flash buffer.
+    } else {
+        s_wifi_fail_count = 0;
+        ensureTimeSync();
     }
-    s_wifi_fail_count = 0;
 
     g_current_op = "ble-scan";
     g_seen.clear();
