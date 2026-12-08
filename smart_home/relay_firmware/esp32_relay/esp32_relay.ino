@@ -49,8 +49,8 @@
 #include <string>
 #include <vector>
 
-#define FIRMWARE_VERSION      "1.7.68"
-#define FIRMWARE_REV          75
+#define FIRMWARE_VERSION      "1.7.69"
+#define FIRMWARE_REV          76
 #define BAUD_RATE              115200
 #define SCAN_SECONDS           15
 #define PROVISION_TIMEOUT_MS   60000UL
@@ -107,6 +107,7 @@ static std::map<std::string, DevInfo> g_seen;
 static String g_scan_ts;
 static std::map<std::string, String> g_presence_last_seen;
 static std::vector<String> g_batch_queue;
+static size_t g_max_payload_len = 0;   // largest POST body built since boot (bytes)
 
 // ── Persistent pool monitor state ─────────────────────────────────────────────
 
@@ -658,6 +659,19 @@ static String buildPayload(bool include_presence, bool pool_offline = false,
         }
     }
 
+    // Memory headroom, used to decide how large MAX_BUFFER can safely be.
+    // Left out of buffered entries: they'd be stale, and they cost buffer space.
+    if (!buffered) {
+        size_t buf_bytes = 0;
+        for (const auto& s : g_batch_queue) buf_bytes += s.length();
+        JsonObject mem = doc["mem"].to<JsonObject>();
+        mem["free"]        = ESP.getFreeHeap();      // free heap now
+        mem["min_free"]    = ESP.getMinFreeHeap();   // lowest free heap since boot
+        mem["max_alloc"]   = ESP.getMaxAllocHeap();  // largest single block we could allocate
+        mem["buf_bytes"]   = (uint32_t)buf_bytes;    // RAM held by buffered entries
+        mem["max_payload"] = (uint32_t)g_max_payload_len;
+    }
+
     if (pool_skip) doc["ble_yc01_skip"] = true;
     if (pool_offline && !pool_skip) doc["ble_yc01_offline"] = true;
     if (pool_offline && pool_seen && !pool_skip) doc["ble_yc01_seen"] = true;
@@ -672,6 +686,7 @@ static String buildPayload(bool include_presence, bool pool_offline = false,
 
     String payload;
     serializeJson(doc, payload);
+    if (payload.length() > g_max_payload_len) g_max_payload_len = payload.length();
     return payload;
 }
 

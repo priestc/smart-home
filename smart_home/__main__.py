@@ -667,6 +667,19 @@ def relay_log(db):
             parts.append(click.style(label, fg="yellow"))
         if labeled.get("_buffered"):
             parts.append(click.style("*buffered", fg="cyan"))
+        mem = labeled.get("_mem")
+        if isinstance(mem, dict):
+            def _kb(key):
+                v = mem.get(key)
+                return f"{v / 1024:.0f}k" if isinstance(v, (int, float)) else "?"
+            min_free = mem.get("min_free")
+            color = ("red" if isinstance(min_free, int) and min_free < 30 * 1024
+                     else "yellow" if isinstance(min_free, int) and min_free < 60 * 1024
+                     else "bright_black")
+            buf = f"buf {mem.get('buf_n', '?')}×={_kb('buf_bytes')}"
+            parts.append(click.style(
+                f"heap {_kb('free')} free (min {_kb('min_free')}, block {_kb('max_alloc')})"
+                f"  {buf}  max-post {_kb('max_payload')}", fg=color))
 
         # Show server-to-relay commands
         server_cmd = _json.loads(row["server_cmd"]) if row["server_cmd"] else {}

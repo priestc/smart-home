@@ -478,6 +478,8 @@ def ble_relay():
             labeled_seen["_pool_status"] = data["ble_yc01_status"]
         if data.get("buffered"):
             labeled_seen["_buffered"] = True
+        if isinstance(data.get("mem"), dict):   # rev76+: heap headroom for sizing the buffer
+            labeled_seen["_mem"] = {**data["mem"], "buf_n": data.get("buffer_size")}
         cur = conn.execute(
             "INSERT INTO relay_log (ts, relay_id, batch_ts, n_adverts, n_inserted, presence_json, labeled_json, rev) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
