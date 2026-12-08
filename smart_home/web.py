@@ -762,6 +762,37 @@ def bandwidth_ingest():
     return "", 204
 
 
+@app.post("/api/router/wifi-watchdog")
+def router_wifi_watchdog():
+    """Events from wifi-watchdog on the router (router/wifi-watchdog): its
+    Wi-Fi hung and it's restarting it ('hang'), or it works again
+    ('recovered'). Recorded as events and sent as a push notification.
+    Authenticated with the router's BandwidthByDevice token."""
+    from smart_home import bandwidth as _bandwidth
+    from smart_home import push as _push
+
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer ") or _bandwidth.find_monitor_by_token(auth[len("Bearer "):]) is None:
+        return jsonify({"error": "missing or unknown token"}), 401
+    data = request.get_json(silent=True) or {}
+    event, message = data.get("event"), (data.get("message") or "").strip()
+    if event not in ("hang", "recovered", "test") or not message:
+        return jsonify({"error": "event must be hang, recovered or test, with a message"}), 400
+    try:
+        ts = datetime.datetime.fromtimestamp(int(data["ts"]))
+    except (KeyError, TypeError, ValueError):
+        ts = datetime.datetime.now()
+    if event != "test":
+        with _conn() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO temperature_events (ts, event_type, value, details) VALUES (?,?,NULL,?)",
+                (ts.strftime("%Y-%m-%d %H:%M:%S"), "wifi_" + event, message))
+            conn.commit()
+    title = {"hang": "Wi-Fi hung", "recovered": "Wi-Fi recovered", "test": "Wi-Fi watchdog"}[event]
+    sent = _push.send_notification(title=title, body=message)
+    return jsonify({"ok": True, "notified": bool(sent)})
+
+
 @app.get("/api/bandwidth/devices")
 def bandwidth_devices():
     """Return distinct devices seen in bandwidth_readings with their most recent hostname."""
@@ -5397,6 +5428,8 @@ def events_page():
         "battery_replaced": "Battery Replaced",
         "solar_off": "Solar Power Off",
         "solar_on": "Solar Power On",
+        "wifi_hang": "Wi-Fi Hung",
+        "wifi_recovered": "Wi-Fi Recovered",
     }
     html = """<!DOCTYPE html>
 <html lang="en">
@@ -5468,7 +5501,7 @@ async function load() {
   }
   tbody.innerHTML = data.map(e => {
     const label = EVENT_LABELS[e.event_type] || e.event_type;
-    const badgeClass = e.event_type === "sun_shade_parity" ? "badge-sun" : e.event_type === "sensor_offline" ? "badge-off" : e.event_type === "sensor_online" ? "badge-on" : e.event_type === "battery_low" ? "badge-bat" : e.event_type === "battery_replaced" ? "badge-on" : e.event_type === "solar_on" ? "badge-sun" : e.event_type === "solar_off" ? "badge-dark" : "badge-io";
+    const badgeClass = e.event_type === "sun_shade_parity" ? "badge-sun" : e.event_type === "sensor_offline" ? "badge-off" : e.event_type === "sensor_online" ? "badge-on" : e.event_type === "battery_low" ? "badge-bat" : e.event_type === "battery_replaced" ? "badge-on" : e.event_type === "solar_on" ? "badge-sun" : e.event_type === "solar_off" ? "badge-dark" : e.event_type === "wifi_hang" ? "badge-off" : e.event_type === "wifi_recovered" ? "badge-on" : "badge-io";
     const ts = e.ts.replace(" ", "T");
     const timeStr = new Date(ts).toLocaleString();
     const val = e.value != null ? `${e.value.toFixed(1)}&deg;F` : "&mdash;";
@@ -5873,6 +5906,8 @@ const EV_LABELS = {
   inside_outside_parity: ["Inside / Outside Parity", "b-io"],
   solar_off:             ["Solar Power Off",         "b-dark"],
   solar_on:              ["Solar Power On",          "b-sun"],
+  wifi_hang:             ["Wi-Fi Hung",              "b-off"],
+  wifi_recovered:        ["Wi-Fi Recovered",         "b-on"],
 };
 async function loadEvents() {
   try {

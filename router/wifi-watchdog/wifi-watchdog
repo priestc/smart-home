@@ -1,0 +1,216 @@
+#!/bin/sh
+# wifi-watchdog: notices when the router's Wi-Fi stops passing traffic and
+# restarts it.
+#
+# The mt76 drivers on the Linksys E8450 sometimes hang: the router stays up
+# and wired devices keep working, but nothing on Wi-Fi can be reached until
+# the Wi-Fi is restarted. Every minute this pings a few always-on devices on
+# each radio (configured in /etc/config/wifiwatchdog). If none of a radio's
+# devices answer for fail_checks minutes in a row it steps up, one step per
+# further failed window:
+#   1. restart that radio            (wifi down radioN; wifi up radioN)
+#   2. restart all Wi-Fi             (wifi down; wifi up)
+#   3. reboot the router             (at most once per reboot_min_hours)
+#   after that, restart all Wi-Fi every retry_minutes
+# Before acting it saves the system log, kernel log and Wi-Fi state to
+# /etc/wifi-watchdog/incident-*.txt (kept across reboots) so the cause can be
+# looked at later, and posts the event to smart-home, which notifies the phone.
+#
+# Usage: wifi-watchdog run      the service loop (started by /etc/init.d/wifi-watchdog)
+#        wifi-watchdog check    check every radio once and print the result
+#        wifi-watchdog status   recent events and incident files
+#        wifi-watchdog test-notify   send a test event to smart-home
+
+. /lib/functions.sh
+
+STATE=${WW_STATE:-/tmp/wifi-watchdog}       # per-radio counters, lost on reboot
+PERSIST=${WW_PERSIST:-/etc/wifi-watchdog}   # events log and incident files
+TAG=wifi-watchdog
+
+log() {
+	logger -t $TAG "$*"
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$PERSIST/events.log"
+	if [ "$(wc -l < "$PERSIST/events.log")" -gt 1000 ]; then
+		tail -n 500 "$PERSIST/events.log" > "$PERSIST/events.log.tmp" && mv "$PERSIST/events.log.tmp" "$PERSIST/events.log"
+	fi
+}
+
+add_radio() {
+	local name
+	config_get name "$1" name
+	[ -n "$name" ] && RADIOS="$RADIOS $name:$1"
+}
+
+load() {
+	mkdir -p "$STATE" "$PERSIST"
+	config_load wifiwatchdog
+	config_get INTERVAL main interval 60
+	config_get FAIL_CHECKS main fail_checks 3
+	config_get RETRY_MIN main retry_minutes 30
+	config_get_bool ALLOW_REBOOT main allow_reboot 1
+	config_get REBOOT_HOURS main reboot_min_hours 6
+	config_get_bool DRY_RUN main dry_run 0
+	config_get STARTUP_GRACE main startup_grace 120
+	config_get KEEP main keep_incidents 20
+	config_get NOTIFY_URL main notify_url ''
+	config_get NOTIFY_TOKEN main notify_token ''
+	# Default to the token BandwidthByDevice already uses for smart-home
+	[ -n "$NOTIFY_TOKEN" ] || NOTIFY_TOKEN=$(uci -q get bandwidthbydevice.backup.smarthome_token)
+	RADIOS=""
+	config_foreach add_radio radio
+}
+
+band() {
+	case "$(uci -q get wireless.$1.band)" in
+		5g) echo "5 GHz" ;;
+		6g) echo "6 GHz" ;;
+		*) echo "2.4 GHz" ;;
+	esac
+}
+
+ifaces() {
+	ubus call network.wireless status | jsonfilter -e "@.$1.interfaces[*].ifname"
+}
+
+sget() { cat "$STATE/$1" 2>/dev/null || echo "${2:-0}"; }
+sset() { echo "$2" > "$STATE/$1"; }
+
+# Prints the hosts that answer a ping (two tries each)
+reachable() {
+	for h in $1; do
+		{ ping -c1 -W2 -q "$h" >/dev/null 2>&1 || ping -c1 -W2 -q "$h" >/dev/null 2>&1; } && echo "$h"
+	done
+}
+
+# Save what the system looked like, for working out why the Wi-Fi hung
+capture() {
+	local f="$PERSIST/incident-$(date +%Y%m%d-%H%M%S)-$1.txt"
+	{
+		echo "# $2"
+		date
+		echo; echo "## iw dev"; iw dev
+		for i in $(ifaces "$1"); do
+			echo; echo "## stations on $i"; iw dev "$i" station dump
+		done
+		echo; echo "## network.wireless status"; ubus call network.wireless status
+		echo; echo "## logread (last 300 lines)"; logread | tail -n 300
+		echo; echo "## dmesg (last 150 lines)"; dmesg | tail -n 150
+	} > "$f" 2>&1
+	ls -1t "$PERSIST"/incident-*.txt 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
+	echo "$f"
+}
+
+# notify <event> <radio> <message>; the message must not contain " or \
+notify() {
+	[ -n "$NOTIFY_URL" ] && [ -n "$NOTIFY_TOKEN" ] || return 0
+	local body code
+	body=$(printf '{"event":"%s","radio":"%s","band":"%s","message":"%s","dry_run":%s,"ts":%s}' \
+		"$1" "$2" "$(band "$2")" "$3" "$([ "$DRY_RUN" = 1 ] && echo true || echo false)" "$(date +%s)")
+	code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST \
+		-H "Authorization: Bearer $NOTIFY_TOKEN" -H 'Content-Type: application/json' \
+		-d "$body" "$NOTIFY_URL")
+	case "$code" in
+		2??) return 0 ;;
+		*) log "couldn't tell smart-home ($NOTIFY_URL answered '$code')"; return 1 ;;
+	esac
+}
+
+reboot_allowed() {
+	[ "$ALLOW_REBOOT" = 1 ] || return 1
+	local last=$(cat "$PERSIST/last_reboot" 2>/dev/null || echo 0)
+	[ $(($(date +%s) - last)) -ge $((REBOOT_HOURS * 3600)) ]
+}
+
+# One check of every radio, acting on any that has been failing long enough
+pass() {
+	local x r sec hosts up fails lvl need what act f reason did_all=0 acted=0
+	for x in $RADIOS; do
+		r=${x%%:*}; sec=${x#*:}
+		config_get hosts "$sec" host
+		[ -n "$hosts" ] || continue
+		up=$(reachable "$hosts")
+		fails=$(sget "$r.fails"); lvl=$(sget "$r.level")
+		if [ -n "$up" ]; then
+			if [ "$lvl" -gt 0 ]; then
+				reason="$(band "$r") Wi-Fi is working again after $(sget "$r.action" 'a restart')"
+				log "$r: $reason"
+				notify recovered "$r" "$reason"
+			fi
+			sset "$r.fails" 0; sset "$r.level" 0; rm -f "$STATE/$r.action"
+			continue
+		fi
+		fails=$((fails + 1)); sset "$r.fails" $fails
+		need=$FAIL_CHECKS
+		[ "$lvl" -ge 3 ] && need=$((RETRY_MIN * 60 / INTERVAL))
+		if [ $fails -lt $need ]; then
+			logger -t $TAG "$r: none of $hosts answered ($fails/$need)"
+			continue
+		fi
+		lvl=$((lvl + 1)); sset "$r.level" $lvl; sset "$r.fails" 0
+		if [ $lvl -eq 1 ]; then
+			act=radio; what="restarting the $(band "$r") radio"
+		elif [ $lvl -eq 3 ] && reboot_allowed; then
+			act=reboot; what="rebooting the router"
+		else
+			act=all; what="restarting all Wi-Fi"
+		fi
+		[ $act = all ] && [ $did_all = 1 ] && continue  # already done this pass for another radio
+		reason="$(band "$r") Wi-Fi: none of $(echo $hosts | tr ' ' ',') answered for $((fails * INTERVAL / 60)) min"
+		f=$(capture "$r" "$reason")
+		sset "$r.action" "$what"
+		if [ "$DRY_RUN" = 1 ]; then
+			log "$r: $reason; would be $what (dry run). Details: $f"
+			notify hang "$r" "$reason; would be $what (dry run)"
+			continue
+		fi
+		log "$r: $reason; $what. Details: $f"
+		notify hang "$r" "$reason; $what"
+		acted=1
+		case $act in
+			radio) wifi down "$r"; sleep 3; wifi up "$r" ;;
+			all) wifi down; sleep 3; wifi up; did_all=1 ;;
+			reboot) date +%s > "$PERSIST/last_reboot"; sync; reboot; exit 0 ;;
+		esac
+	done
+	[ $acted = 1 ] && sleep 60  # give devices time to rejoin
+	return 0
+}
+
+case "$1" in
+	run)
+		load
+		[ -n "$RADIOS" ] || { log "no radios configured in /etc/config/wifiwatchdog; stopping"; exit 1; }
+		logger -t $TAG "started; watching$(for x in $RADIOS; do printf ' %s' "${x%%:*}"; done)"
+		sleep "$STARTUP_GRACE"
+		while true; do
+			load
+			pass
+			sleep "$INTERVAL"
+		done
+		;;
+	check)
+		load
+		for x in $RADIOS; do
+			r=${x%%:*}; config_get hosts "${x#*:}" host
+			up=$(reachable "$hosts")
+			echo "$r ($(band "$r"), $(ifaces "$r" | tr '\n' ' ')): answered: $(echo ${up:-none}) of: $hosts"
+			echo "    failed checks $(sget "$r.fails"), level $(sget "$r.level")"
+		done
+		;;
+	status)
+		load
+		echo "Recent events ($PERSIST/events.log):"
+		tail -n 20 "$PERSIST/events.log" 2>/dev/null || echo "  none"
+		echo; echo "Incident files:"
+		ls -1t "$PERSIST"/incident-*.txt 2>/dev/null || echo "  none"
+		;;
+	test-notify)
+		load
+		r=${RADIOS%%:*}; r=${r# }
+		notify test "${r:-radio0}" "Test from wifi-watchdog on $(uci -q get system.@system[0].hostname)" && echo "sent"
+		;;
+	*)
+		echo "usage: $0 run|check|status|test-notify" >&2
+		exit 1
+		;;
+esac
