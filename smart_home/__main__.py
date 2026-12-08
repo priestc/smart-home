@@ -800,6 +800,23 @@ def email_archive_sync(db):
     click.echo(f"Done: {r['n_new']} new message(s), {r['n_failed']} couldn't be saved.")
 
 
+@main.command("bench-suite")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--receipts", "n_receipts", default=20, show_default=True, help="Most recent receipts to include.")
+@click.option("--nutrition", "n_nutrition", default=8, show_default=True, help="Most recent Nutrition Facts photos.")
+def bench_suite(db, n_receipts, n_nutrition):
+    """Define (or update) the service delegator's benchmark of the vision model
+    reads, from the newest receipts and Nutrition Facts photos. Then run it on
+    models with: service-delegator bench run smart-home-vision MODEL..."""
+    from smart_home import bench_suite as _bench
+    try:
+        r = _bench.upload(db, n_receipts, n_nutrition)
+    except RuntimeError as e:
+        raise click.ClickException(str(e))
+    click.echo(f"Suite {r['suite']}: {r['cases']} cases sent, {r['active_cases']} active.")
+    click.echo(f"Run it: service-delegator bench run {r['suite']} MODEL...   (results at /bench)")
+
+
 @main.command("firmware-dir")
 def firmware_dir():
     """Print the path to the relay firmware directory (useful for scripting)."""
