@@ -418,23 +418,24 @@ class FlashWindow:
 
     def _flash_worker(self, port: str):
         files = _relay.firmware_files()
+        names = [Path(f).name for _, f in files]
         sizes = [Path(f).stat().st_size for _, f in files]
         total = sum(sizes) or 1
-        done_bytes = 0
         file_idx = 0
 
         def on_line(line: str):
-            nonlocal done_bytes, file_idx
+            nonlocal file_idx
             self.events.put(("output", line))
+            # esptool announces each file ("Writing 'x.bin' at 0x1000..."), which
+            # also puts the bar back to the start when a failed attempt is retried.
+            m = re.search(r"Writing '([^']+)' at", line)
+            if m and Path(m.group(1)).name in names:
+                file_idx = names.index(Path(m.group(1)).name)
             m = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
-            if m and file_idx < len(sizes):
+            if m:
                 pct = float(m.group(1)) / 100
-                self.events.put(("progress",
-                                 100 * (done_bytes + pct * sizes[file_idx]) / total))
-            if re.match(r"\s*Wrote \d+ bytes", line) and file_idx < len(sizes):
-                done_bytes += sizes[file_idx]
-                file_idx += 1
-                self.events.put(("progress", 100 * done_bytes / total))
+                done = sum(sizes[:file_idx]) + pct * sizes[file_idx]
+                self.events.put(("progress", 100 * done / total))
 
         try:
             _relay.flash_firmware(

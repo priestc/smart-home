@@ -199,11 +199,14 @@ def flash_firmware(port: str, print_fn=print, output_fn=None) -> None:
     esptool_cmd = _resolve_esptool()
 
     # The chip occasionally fails to respond immediately after a reset (timing issue
-    # during boot). Retry the flash up to 3 times with a short delay between attempts.
-    flash_cmd = [esptool_cmd, "--chip", "esp32", "--port", port, "--baud", "460800",
-                 "write-flash"] + flash_args
-    max_attempts = 3
-    for attempt in range(1, max_attempts + 1):
+    # during boot), so retry with a short delay. Some cables and USB chips can't
+    # sustain 460800 baud and drop out partway through ("No more data to read from
+    # the serial port"), so the retries fall back to the slower, reliable 115200.
+    bauds = ["460800", "115200", "115200"]
+    max_attempts = len(bauds)
+    for attempt, baud in enumerate(bauds, 1):
+        flash_cmd = [esptool_cmd, "--chip", "esp32", "--port", port, "--baud", baud,
+                     "write-flash"] + flash_args
         try:
             if output_fn is None:
                 subprocess.run(flash_cmd, check=True)
@@ -212,7 +215,8 @@ def flash_firmware(port: str, print_fn=print, output_fn=None) -> None:
             break
         except subprocess.CalledProcessError:
             if attempt < max_attempts:
-                print_fn(f"Flash attempt {attempt} failed, retrying in 3 seconds...")
+                print_fn(f"Flash attempt {attempt} failed, retrying at "
+                         f"{bauds[attempt]} baud in 3 seconds...")
                 time.sleep(3)
             else:
                 raise
