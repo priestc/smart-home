@@ -76,8 +76,7 @@ should say 24.10.8. The SSH host key is kept, so there's no warning.
 
 ```sh
 ssh router 'opkg update && opkg install curl iptables-mod-conntrack-extra iptables-nft luci-app-nlbwmon luci-app-vnstat2 openssh-sftp-client sshpass tailscale'
-ssh router 'mkdir -p /www/luci-static/resources/view/bandwidthbydevice /www/luci-static/resources/bandwidthbydevice /usr/share/luci/menu.d /usr/libexec/rpcd /usr/share/rpcd/acl.d'  # its deploy.sh doesn't create them
-~/Documents/GitHub/BandwidthByDevice/deploy.sh && ssh router '/etc/init.d/bandwidthbydevice enable && /etc/init.d/bandwidthbydevice restart && /etc/init.d/rpcd restart'
+~/Documents/GitHub/BandwidthByDevice/deploy.sh
 router/wifi-watchdog/deploy.sh
 ```
 
