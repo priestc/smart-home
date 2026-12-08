@@ -1,7 +1,10 @@
 # Router upgrade: OpenWrt 24.10.0 → 24.10.8
 
+(Reuse these steps for the next upgrade; for 25.12, opkg commands become apk.)
+
 Router: Linksys E8450 (UBI layout), target `mediatek/mt7622`, ssh host `router`.
-Planned 2026-12-08, not yet done.
+Done 2026-12-08 09:48 (back up in 80 s; everything reinstalled and checked by 09:54).
+Backup of the 24.10.0 settings: `~/router-backups/` on the Mac.
 
 ## Why
 
@@ -73,7 +76,8 @@ should say 24.10.8. The SSH host key is kept, so there's no warning.
 
 ```sh
 ssh router 'opkg update && opkg install curl iptables-mod-conntrack-extra iptables-nft luci-app-nlbwmon luci-app-vnstat2 openssh-sftp-client sshpass tailscale'
-~/Documents/GitHub/BandwidthByDevice/deploy.sh && ssh router '/etc/init.d/bandwidthbydevice enable'
+ssh router 'mkdir -p /www/luci-static/resources/view/bandwidthbydevice /www/luci-static/resources/bandwidthbydevice /usr/share/luci/menu.d /usr/libexec/rpcd /usr/share/rpcd/acl.d'  # its deploy.sh doesn't create them
+~/Documents/GitHub/BandwidthByDevice/deploy.sh && ssh router '/etc/init.d/bandwidthbydevice enable && /etc/init.d/bandwidthbydevice restart && /etc/init.d/rpcd restart'
 router/wifi-watchdog/deploy.sh
 ```
 
