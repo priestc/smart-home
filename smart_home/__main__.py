@@ -26,14 +26,10 @@ from smart_home import gas as _gas
 from smart_home import reboot as _reboot
 from smart_home.battery import dump_gatt
 from smart_home.db import open_db, insert_reading, bulk_insert, insert_no_reading, insert_plug_reading, insert_pool_reading
+from smart_home.db import OUTSIDE_SHADE_LABEL, SHADE_PROBE_PREFIX as _SHADE_PROBE_PREFIX, shade_probe_labels, write_outside_shade
 
 DEFAULT_DB = os.path.expanduser("~/.local/share/smart-home/readings.db")
 
-# "outside-shade" is not a physical sensor: each minute it's written as the lowest
-# reading among the probes labeled outside-shade-* (east and west), so the morning
-# sun on one of them doesn't spike the outside temperature.
-OUTSIDE_SHADE_LABEL = "outside-shade"
-_SHADE_PROBE_PREFIX = "outside-shade-"
 
 
 @click.group()
@@ -2569,13 +2565,8 @@ def monitor(duration, verbose, db, no_db):
                         (ts, addr, label),
                     )
             # The site's "outside-shade" is derived: the lowest of the outside-shade-* probes
-            if any((l or "").startswith(_SHADE_PROBE_PREFIX) for l in label_map.values()):
-                shade = _outside_shade_min(now_dt)
-                conn.execute(
-                    "INSERT OR IGNORE INTO readings (ts, address, label, temp_f, humidity) VALUES (?,?,?,?,?)",
-                    (ts, "derived", OUTSIDE_SHADE_LABEL,
-                     shade[0] if shade else None, shade[1] if shade else None),
-                )
+            # (from the probe rows stored for this minute, relay-delivered ones included)
+            write_outside_shade(conn, ts, shade_probe_labels(label_map))
             # Evaluate sensor events for every labeled sensor
             log_ts = now_dt.strftime("%H:%M:%S")
             for addr, label in label_map.items():

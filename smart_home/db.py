@@ -926,3 +926,41 @@ def bulk_insert(conn: sqlite3.Connection, rows: list[tuple]) -> int:
     conn.commit()
     after = conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
     return after - before
+
+
+# "outside-shade" is not a physical sensor: it's the lowest reading among the
+# probes labeled outside-shade-* (east and west), so the sun on one of them
+# doesn't spike the outside temperature.
+OUTSIDE_SHADE_LABEL = "outside-shade"
+SHADE_PROBE_PREFIX = "outside-shade-"
+
+
+def shade_probe_labels(label_map: dict) -> list[str]:
+    return sorted({l for l in label_map.values() if (l or "").startswith(SHADE_PROBE_PREFIX)})
+
+
+def write_outside_shade(conn: sqlite3.Connection, ts: str, probe_labels: list[str]):
+    """(Re)write the derived outside-shade row for minute `ts` from the probe
+    rows stored for it: the coolest probe, but only when every probe has a
+    reading. If one is missing the "lowest" would just be whichever is left
+    (often the sunlit one), so the row is NULL and the chart shows a gap.
+    Called again when a relay delivers a probe reading late, so the row
+    follows the data. Returns (temp_f, humidity) or None."""
+    if not probe_labels:
+        return None
+    marks = ",".join("?" * len(probe_labels))
+    rows = conn.execute(
+        f"SELECT label, temp_f, humidity FROM readings "
+        f"WHERE ts = ? AND label IN ({marks}) AND temp_f IS NOT NULL",
+        (ts, *probe_labels),
+    ).fetchall()
+    shade = None
+    if len({r[0] for r in rows}) == len(probe_labels):
+        coolest = min(rows, key=lambda r: r[1])
+        shade = (coolest[1], coolest[2])
+    conn.execute(
+        "INSERT INTO readings (ts, address, label, temp_f, humidity) VALUES (?, 'derived', ?, ?, ?) "
+        "ON CONFLICT(ts, label) DO UPDATE SET temp_f = excluded.temp_f, humidity = excluded.humidity",
+        (ts, OUTSIDE_SHADE_LABEL, shade[0] if shade else None, shade[1] if shade else None),
+    )
+    return shade

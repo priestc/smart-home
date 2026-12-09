@@ -9,6 +9,7 @@ from flask import Flask, jsonify, redirect, request, Response
 from flask.json.provider import DefaultJSONProvider
 from flask_compress import Compress
 from smart_home.db import open_db, match_product, prune_products
+from smart_home.db import SHADE_PROBE_PREFIX, shade_probe_labels, write_outside_shade
 
 
 # ── Timezone-aware timestamps ────────────────────────────────────────────────
@@ -308,6 +309,8 @@ def _ingest_buffered_batch(conn, relay_id: str, bd: dict, label_map: dict, now_u
                 bd_inserted += 1
                 if rssi is not None:
                     bd_labeled[reading.label] = rssi
+                if bd_ts_local and reading.label.startswith(SHADE_PROBE_PREFIX):
+                    write_outside_shade(conn, bd_ts_local, shade_probe_labels(label_map))
     conn.execute(
         "INSERT INTO relay_log (ts, relay_id, batch_ts, n_adverts, n_inserted, labeled_json, rev) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -485,6 +488,9 @@ def ble_relay():
                 if reading.label:
                     insert_reading(conn, reading, batch_ts_local)
                     inserted += 1
+                    if batch_ts_local and reading.label.startswith(SHADE_PROBE_PREFIX):
+                        write_outside_shade(conn, batch_ts_local, shade_probe_labels(label_map))
+                        conn.commit()
                     if rssi is not None:
                         labeled_seen[reading.label] = rssi
 
