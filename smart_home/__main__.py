@@ -2258,14 +2258,23 @@ def monitor(duration, verbose, db, no_db):
     def _outside_shade_min(now_dt):
         """The coolest of the outside shade probes heard in the last 70 seconds, as
         (temp_f, humidity), or None. Taking the lowest one cancels out whichever
-        probe the sun happens to be hitting (the east one in the morning)."""
-        probes = [r for addr, r in latest_reading.items()
-                  if (label_map.get(addr) or "").startswith(_SHADE_PROBE_PREFIX)
-                  and r.temp_f is not None
-                  and last_seen.get(addr) is not None
-                  and (now_dt - last_seen[addr]).total_seconds() < 70]
-        if not probes:
+        probe the sun happens to be hitting (the east one in the morning).
+
+        Every probe must be current: if one has gone silent, the "lowest" would
+        just be whichever is left (often the sunlit one), spiking the line, so
+        return None and let the chart show a gap instead."""
+        addrs = [addr for addr, label in label_map.items()
+                 if (label or "").startswith(_SHADE_PROBE_PREFIX)]
+        if not addrs:
             return None
+        probes = []
+        for addr in addrs:
+            r = latest_reading.get(addr)
+            last = last_seen.get(addr)
+            if (r is None or r.temp_f is None or last is None
+                    or (now_dt - last).total_seconds() >= 70):
+                return None
+            probes.append(r)
         coolest = min(probes, key=lambda r: r.temp_f)
         return coolest.temp_f, coolest.humidity
 
