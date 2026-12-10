@@ -12675,6 +12675,43 @@ def api_solar_sun():
                     'sun_error': sun_error})
 
 
+def _home_observer():
+    """The astral Observer at the house (the saved property's center), or
+    None when no property has been drawn on /map."""
+    with _conn() as conn:
+        loc = conn.execute(
+            "SELECT center_lat, center_lon FROM property_polygon ORDER BY id DESC LIMIT 1").fetchone()
+    if not loc or loc['center_lat'] is None:
+        return None
+    from astral import Observer
+    return Observer(latitude=loc['center_lat'], longitude=loc['center_lon'])
+
+
+@app.get("/api/solar/grades")
+def api_solar_grades():
+    """A letter grade for each day's sunshine over the last ?days= days
+    (default 30), or just ?date=YYYY-MM-DD; see enphase.day_grades."""
+    from smart_home import enphase as _enphase
+    if request.args.get('date'):
+        try:
+            days = [datetime.date.fromisoformat(request.args['date']).isoformat()]
+        except ValueError:
+            return jsonify({'error': 'date must be YYYY-MM-DD'}), 400
+    else:
+        try:
+            n = max(1, min(int(request.args.get('days', 30)), 3660))
+        except ValueError:
+            return jsonify({'error': 'days must be a number'}), 400
+        today = datetime.date.today()
+        days = [(today - datetime.timedelta(days=i)).isoformat() for i in range(n - 1, -1, -1)]
+    obs = _home_observer()
+    if obs is None:
+        return jsonify({'error': 'No home location saved (draw the property on /map) — days can’t be graded'}), 409
+    with _conn() as conn:
+        grades = _enphase.day_grades(conn, obs, days)
+    return jsonify({'grades': grades})
+
+
 @app.get("/api/solar/inverters")
 def api_solar_inverters():
     """Each microinverter's latest report and today's peak."""
@@ -12731,6 +12768,13 @@ _SOLAR_PAGE = r"""<!DOCTYPE html>
     .panel .bar { height: 4px; background: #f0f4f8; border-radius: 2px; margin-top: .35rem; overflow: hidden; }
     .panel .bar div { height: 100%; background: var(--prod); border-radius: 2px; }
     details summary { cursor: pointer; font-size: .8rem; color: #2e7dd4; margin-top: .75rem; }
+    .grade { display: inline-flex; align-items: center; justify-content: center; min-width: 2.2em; padding: .05em .3em; border-radius: 8px; color: #fff; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .g-A { background: #2a9d6e; } .g-B { background: #6aa84f; } .g-C { background: #d4a20a; } .g-D { background: #e07b24; } .g-F { background: #c0392b; }
+    .day-grade { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; margin-top: .9rem; }
+    .day-grade .big { font-size: 1.6rem; }
+    .hour-chips { display: flex; flex-wrap: wrap; gap: .3rem; }
+    .hour-chips span { display: flex; flex-direction: column; align-items: center; font-size: .68rem; color: #7a90a8; gap: .15rem; }
+    .hour-chips .grade { font-size: .78rem; border-radius: 5px; min-width: 2.1em; }
   </style>
 </head>
 <body>
@@ -12767,6 +12811,7 @@ _SOLAR_PAGE = r"""<!DOCTYPE html>
         <button class="btn-sm" id="day-today">Today</button>
       </div>
       <div class="chart-box"><canvas id="day-chart"></canvas></div>
+      <div class="day-grade" id="day-grade"></div>
       <div class="muted" id="day-note"></div>
     </div>
 
@@ -12830,6 +12875,7 @@ let day = ymd(new Date());
 let dailyDays = 30;
 let sunDays = 365;
 let dayChart = null, dailyChart = null, sunChart = null;
+let grades = {};  // day -> grade, for the days on the daily chart (always including today)
 
 Chart.defaults.font.family = 'system-ui, sans-serif';
 Chart.defaults.color = '#4a5d72';
@@ -12855,7 +12901,40 @@ function renderTiles(st) {
       if (self != null) html += tile('Solar share today', Math.round(100 * self / t.consumption_kwh) + '%', 'of what the house used came from the panels');
     }
   }
+  html += '<div class="tile" id="grade-tile"></div>';
   document.getElementById('tiles').innerHTML = html;
+  renderGradeTile();
+}
+
+const gradeBadge = (g, cls) => `<span class="grade g-${g[0]} ${cls || ''}">${g}</span>`;
+const pct = r => Math.round(100 * r) + '%';
+const untilLbl = u => { const h = +u.slice(0, 2); return h === 0 || h === 24 ? '12a' : h === 12 ? '12p' : h > 12 ? (h - 12) + 'p' : h + 'a'; };
+const dawnText = dn => {
+  const rel = m => m === 0 ? 'at sunrise' : `${Math.abs(Math.round(m))} min ${m > 0 ? 'after' : 'before'} sunrise`;
+  return `Panels woke ${rel(dn.offset_min)}; usually ${rel(dn.usual_offset_min)} this month`;
+};
+function renderGradeTile() {
+  const el = document.getElementById('grade-tile');
+  if (!el) return;
+  const g = grades[ymd(new Date())];
+  const last = g && g.hours.length ? g.hours[g.hours.length - 1] : null;
+  el.innerHTML = `<div class="lbl">Today’s grade</div><div class="val">${g ? gradeBadge(g.grade) : '—'}</div>
+    <div class="sub">${!g ? 'Graded once the panels wake up' : last ? `as of ${untilLbl(last.until)}: ${pct(last.ratio)} of the month’s best so far` : 'from dawn so far'}</div>`;
+}
+
+function renderDayGrade(g) {
+  const el = document.getElementById('day-grade');
+  if (!g) { el.innerHTML = '<span class="muted" style="margin:0">No grade for this day (it needs readings, and other days of the month to compare with).</span>'; return; }
+  const chips = [];
+  if (g.dawn) chips.push(`<span title="${esc(dawnText(g.dawn))}">${gradeBadge(g.dawn.grade)}dawn</span>`);
+  for (const h of g.hours)
+    chips.push(`<span title="By ${untilLbl(h.until)}: ${h.kwh.toFixed(1)} kWh — ${pct(h.ratio)} of the month’s best by then (${h.best_kwh.toFixed(1)} kWh on ${fmtDay(h.best_day)})">${gradeBadge(h.grade)}${untilLbl(h.until)}</span>`);
+  const last = g.hours.length ? g.hours[g.hours.length - 1] : null;
+  el.innerHTML = `<span style="font-size:.8rem;color:#4a5d72;font-weight:600">Grade</span>${gradeBadge(g.grade, 'big')}
+    <div class="hour-chips">${chips.join('')}</div>
+    <div class="muted" style="flex-basis:100%;margin:0">${[g.dawn ? dawnText(g.dawn) : 'No dawn time recorded',
+      last ? `${pct(last.ratio)} of the best energy of ${g.compared} other day${g.compared === 1 ? '' : 's'} this month by ${untilLbl(last.until)}, allowing for the sun’s height` : ''].filter(Boolean).join(' · ')}.
+      The grade starts from dawn, then is re-marked each hour on the energy so far; the dawn counts for less as the hours add up.</div>`;
 }
 
 function renderGateway(st) {
@@ -12906,6 +12985,8 @@ async function loadDay() {
   let data;
   try { data = await api('/api/solar/day?date=' + day); setError('day', null); }
   catch (e) { setError('day', 'Couldn’t load the day’s readings: ' + e.message); return; }
+  try { const gr = await api('/api/solar/grades?date=' + day); renderDayGrade(gr.grades[day]); setError('day-grade', null); }
+  catch (e) { document.getElementById('day-grade').innerHTML = ''; setError('day-grade', 'Couldn’t grade the day: ' + e.message); }
   const rs = data.readings;
   const pts = k => rs.map(r => ({x: new Date(r.ts), y: r[k] == null ? null : r[k] / 1000}));
   const cons = rs.some(r => r.consumption_w != null), net = rs.some(r => r.net_w != null);
@@ -12937,6 +13018,9 @@ async function loadDaily() {
   let data;
   try { data = await api('/api/solar/daily?days=' + dailyDays); setError('daily', null); }
   catch (e) { setError('daily', 'Couldn’t load daily totals: ' + e.message); return; }
+  try { grades = (await api('/api/solar/grades?days=' + dailyDays)).grades; setError('grades', null); }
+  catch (e) { grades = {}; setError('grades', 'Couldn’t grade the days: ' + e.message); }
+  renderGradeTile();
   const byDay = Object.fromEntries(data.days.map(d => [d.day, d]));
   // every day in range, so days with no readings show as gaps
   const days = [];
@@ -12951,22 +13035,37 @@ async function loadDaily() {
   if (dailyChart) dailyChart.destroy();
   dailyChart = new Chart(document.getElementById('daily-chart'), {
     type: 'bar', data: {labels: shown.map(fmtDay), datasets: ds},
+    plugins: [{id: 'grades', afterDatasetsDraw(chart) {  // each day's grade above its bar
+      const ctx = chart.ctx, meta = chart.getDatasetMeta(0);
+      const small = shown.length > 45;
+      ctx.save(); ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      ctx.font = `700 ${small ? 9 : 11}px system-ui, sans-serif`;
+      shown.forEach((d, i) => {
+        const g = grades[d], bar = meta.data[i];
+        if (!g || !bar) return;
+        ctx.fillStyle = {A: '#2a9d6e', B: '#6aa84f', C: '#b8890a', D: '#e07b24', F: '#c0392b'}[g.grade[0]];
+        const top = Math.min(...chart.data.datasets.map((_, k) => chart.getDatasetMeta(k).data[i]?.y ?? Infinity));
+        ctx.fillText(small ? g.grade[0] : g.grade, chart.getDatasetMeta(0).data[i].x + (ds.length > 1 ? (chart.getDatasetMeta(1).data[i].x - bar.x) / 2 : 0), top - 3);
+      });
+      ctx.restore();
+    }}],
     options: {
       responsive: true, maintainAspectRatio: false, animation: false,
       interaction: {mode: 'index', intersect: false},
       onClick: (e, els) => { if (els.length) { day = shown[els[0].index]; loadDay(); document.getElementById('day-chart').scrollIntoView({behavior: 'smooth', block: 'center'}); } },
       plugins: {legend: {display: ds.length > 1, position: 'top', align: 'start', labels: {boxWidth: 12, boxHeight: 12}},
                 tooltip: {callbacks: {label: c => `${c.dataset.label}: ${c.parsed.y == null ? '—' : c.parsed.y.toFixed(1) + ' kWh'}`,
-                                      footer: () => 'Click to see that day'}}},
-      scales: {x: {grid: {display: false}}, y: {title: {display: true, text: 'kWh'}, grid: {color: gridColor}, beginAtZero: true}},
+                                      footer: items => { const g = grades[shown[items[0].dataIndex]];
+                                        return (g ? `Grade ${g.grade}\n` : '') + 'Click to see that day'; }}}},
+      scales: {x: {grid: {display: false}}, y: {title: {display: true, text: 'kWh'}, grid: {color: gridColor}, beginAtZero: true, grace: '8%'}},
     },
   });
   const rows = data.days.slice().reverse();
   document.getElementById('daily-table').innerHTML = rows.length ? `<table><thead><tr><th>Day</th><th class="num">Produced</th>
-    ${cons ? '<th class="num">Used</th><th class="num">Exported</th><th class="num">Imported</th>' : ''}<th class="num">Peak</th></tr></thead><tbody>` +
+    ${cons ? '<th class="num">Used</th><th class="num">Exported</th><th class="num">Imported</th>' : ''}<th class="num">Peak</th><th class="num">Grade</th></tr></thead><tbody>` +
     rows.map(d => `<tr><td>${fmtDay(d.day)}</td><td class="num">${kwh(d.production_kwh)}</td>
       ${cons ? `<td class="num">${kwh(d.consumption_kwh)}</td><td class="num">${kwh(d.export_kwh)}</td><td class="num">${kwh(d.import_kwh)}</td>` : ''}
-      <td class="num">${kw(d.peak_w)}</td></tr>`).join('') + '</tbody></table>' : '<div class="muted">No readings yet.</div>';
+      <td class="num">${kw(d.peak_w)}</td><td class="num">${grades[d.day] ? gradeBadge(grades[d.day].grade) : '—'}</td></tr>`).join('') + '</tbody></table>' : '<div class="muted">No readings yet.</div>';
 }
 
 const hhmm = m => { if (m == null) return '—'; const h = Math.floor(m / 60), mm = Math.round(m % 60); return new Date(2000, 0, 1, h, mm).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}); };

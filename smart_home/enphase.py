@@ -539,6 +539,172 @@ def cloudiness(conn: sqlite3.Connection, observer, days: list[str], skip: set[st
     return out
 
 
+# ── Daily grade ───────────────────────────────────────────────────────────
+# Each day gets a letter grade for its sunshine. It starts from how early the
+# panels woke up compared with sunrise (against the other days of the same
+# calendar month), then at the end of every hour it's re-evaluated from the
+# energy produced so far against the best of the month's other days at that
+# hour. Both are allowed for the clear-sky sun at each date, so a day with
+# a later sunrise isn't marked down for it. The dawn score fades as the
+# hours add up: after k graded hours it counts 1/(k+1).
+
+GRADES = [(0.98, "A+"), (0.93, "A"), (0.90, "A-"), (0.87, "B+"), (0.83, "B"), (0.80, "B-"),
+          (0.77, "C+"), (0.73, "C"), (0.70, "C-"), (0.67, "D+"), (0.63, "D"), (0.60, "D-")]
+DAWN_MINUTES_PER_POINT = 45  # waking this many minutes later than usual costs 1.0 (an A to an F)
+DAWN_MAX_OFF_MINUTES = 90  # a first flicker further than this from sunrise is a gap in the readings
+
+
+def letter(score: float) -> str:
+    for lo, g in GRADES:
+        if score >= lo:
+            return g
+    return "F"
+
+
+_clear_sky_cache: dict = {}
+
+
+def clear_sky_hours(observer, day: datetime.date) -> list[float]:
+    """The clear-sky index (see clear_sky_index) summed from midnight to the
+    end of each local hour of `day`: 24 running totals."""
+    key = (observer.latitude, observer.longitude, day)
+    if key not in _clear_sky_cache:
+        from astral.sun import elevation
+        import math
+        t = datetime.datetime(day.year, day.month, day.day).astimezone()
+        out, total = [], 0.0
+        for _ in range(24):
+            for _ in range(6):
+                total += max(0.0, math.sin(math.radians(elevation(observer, t + datetime.timedelta(minutes=5)))))
+                t += datetime.timedelta(minutes=10)
+            out.append(total)
+        _clear_sky_cache[key] = out
+    return _clear_sky_cache[key]
+
+
+def _hourly_energy(conn: sqlite3.Connection, months: set[str]) -> dict[str, list]:
+    """kWh produced from midnight to the end of each hour, for every recorded
+    day in the given calendar months ('01'..'12') of any year. Built from the
+    lifetime counter, so a gap in the readings is made up once they resume.
+    An hour with no reading yet that day (or still going on) is None. A day
+    with no counter reading before it is left out, as its start is unknown."""
+    first = conn.execute("SELECT MIN(ts) FROM solar_readings").fetchone()[0]
+    if not first:
+        return {}
+    now = datetime.datetime.now()
+    hours: dict[str, float] = {}
+    for year in range(int(first[:4]), now.year + 1):
+        for m in sorted(months):
+            lo = datetime.date(year, int(m), 1)
+            hi = datetime.date(year + (m == "12"), int(m) % 12 + 1, 1)
+            if lo > now.date():
+                continue
+            hours.update(conn.execute(
+                "SELECT substr(ts,1,13), MAX(production_wh) FROM solar_readings "
+                "WHERE ts >= ? AND ts < ? AND production_wh IS NOT NULL GROUP BY 1",
+                ((lo - datetime.timedelta(days=1)).isoformat(), hi.isoformat())).fetchall())
+    day_max: dict[str, float] = {}
+    for h, v in hours.items():
+        day_max[h[:10]] = max(v, day_max.get(h[:10], v))
+    out = {}
+    for day in sorted(day_max):
+        if day[5:7] not in months:
+            continue
+        base = day_max.get((datetime.date.fromisoformat(day) - datetime.timedelta(days=1)).isoformat())
+        if base is None:
+            continue
+        cum, last = [], base
+        for hr in range(24):
+            end = datetime.datetime.fromisoformat(day) + datetime.timedelta(hours=hr + 1)
+            v = hours.get(f"{day} {hr:02d}")
+            if v is not None:
+                last = max(last, v)
+            cum.append(round((last - base) / 1000, 3) if end <= now else None)
+        out[day] = cum
+    return out
+
+
+def _dawn_offsets(conn: sqlite3.Connection, observer, days: list[str]) -> dict[str, float]:
+    """Minutes from sunrise to the panels' first flicker on each of `days`
+    (negative is before sunrise); days without a believable one are left out."""
+    from astral.sun import sunrise
+    if not days:
+        return {}
+    rows = conn.execute(
+        "SELECT ts FROM temperature_events WHERE event_type='solar_on' AND ts >= ? AND ts < date(?, '+1 day')",
+        (min(days), max(days))).fetchall()
+    want = set(days)
+    out = {}
+    for (ts,) in rows:
+        if ts[:10] not in want or ts[:10] in out:
+            continue
+        rise = sunrise(observer, date=datetime.date.fromisoformat(ts[:10])).astimezone().replace(tzinfo=None)
+        off = (datetime.datetime.fromisoformat(ts) - rise).total_seconds() / 60
+        if abs(off) <= DAWN_MAX_OFF_MINUTES:
+            out[ts[:10]] = round(off, 1)
+    return out
+
+
+def day_grades(conn: sqlite3.Connection, observer, days: list[str]) -> dict:
+    """Grade each of `days` (see above). Returns {day: {'grade', 'score',
+    'dawn': {...} or None, 'hours': [...], 'compared'}}; a day with no other
+    day of its month to compare with, or no energy readings, is left out."""
+    import statistics
+    months = {d[5:7] for d in days}
+    if not months:
+        return {}
+    energy = _hourly_energy(conn, months)
+    dawn = _dawn_offsets(conn, observer, list(energy))
+    # energy so far over the clear-sky sun so far, per day and hour
+    # (only hours with the sun up, once enough of it has shone to compare)
+    norm = {}
+    for d, cum in energy.items():
+        sky = clear_sky_hours(observer, datetime.date.fromisoformat(d))
+        norm[d] = [c / sky[h] if c is not None and sky[h] > 0.05 * sky[-1]
+                   and sky[h] - (sky[h - 1] if h else 0) > 0 else None
+                   for h, c in enumerate(cum)]
+    out = {}
+    for d in days:
+        if d not in energy:
+            continue
+        others = [o for o in energy if o != d and o[5:7] == d[5:7]]
+        if not others:
+            continue
+        steps = []
+        dawn_info = None
+        other_dawns = [dawn[o] for o in others if o in dawn]
+        if d in dawn and other_dawns:
+            usual = statistics.median(other_dawns)
+            ds = max(0.0, min(1.15, 1 - (dawn[d] - usual) / DAWN_MINUTES_PER_POINT))
+            dawn_info = {"offset_min": dawn[d], "usual_offset_min": round(usual, 1),
+                         "score": round(ds, 3), "grade": letter(ds), "compared": len(other_dawns)}
+        hours = []
+        k = 0
+        for h in range(24):
+            mine = norm[d][h]
+            refs = [(norm[o][h], o) for o in others if norm[o][h] is not None]
+            if mine is None or not refs:
+                continue
+            best, best_day = max(refs)
+            if best <= 0:
+                continue
+            ratio = mine / best
+            k += 1
+            score = (dawn_info["score"] + k * ratio) / (k + 1) if dawn_info else ratio
+            hours.append({"until": f"{h + 1:02d}:00", "kwh": energy[d][h], "ratio": round(ratio, 3),
+                          "best_day": best_day, "best_kwh": energy[best_day][h],
+                          "score": round(score, 3), "grade": letter(score)})
+        if hours:
+            score = hours[-1]["score"]
+        elif dawn_info:
+            score = dawn_info["score"]
+        else:
+            continue
+        out[d] = {"grade": letter(score), "score": round(score, 3), "dawn": dawn_info,
+                  "hours": hours, "compared": len(others)}
+    return out
+
+
 def latest_inverters(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         "SELECT r.serial, r.report_ts, r.watts, r.max_watts FROM solar_inverter_readings r "
