@@ -48,13 +48,16 @@
     .toolbar select, .toolbar input[type=date] { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .3rem .6rem; font-size: .85rem; font-family: inherit; }
     #window-label { font-size: .85rem; color: #4a6080; font-weight: 600; font-variant-numeric: tabular-nums; }
     .chart-wrap { background: #fff; border-radius: 12px; padding: 1rem 1.2rem .8rem; margin-bottom: .9rem; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); }
-    .chart-wrap h3 { font-size: .78rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; margin-bottom: .3rem; display: flex; gap: .6rem; align-items: baseline; }
+    .chart-wrap h3 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .78rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; margin-bottom: .3rem; display: flex; gap: .6rem; align-items: baseline; }
     .chart-wrap h3 a { color: #2e7dd4; text-decoration: none; text-transform: none; letter-spacing: 0; font-weight: 500; margin-left: auto; font-size: .78rem; }
     .chart-wrap h3 a:hover { text-decoration: underline; }
     .chart-wrap .note { font-size: .75rem; color: #7a90a8; margin-top: .3rem; }
     .chart-wrap .chart-err { font-size: .8rem; color: #c0392b; margin-top: .3rem; }
     .chart-wrap .chart-err:empty, .chart-wrap .note:empty { display: none; }
-    .plot { position: relative; touch-action: pan-y; }
+    .plot { position: relative; touch-action: pan-y; aspect-ratio: 1 / 1; width: 100%; }
+    /* Square charts, as many across as fit (one per row on a phone) */
+    .chart-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: .9rem; margin-bottom: .9rem; }
+    .chart-grid .chart-wrap { margin-bottom: 0; display: flex; flex-direction: column; }
     .tt { position: absolute; pointer-events: none; background: rgba(20,30,45,.86); color: #fff; border-radius: 6px; padding: 5px 9px; font-size: 12px; white-space: nowrap; z-index: 10; display: none; line-height: 1.45; font-variant-numeric: tabular-nums; }
     .tt .t { font-weight: 600; margin-bottom: 2px; }
     .tt .r { display: flex; align-items: center; gap: 5px; }
@@ -108,23 +111,27 @@
       <span id="window-label"></span>
     </div>
 
+    <div class="chart-grid">
     <div class="chart-wrap"><h3>Temperature (&deg;F)<a href="/chart/temperature">Full temperature chart &rarr;</a></h3>
-      <div class="plot" style="height:300px"><canvas id="c-temp"></canvas></div><div class="chart-err" id="e-temp"></div></div>
+      <div class="plot"><canvas id="c-temp"></canvas></div><div class="chart-err" id="e-temp"></div></div>
     <div class="chart-wrap"><h3>Relative humidity (%)<a href="/chart/humidity">Humidity chart &rarr;</a></h3>
-      <div class="plot" style="height:200px"><canvas id="c-hum"></canvas></div><div class="chart-err" id="e-hum"></div></div>
-    <div class="chart-wrap"><h3>Inside vs outside (&deg;F, indoor average minus outside shade)<a href="/chart/differential">Differentials &rarr;</a></h3>
-      <div class="plot" style="height:170px"><canvas id="c-io"></canvas></div><div class="chart-err" id="e-io"></div></div>
-    <div class="chart-wrap"><h3>Sun on the east probe (&deg;F, east probe minus outside shade)</h3>
-      <div class="plot" style="height:150px"><canvas id="c-east"></canvas></div><div class="chart-err" id="e-east"></div></div>
-    <div class="chart-wrap"><h3>Sunlight (kW of solar production)<a href="/solar">Solar &rarr;</a></h3>
-      <div class="plot" style="height:150px"><canvas id="c-sun"></canvas></div><div class="note" id="n-sun"></div><div class="chart-err" id="e-sun"></div></div>
+      <div class="plot"><canvas id="c-hum"></canvas></div><div class="chart-err" id="e-hum"></div></div>
+    <div class="chart-wrap"><h3>Inside vs outside (&deg;F)<a href="/chart/differential">Differentials &rarr;</a></h3>
+      <div class="plot"><canvas id="c-io"></canvas></div><div class="note">Indoor average minus outside (shade).</div><div class="chart-err" id="e-io"></div></div>
+    <div class="chart-wrap"><h3>Sun on the east probe (&deg;F)</h3>
+      <div class="plot"><canvas id="c-east"></canvas></div><div class="note">East probe minus outside (shade).</div><div class="chart-err" id="e-east"></div></div>
+    <div class="chart-wrap"><h3>Sunlight (kW solar)<a href="/solar">Solar &rarr;</a></h3>
+      <div class="plot"><canvas id="c-sun"></canvas></div><div class="note" id="n-sun"></div><div class="chart-err" id="e-sun"></div></div>
 
+    </div>
     <div class="subhead">Day by day &middot; past year</div>
+    <div class="chart-grid">
     <div class="chart-wrap"><h3>Daily highs and lows (&deg;F)<a href="/trends">Trends &rarr;</a></h3>
-      <div class="plot" style="height:260px"><canvas id="c-daily"></canvas></div><div class="chart-err" id="e-daily"></div></div>
-    <div class="chart-wrap"><h3>Cloudiness (% below the clearest nearby day)<a href="/solar">Solar &rarr;</a></h3>
-      <div class="plot" style="height:150px"><canvas id="c-cloud"></canvas></div><div class="note" id="n-cloud"></div><div class="chart-err" id="e-cloud"></div></div>
+      <div class="plot"><canvas id="c-daily"></canvas></div><div class="chart-err" id="e-daily"></div></div>
+    <div class="chart-wrap"><h3>Cloudiness (%)<a href="/solar">Solar &rarr;</a></h3>
+      <div class="plot"><canvas id="c-cloud"></canvas></div><div class="note" id="n-cloud"></div><div class="chart-err" id="e-cloud"></div></div>
 
+    </div>
     <div class="subhead">More climate views</div>
     <div class="more-links">
       <a href="/chart/temperature">Temperature<span>&rarr;</span></a>
@@ -738,7 +745,7 @@ async function loadYear() {
       backgroundColor: COLOR.cloud, borderColor: COLOR.cloud, borderRadius: { topLeft: 3, topRight: 3 }, borderSkipped: 'bottom',
       barPercentage: .85, categoryPercentage: 1, maxBarThickness: 14, hidden: hidden.has('cloud') }];
     document.getElementById('n-cloud').textContent = (days.length ? '' : 'No finished days with solar readings yet. ')
-      + 'Estimated from each day’s solar energy compared with the clearest day near it; solar recording began Nov 30, 2026.';
+      + '% below the clearest nearby day, estimated from each day’s solar energy compared with the clearest day near it; solar recording began Nov 30, 2026.';
     setChartError(cCloud, cl.value.sun_error || ''); clearError('cloudiness');
   } else {
     cCloud.data.datasets = [];
