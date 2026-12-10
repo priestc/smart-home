@@ -131,23 +131,64 @@ NUTRITION_FIELDS = [
 ]
 NUTRITION_KEYS = [k for k, _, _ in NUTRITION_FIELDS]
 
-_NUTRITION_PROMPT = """This is a photo of the Nutrition Facts panel on a grocery product. Read it exactly.
+# Facts are kept for one whole item (a whole pizza, not the "1/2 Pizza"
+# serving printed): the model says which column it read and what fraction of
+# an item the printed serving is, and whole_unit() scales the rest.
+_WHOLE_UNIT_RULES = """- serving_fraction: the printed serving size as a fraction of one whole item, when the serving is part of an item: "1/2 Pizza" is 0.5, "1/4 Cake" is 0.25, "1/3 Bar" is 0.333. Use 1 when it isn't a part of one item (e.g. "2/3 cup", "1 slice", "3 cookies", "1 Pizza").
+- whole_item: when serving_fraction is under 1, one whole item as a serving size would print it (e.g. "1 Pizza"); otherwise null.
+- amounts_column: which column the amounts below are read from. When serving_fraction is under 1 and the panel has a column for one whole item (e.g. "Per Pizza"), read that column and answer "whole". Otherwise read the first "per serving" column (as packaged, when there's also an as-prepared column) and answer "serving". Never mix columns."""
 
-- All amounts are per serving. If the panel has two columns (per serving and per container, or as packaged and as prepared), use the first "per serving" column as packaged.
-- serving_size_text: the serving size exactly as printed (e.g. "2/3 cup (55g)", "1 slice (113g)").
+_NUTRITION_PROMPT = f"""This is a photo of the Nutrition Facts panel on a grocery product. Read it exactly.
+
+- serving_size_text: the serving size exactly as printed (e.g. "2/3 cup (55g)", "1/2 Pizza (152g)").
 - serving_size_g: the serving's weight in grams if printed (e.g. 55), or its volume in mL if only that is printed; otherwise null.
-- servings_per_container: the number of servings per container ("about 8" is 8); null if not printed.
-- calories: calories per serving.
-- The rest are amounts per serving in the unit their name ends with: grams (_g), milligrams (_mg) or micrograms (_mcg). Use the amount printed, not the % Daily Value; "less than 1g" is 0.5, "0g" is 0. If only a % Daily Value is printed for a vitamin or mineral, leave it null.
+- servings_per_container: the number of servings per container as printed ("about 8" is 8); null if not printed.
+{_WHOLE_UNIT_RULES}
+- calories: calories, from the column amounts_column names.
+- The rest are amounts from that column in the unit their name ends with: grams (_g), milligrams (_mg) or micrograms (_mcg). Use the amount printed, not the % Daily Value; "less than 1g" is 0.5, "0g" is 0. If only a % Daily Value is printed for a vitamin or mineral, leave it null.
 - Use null for anything not on the panel or not readable. Never guess.
 - notes: one short sentence on anything uncertain (e.g. part of the panel is cut off or blurry), otherwise null.
 """
 
 _NUTRITION_PROPERTIES = {
     "serving_size_text": {"type": ["string", "null"], "maxLength": 100},
-    **{k: {"type": ["number", "null"]} for k in NUTRITION_KEYS if k != "serving_size_text"},
+    "serving_size_g": {"type": ["number", "null"]},
+    "servings_per_container": {"type": ["number", "null"]},
+    "serving_fraction": {"type": ["number", "null"]},
+    "whole_item": {"type": ["string", "null"], "maxLength": 60},
+    "amounts_column": {"type": "string", "enum": ["serving", "whole"]},
+    **{k: {"type": ["number", "null"]} for k in NUTRITION_KEYS
+       if k not in ("serving_size_text", "serving_size_g", "servings_per_container")},
     "notes": {"type": ["string", "null"], "maxLength": 300},
 }
+
+
+def whole_unit(data: dict) -> dict:
+    """The nutrition facts (NUTRITION_KEYS) for one whole item from a model
+    reading: when the printed serving is part of an item ("1/2 Pizza"), the
+    serving becomes the whole item, and the amounts are scaled up unless they
+    were read from the panel's whole-item column."""
+    facts = {k: data.get(k) for k in NUTRITION_KEYS}
+    frac = data.get("serving_fraction")
+    if not isinstance(frac, (int, float)) or not 0.05 <= frac < 0.99:
+        return facts
+    scale = 1 / frac
+    g, per = facts.get("serving_size_g"), facts.get("servings_per_container")
+    if g is not None:
+        facts["serving_size_g"] = round(g * scale)
+    if per is not None:
+        facts["servings_per_container"] = round(per * frac, 2)
+    item = (data.get("whole_item") or "").strip() or "1 whole item"
+    printed = facts.get("serving_size_text")
+    facts["serving_size_text"] = (f"{item} ({facts['serving_size_g']:g}g)" if g is not None else item) + \
+        (f", printed as {printed}" if printed else "")
+    if data.get("amounts_column") != "whole":
+        for k in NUTRITION_KEYS:
+            if k in ("serving_size_text", "serving_size_g", "servings_per_container") or facts.get(k) is None:
+                continue
+            v = facts[k] * scale
+            facts[k] = round(v) if k == "calories" else round(v, 1)
+    return facts
 
 
 _NUM = r"(\d+(?:\.\d+)?|\.\d+)"
@@ -448,7 +489,15 @@ def _read_nutrition(conn: sqlite3.Connection, photo_id: int, product_id: int | N
     a product, make it that product's nutrition facts (replacing any edits:
     reading again is asked for)."""
     data = _ask_nutrition(image)
-    facts = {k: data.get(k) for k in NUTRITION_KEYS}
+    facts = whole_unit(data)
+    if facts.get("calories") is None:
+        # A panel cut off or unreadable: keep the product's facts as they are
+        conn.execute("UPDATE product_photos SET info_json=?, info_status='error', info_error=?, model_notes=?, "
+                     "processed_at=? WHERE id=?",
+                     (json.dumps(facts), "No calories could be read from this photo, so the product's nutrition "
+                      "facts weren't changed" + (f" ({data['notes']})" if data.get("notes") else ""),
+                      data.get("notes"), _now(), photo_id))
+        return
     conn.execute("UPDATE product_photos SET info_json=?, info_status='done', info_error=NULL, model_notes=?, "
                  "processed_at=? WHERE id=?", (json.dumps(facts), data.get("notes"), _now(), photo_id))
     if product_id is not None:
@@ -839,10 +888,11 @@ _LABEL_PROMPT = f"""These {{n}} photos are all of the same grocery or household 
 - ingredients: the ingredients list exactly as printed, after "INGREDIENTS:", including any "CONTAINS:" allergen statement; null if no photo shows it.
 - expiration_text: the expiration, best-by, use-by or sell-by date exactly as printed or stamped, with its words (e.g. "BEST BY 03 14 2027", "USE BY JAN 05 27", "EXP 2027/03/14"); null if no photo shows one. Lot numbers and times printed next to it aren't part of it.
 - expiration_date: that date as YYYY-MM-DD (two-digit years are 20xx; a date with only a month and year is the last day of that month); null if there isn't one or it's ambiguous.
-- Nutrition Facts, from the Nutrition Facts panel if a photo shows one; all null if none does. All amounts are per serving; if the panel has two columns, use the first "per serving" column as packaged.
-  - serving_size_text: the serving size exactly as printed (e.g. "2/3 cup (55g)"). serving_size_g: its weight in grams if printed, or its volume in mL if only that is printed. servings_per_container: the number of servings ("about 8" is 8).
-  - calories: calories per serving.
-  - The rest are amounts per serving in the unit their name ends with: grams (_g), milligrams (_mg) or micrograms (_mcg). Use the amount printed, not the % Daily Value; "less than 1g" is 0.5, "0g" is 0. If only a % Daily Value is printed for a vitamin or mineral, use null.
+- Nutrition Facts, from the Nutrition Facts panel if a photo shows one; all null if none does (amounts_column "serving").
+  - serving_size_text: the serving size exactly as printed (e.g. "2/3 cup (55g)", "1/2 Pizza (152g)"). serving_size_g: its weight in grams if printed, or its volume in mL if only that is printed. servings_per_container: the number of servings as printed ("about 8" is 8).
+  {_WHOLE_UNIT_RULES.replace(chr(10), chr(10) + "  ")}
+  - calories: calories, from the column amounts_column names.
+  - The rest are amounts from that column in the unit their name ends with: grams (_g), milligrams (_mg) or micrograms (_mcg). Use the amount printed, not the % Daily Value; "less than 1g" is 0.5, "0g" is 0. If only a % Daily Value is printed for a vitamin or mineral, use null.
 - notes: one short sentence on anything uncertain (e.g. the Nutrition Facts panel is cut off, the date is smudged), otherwise null.
 """
 
@@ -959,7 +1009,7 @@ def read_label(db_path: str, product_id: int) -> dict:
                     datetime.date.fromisoformat(info["expiration_date"])
                 except ValueError:
                     info["expiration_date"] = None
-            facts = {k: data.get(k) for k in NUTRITION_KEYS}
+            facts = whole_unit(data)
 
             apply_info(conn, product_id, info)
             edited = conn.execute("SELECT edited_at FROM product_nutrition WHERE product_id=?",
