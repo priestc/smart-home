@@ -12773,7 +12773,7 @@ _SOLAR_PAGE = r"""<!DOCTYPE html>
     .day-grade { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; margin-top: .9rem; }
     .day-grade .big { font-size: 1.6rem; }
     .hour-chips { display: flex; flex-wrap: wrap; gap: .3rem; }
-    .hour-chips span { display: flex; flex-direction: column; align-items: center; font-size: .68rem; color: #7a90a8; gap: .15rem; }
+    .hour-chips > span { display: flex; flex-direction: column; align-items: center; font-size: .68rem; color: #7a90a8; gap: .15rem; }
     .hour-chips .grade { font-size: .78rem; border-radius: 5px; min-width: 2.1em; }
   </style>
 </head>
