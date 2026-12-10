@@ -610,7 +610,9 @@ def open_db(path: str) -> sqlite3.Connection:
     # storage: how it's kept unopened, 'frozen', 'refrigerated' or 'shelf'.
     # count: pieces in one package (e.g. 130 pizza rolls), kept alongside the
     # net weight in quantity/unit. Both come from a product photo.
-    for col in ("storage TEXT", "count INTEGER"):
+    # brand, size_text (every size as printed), upc, other_text: read off the
+    # package or entered on the product's page; '' is one cleared by hand.
+    for col in ("storage TEXT", "count INTEGER", "brand TEXT", "size_text TEXT", "upc TEXT", "other_text TEXT"):
         try:
             conn.execute(f"ALTER TABLE products ADD COLUMN {col}")
             conn.commit()

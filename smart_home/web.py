@@ -13793,6 +13793,8 @@ def _with_amazon_category(p: dict) -> dict:
 def api_product_update(pid):
     """Update a product: `name` (renames every receipt-item pointing to it)
     and/or `quantity` + `unit` (null clears it), the amount in one purchase,
+    and/or `count` (items per package) and/or `storage`, and/or `brand`,
+    `size_text`, `upc`, `other_text` (empty clears them),
     and/or `subcategory_id` (null clears it), and/or `category_id` (a
     category, which also sets the zone; null clears it), and/or `zone` (a zone's name,
     "none" for no zone, null for not sorted yet)."""
@@ -13808,6 +13810,31 @@ def api_product_update(pid):
         if err:
             return jsonify({'error': err}), 400
         fields.update(qty)
+    if 'count' in data:
+        c = data['count']
+        if c in (None, ''):
+            fields['count'] = None
+        else:
+            try:
+                f = float(c)
+            except (TypeError, ValueError):
+                return jsonify({'error': 'Items per package must be a whole number'}), 400
+            if f != int(f) or f <= 0:
+                return jsonify({'error': 'Items per package must be a whole number more than zero'}), 400
+            fields['count'] = int(f)
+    if 'storage' in data:
+        from smart_home import product_photos as _photos
+        st = data['storage'] or None
+        if st is not None and st not in _photos.STORAGE:
+            return jsonify({'error': f'storage must be one of: {", ".join(_photos.STORAGE)}'}), 400
+        fields['storage'] = st
+    for k in ('brand', 'size_text', 'upc', 'other_text'):
+        if k in data:
+            # '' (not null) so a cleared value isn't filled back in from the photo's reading
+            v = str(data[k] or '').strip()
+            if k == 'upc' and v and not v.isdigit():
+                return jsonify({'error': 'UPC must be digits only'}), 400
+            fields[k] = v
     if 'subcategory_id' in data:
         sid = data['subcategory_id']
         if sid is not None and (not isinstance(sid, int) or isinstance(sid, bool)):
@@ -15410,6 +15437,34 @@ def api_product_nutrition(pid):
                         'fields': [{'key': k, 'label': l, 'unit': u} for k, l, u in _photos.NUTRITION_FIELDS]})
 
 
+@app.patch("/api/products/<int:pid>/label")
+def api_product_label_update(pid):
+    """Correct what's kept from the package that has no other home:
+    `ingredients`, `expiration_text` (as printed) and `expiration_date`
+    (YYYY-MM-DD); empty clears one."""
+    data = request.get_json(silent=True) or {}
+    fields = {}
+    for k in ('ingredients', 'expiration_text', 'expiration_date'):
+        if k in data:
+            fields[k] = str(data[k] or '').strip() or None
+    if not fields:
+        return jsonify({'error': 'Nothing to update'}), 400
+    if fields.get('expiration_date'):
+        try:
+            datetime.date.fromisoformat(fields['expiration_date'])
+        except ValueError:
+            return jsonify({'error': 'expiration_date must be a date, YYYY-MM-DD'}), 400
+    from smart_home import product_photos as _photos
+    with _conn() as conn:
+        if conn.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone() is None:
+            return jsonify({'error': 'Product not found'}), 404
+        conn.execute("INSERT INTO product_labels (product_id, status) VALUES (?, 'done') ON CONFLICT(product_id) DO NOTHING",
+                     (pid,))
+        sets = ', '.join(f'{k}=?' for k in fields)
+        conn.execute(f"UPDATE product_labels SET {sets} WHERE product_id=?", (*fields.values(), pid))
+        return jsonify({'ok': True, 'label': _photos.label_json(conn, pid)})
+
+
 @app.patch("/api/products/<int:pid>/nutrition")
 def api_product_nutrition_update(pid):
     """Correct a product's nutrition facts: any of product_photos.NUTRITION_FIELDS
@@ -16447,6 +16502,9 @@ _PRODUCT_PAGE = r"""<!DOCTYPE html>
     .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .9rem; font-size: .9rem; }
     .facts dt { color: #7a90a8; }
     .facts dd.ingredients { font-size: .82rem; line-height: 1.45; }
+    .facts.edit { align-items: center; }
+    .facts.edit input[type=text], .facts.edit textarea { width: 100%; }
+    .facts input, .facts select, .facts textarea { font: inherit; font-size: .88rem; padding: .25rem .45rem; border: 1px solid #d0dce8; border-radius: 6px; }
     .missing { margin-top: .6rem; padding: .5rem .7rem; background: #fff6e5; border-left: 3px solid #e8a33d; border-radius: 4px; font-size: .88rem; }
     .missing .muted { display: block; margin-top: .2rem; font-size: .8rem; }
     .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: .8rem; margin-top: 1rem; }
@@ -16537,12 +16595,6 @@ function fmtDate(d) {
 function render(d) {
   const p = d.product, f = d.frequency, info = d.info || {};
   document.title = `${p.name} — Smart Home`;
-  const size = p.quantity != null ? `${+p.quantity} ${p.unit}` : null;
-  const facts = [
-    ['Net weight', size], ['Count', p.package_count != null ? `${p.package_count} per package` : null],
-    ['Storage', STORAGE[p.storage]], ['Brand', info.brand], ['Size as printed', info.size_text],
-    ['UPC', info.upc], ['Other', info.other_text],
-  ].filter(([, v]) => v);
   const head = `<div class="card head">
     <div class="photo">${p.photo_id
       ? `<a href="/receipts/photos#photo-${p.photo_id}" title="See what was read from this photo"><img src="/api/product-photos/${p.photo_id}/image" alt="${esc(p.name)}"></a>`
@@ -16552,8 +16604,7 @@ function render(d) {
       <div class="name-row" id="name-row">${nameHTML(p)}</div>
       <div class="sub zone-row">${zoneSelect(p)}${categorySelect(p)}
         <span>${p.amazon_category ? esc(p.amazon_category.join(' \u203a ')) : '<span class="muted">No Amazon category yet</span>'}</span></div>
-      ${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`
-        : '<div class="muted">No package details yet. They come from a photo of the product (Read, then Use, on the Product Photos page).</div>'}
+      <div id="details">${detailsHTML(d)}</div>
       <div class="tiles">
         ${tile(f.times_bought + '×', 'Times bought')}
         ${tile(f.avg_days_between != null ? Math.round(f.avg_days_between) + ' days' : '—', 'Bought about every')}
@@ -16587,7 +16638,7 @@ function render(d) {
         Only products priced the same way are compared.</div>`;
   }
 
-  const nutrition = labelHTML(d) + `<div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div>
+  const nutrition = `<div class="card" id="label-card">${labelHTML(d)}</div><div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div>
     <div class="nf-drop" id="nf-drop">Drop a photo of the Nutrition Facts panel here, or
       <label class="nf-pick">choose one<input type="file" id="nf-file" accept="image/*,.heic,.heif" hidden></label>. It\u2019s read into the facts above.</div></div>`;
   const rows = d.purchases.map(x => `<tr>
@@ -16646,26 +16697,119 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { editingName = false; showName(); }
 });
 
+// The package details: net weight, items per package, storage, and what's
+// printed on it. Read off its photos; Edit corrects any of them.
+let editingDetails = false;
+const PKG_UNITS = ['oz', 'lb', 'gal', 'ea'];
+// A text detail: the product's own (set by reading or by hand; '' is cleared),
+// else what was read off its picture before products kept them
+const pkgText = (d, k) => d.product[k] != null ? d.product[k] : (d.info || {})[k] || '';
+function detailsHTML(d) {
+  const p = d.product;
+  if (!editingDetails) {
+    const rows = [
+      ['Net weight', p.quantity != null ? `${+p.quantity} ${p.unit}` : '\u2014'],
+      ['Items per package', p.package_count != null ? String(p.package_count) : '\u2014'],
+      ['Storage', STORAGE[p.storage] || '\u2014'], ['Brand', pkgText(d, 'brand')], ['Size as printed', pkgText(d, 'size_text')],
+      ['UPC', pkgText(d, 'upc')], ['Other', pkgText(d, 'other_text')],
+    ].filter(([, v]) => v);
+    return `<dl class="facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+      <div class="nf-actions"><button id="details-edit">Edit details</button></div>`;
+  }
+  const text = (k, label, ph) => `<dt><label for="pd-${k}">${label}</label></dt>
+    <dd><input type="text" id="pd-${k}" data-pd="${k}" value="${esc(pkgText(d, k))}" placeholder="${ph}"></dd>`;
+  return `<dl class="facts edit">
+    <dt><label for="pd-quantity">Net weight</label></dt>
+    <dd><input type="number" step="any" min="0" id="pd-quantity" data-pd="quantity" value="${esc(p.quantity ?? '')}" style="width:7rem">
+      <select data-pd="unit" aria-label="Unit">${PKG_UNITS.map(u => `<option${(p.unit || 'oz') === u ? ' selected' : ''}>${u}</option>`).join('')}</select></dd>
+    <dt><label for="pd-count">Items per package</label></dt>
+    <dd><input type="number" step="1" min="1" id="pd-count" data-pd="count" value="${esc(p.package_count ?? '')}" style="width:7rem"
+      placeholder="e.g. 4"> <span class="muted">pizzas, rolls, cans\u2026 in one package</span></dd>
+    <dt><label for="pd-storage">Storage</label></dt>
+    <dd><select id="pd-storage" data-pd="storage"><option value="">Not known</option>${Object.entries(STORAGE).map(([k, v]) =>
+      `<option value="${k}"${p.storage === k ? ' selected' : ''}>${v}</option>`).join('')}</select></dd>
+    ${text('brand', 'Brand', "e.g. Totino's")}${text('size_text', 'Size as printed', 'e.g. NET WT 42.8 OZ')}
+    ${text('upc', 'UPC', 'digits only')}${text('other_text', 'Other', 'e.g. Family Size, Organic')}
+  </dl><div class="nf-actions"><button class="primary" id="details-save">Save</button><button id="details-cancel">Cancel</button></div>`;
+}
+document.addEventListener('click', async e => {
+  if (e.target.id === 'details-edit' || e.target.id === 'details-cancel') {
+    editingDetails = e.target.id === 'details-edit';
+    document.getElementById('details').innerHTML = detailsHTML(DETAIL);
+    return;
+  }
+  if (e.target.id !== 'details-save') return;
+  const body = {};
+  document.querySelectorAll('[data-pd]').forEach(el => { body[el.dataset.pd] = el.value.trim(); });
+  if (!body.quantity) { body.quantity = null; body.unit = null; }
+  if (!body.count) body.count = null;
+  e.target.disabled = true;
+  try {
+    const r = await fetch(`/api/products/${PID}`, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+                                                  body: JSON.stringify(body)});
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    editingDetails = false;
+    loadProduct();
+  } catch (err) {
+    showNetworkError('Could not save the details: ' + err.message);
+    e.target.disabled = false;
+  }
+});
+
 // What was read from all of the product's photos together: the ingredients,
 // the expiration date, and the facts no photo showed
+let editingLabel = false;
 function labelHTML(d) {
-  const l = d.label;
-  if (!l) return '';
+  const l = d.label || {missing: []};
+  if (editingLabel) {
+    return `<h2>From the package</h2><dl class="facts edit">
+      <dt><label for="lb-exp-text">Expiration</label></dt>
+      <dd><input type="text" id="lb-exp-text" data-lb="expiration_text" value="${esc(l.expiration_text || '')}" placeholder="as printed, e.g. BEST BY 03 14 2027">
+        <input type="date" data-lb="expiration_date" value="${esc(l.expiration_date || '')}" aria-label="Expiration date"></dd>
+      <dt><label for="lb-ingr">Ingredients</label></dt>
+      <dd><textarea id="lb-ingr" data-lb="ingredients" rows="6">${esc(l.ingredients || '')}</textarea></dd>
+    </dl><div class="nf-actions"><button class="primary" id="label-save">Save</button><button id="label-cancel">Cancel</button></div>`;
+  }
   let status = '';
   if (l.status === 'reading') status = '<div class="muted">Reading all of the photos together\u2026 (this page updates when it\u2019s done)</div>';
   else if (l.status === 'error') status = `<div class="err">Reading the photos failed: ${esc(l.error || 'unknown error')}</div>`;
   const missing = (l.missing || []).length
     ? `<div class="missing"><b>Not found on any photo:</b> ${l.missing.map(m => esc(m.title)).join(', ')}.
         <span class="muted">Take more photos of the package in the app\u2019s Products tab (it\u2019s listed there while it was bought in the last two weeks); they\u2019re read together with these.</span></div>`
-    : l.status === 'done' ? '<div class="muted">Everything looked for was found.</div>' : '';
+    : l.status === 'done' && l.read_at ? '<div class="muted">Everything looked for was found.</div>' : '';
   const exp = l.expiration_text
     ? `<dt>Expiration</dt><dd>${l.expiration_date ? `<b>${fmtDate(l.expiration_date)}</b> ` : ''}<span class="muted">(printed \u201c${esc(l.expiration_text)}\u201d)</span></dd>` : '';
   const ingr = l.ingredients ? `<dt>Ingredients</dt><dd class="ingredients">${esc(l.ingredients)}</dd>` : '';
-  const read = l.status === 'reading' ? '' : `<div class="nf-actions"><button id="read-label">Read all photos again</button>
+  const read = l.status === 'reading' ? '' : `<div class="nf-actions"><button id="label-edit">Edit</button>
+    ${d.photos.length ? '<button id="read-label">Read all photos again</button>' : ''}
     ${l.read_at ? `<span class="muted">Read from ${l.photo_ids.length} photo${l.photo_ids.length === 1 ? '' : 's'}, ${esc(l.read_at)}</span>` : ''}</div>`;
-  return `<div class="card"><h2>From the package</h2>${status}${exp || ingr ? `<dl class="facts">${exp}${ingr}</dl>` : ''}
-    ${missing}${l.notes ? `<div class="muted" style="margin-top:.4rem">Model\u2019s note: ${esc(l.notes)}</div>` : ''}${read}</div>`;
+  const none = !exp && !ingr && !l.status ? '<div class="muted">No ingredients or expiration date yet.</div>' : '';
+  return `<h2>From the package</h2>${status}${exp || ingr ? `<dl class="facts">${exp}${ingr}</dl>` : none}
+    ${missing}${l.notes ? `<div class="muted" style="margin-top:.4rem">Model\u2019s note: ${esc(l.notes)}</div>` : ''}${read}`;
 }
+document.addEventListener('click', async e => {
+  if (e.target.id === 'label-edit' || e.target.id === 'label-cancel') {
+    editingLabel = e.target.id === 'label-edit';
+    document.getElementById('label-card').innerHTML = labelHTML(DETAIL);
+    return;
+  }
+  if (e.target.id !== 'label-save') return;
+  const body = {};
+  document.querySelectorAll('[data-lb]').forEach(el => { body[el.dataset.lb] = el.value.trim(); });
+  e.target.disabled = true;
+  try {
+    const r = await fetch(`/api/products/${PID}/label`, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+                                                        body: JSON.stringify(body)});
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    editingLabel = false;
+    loadProduct();
+  } catch (err) {
+    showNetworkError('Could not save: ' + err.message);
+    e.target.disabled = false;
+  }
+});
 document.addEventListener('click', async e => {
   if (e.target.id !== 'read-label') return;
   e.target.disabled = true;
@@ -16860,7 +17004,7 @@ function loadProduct() {
     .then(d => {
       DETAIL = d;
       // Polling doesn't redraw over nutrition facts being edited
-      if (!editingNutrition && !editingName) render(d);
+      if (!editingNutrition && !editingName && !editingDetails && !editingLabel) render(d);
       if ((d.product.photo && d.product.photo.info_status === 'reading') || d.photos.some(x => x.info_status === 'reading')
           || (d.label && d.label.status === 'reading'))
         pollTimer = setTimeout(loadProduct, 3000);
@@ -17421,6 +17565,7 @@ def api_product_detail(pid):
     with _conn() as conn:
         prod = conn.execute(
             "SELECT p.id, p.name, p.quantity, p.unit, p.count AS package_count, p.storage, p.subcategory_id, "
+            "p.brand, p.size_text, p.upc, p.other_text, "
             "s.name AS subcategory, p.zone, p.amazon_category, p.category_id, "
             "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id AND COALESCE(ph.kind, 'front') = 'front') AS photo_id "
             "FROM products p LEFT JOIN subcategories s ON s.id = p.subcategory_id WHERE p.id=?", (pid,)).fetchone()

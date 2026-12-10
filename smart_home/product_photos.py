@@ -549,12 +549,16 @@ def clean_nutrition(data: dict) -> tuple[dict, str | None]:
 # there); the net weight photo gives only the size. Read in the order taken,
 # so the net weight photo (taken after the label) has the last word on size.
 AUTO_APPLY = {
-    "front": ("name", "quantity", "count", "storage"),
+    "front": ("name", "quantity", "count", "storage", *PACKAGE_TEXT_FIELDS),
     "net_weight": ("quantity", "count"),
 }
 
 
-def apply_info(conn: sqlite3.Connection, product_id: int, info: dict, fields=("name", "quantity", "count", "storage")) -> list[str]:
+PACKAGE_TEXT_FIELDS = ("brand", "size_text", "upc", "other_text")
+
+
+def apply_info(conn: sqlite3.Connection, product_id: int, info: dict,
+               fields=("name", "quantity", "count", "storage", *PACKAGE_TEXT_FIELDS)) -> list[str]:
     """Copy what was read off a package (already cleaned) to its product: the
     name (renaming every receipt-item pointing to it), net weight (quantity
     and unit), count and storage. Fields read as empty don't change the
@@ -576,6 +580,10 @@ def apply_info(conn: sqlite3.Connection, product_id: int, info: dict, fields=("n
     if "storage" in fields and info.get("storage") in STORAGE:
         conn.execute("UPDATE products SET storage=?, updated_at=? WHERE id=?", (info["storage"], now, product_id))
         changed.append("storage")
+    for k in PACKAGE_TEXT_FIELDS:
+        if k in fields and info.get(k):
+            conn.execute(f"UPDATE products SET {k}=?, updated_at=? WHERE id=?", (info[k], now, product_id))
+            changed.append(k)
     return changed
 
 
