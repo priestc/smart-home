@@ -88,6 +88,7 @@ def _conn() -> sqlite3.Connection:
 # _crumb_for() below.
 _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/": ("Home", None),
+    "/climate": ("Climate", "/"),
     "/trends": ("Trends", "/"),
     "/devices": ("Devices", "/"),
     "/zones": ("Zones", "/"),
@@ -5318,7 +5319,7 @@ def index():
 <body>
   <div id="error-bar"></div>
   <div id="ble-bar" style="display:none;background:#fde8e8;color:#c0392b;border-radius:8px;padding:.6rem 1rem;margin-bottom:1rem;font-size:.85rem;font-weight:500"></div>
-  <h1>Smart Home &nbsp;<a href="/trends" style="font-size:.85rem;font-weight:500;color:#2e7dd4;text-decoration:none;">Trends &rarr;</a>&nbsp;<a href="/devices" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Devices &#9881;</a>&nbsp;<a href="/zones" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Zones</a>&nbsp;<a href="/map" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Map</a>&nbsp;<a href="/gas" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Gas</a>&nbsp;<a href="/softener" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Salt</a>&nbsp;<a href="/solar" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Solar</a></h1>
+  <h1>Smart Home &nbsp;<a href="/climate" style="font-size:.85rem;font-weight:500;color:#2e7dd4;text-decoration:none;">Climate &rarr;</a>&nbsp;<a href="/trends" style="font-size:.85rem;font-weight:500;color:#2e7dd4;text-decoration:none;">Trends &rarr;</a>&nbsp;<a href="/devices" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Devices &#9881;</a>&nbsp;<a href="/zones" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Zones</a>&nbsp;<a href="/map" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Map</a>&nbsp;<a href="/gas" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Gas</a>&nbsp;<a href="/softener" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Salt</a>&nbsp;<a href="/solar" style="font-size:.85rem;font-weight:500;color:#7a90a8;text-decoration:none;">Solar</a></h1>
 
   <div style="display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:2rem">
     <div class="cards" id="cards" style="margin-bottom:0;flex-wrap:wrap;display:flex;gap:1rem"></div>
@@ -5361,6 +5362,7 @@ for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-wid
 
   <div class="section-title">Charts</div>
   <div class="chart-links">
+    <a href="/climate"           class="chart-link"><span class="cl-title">Climate</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/chart/temperature" class="chart-link"><span class="cl-title">Temperature</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/chart/humidity"    class="chart-link"><span class="cl-title">Humidity</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/chart/energy"      class="chart-link"><span class="cl-title">Energy Usage</span><span class="cl-arrow">&#8594;</span></a>
@@ -5814,6 +5816,16 @@ setInterval(loadPool, 60000);
 </html>"""
     html = html.replace("__N_DRIVES__", str(len(_LOCAL_DRIVES) + len(_REMOTE_DRIVES)))
     return Response(html, mimetype="text/html")
+
+
+# Sub-dashboards: one page per area of the house, each pulling together every
+# reading that belongs to it. Their HTML lives in smart_home/dashboards/.
+_DASHBOARD_DIR = __import__("pathlib").Path(__file__).parent / "dashboards"
+
+
+@app.get("/climate")
+def climate_page():
+    return Response((_DASHBOARD_DIR / "climate.html").read_text(encoding="utf-8"), mimetype="text/html")
 
 
 @app.get("/devices")

@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Climate &mdash; Smart Home</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #f0f4f8; color: #1a2535; padding: 1.5rem; }
+    h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: 1.2rem; letter-spacing: -.02em; }
+    .section-head { display: flex; align-items: baseline; gap: .8rem; margin: 0 0 .9rem; }
+    .section-head h2 { font-size: 1.05rem; font-weight: 700; letter-spacing: -.01em; }
+    .section-head .sub { font-size: .8rem; color: #7a90a8; }
+    .section { margin-bottom: 2.2rem; }
+
+    /* ── Current climate ─────────────────────────────── */
+    .cards { display: flex; gap: 1rem; flex-wrap: wrap; }
+    .card { background: #fff; border-radius: 12px; padding: 1.1rem 1.5rem; min-width: 190px; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); text-decoration: none; color: inherit; display: block; }
+    .card .label { font-size: .75rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; display: flex; align-items: center; gap: .4rem; }
+    .card .swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+    .card .big { font-size: 2.4rem; font-weight: 700; margin: .2rem 0 .1rem; line-height: 1; font-variant-numeric: tabular-nums; }
+    .card .mid { font-size: 1rem; font-weight: 500; color: #4a6080; }
+    .card .hum { font-size: 1rem; color: #2e7dd4; font-weight: 500; }
+    .card .ts  { font-size: .72rem; color: #8a9cb0; margin-top: .45rem; font-variant-numeric: tabular-nums; }
+    .card.offline { opacity: .65; }
+    .card.offline .big { font-size: 1.4rem; color: #aabbc8; }
+    .card.err .ts { color: #c0392b; font-size: .85rem; }
+    .events-list { display: flex; flex-direction: column; gap: .4rem; margin-top: 1rem; }
+    .ev-row { background: #fff; border-radius: 10px; padding: .55rem 1.1rem; box-shadow: 0 1px 4px rgba(0,0,0,.08); display: flex; align-items: center; gap: .75rem; }
+    .ev-badge { display: inline-block; padding: .18rem .5rem; border-radius: 20px; font-size: .7rem; font-weight: 700; white-space: nowrap; }
+    .ev-badge.b-io  { background: #e8f4fd; color: #1a6db5; }
+    .ev-badge.b-sun { background: #fff3e0; color: #b35f00; }
+    .ev-detail { font-size: .85rem; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ev-time { font-size: .75rem; color: #8a9cb0; white-space: nowrap; }
+
+    /* ── Climate trends ──────────────────────────────── */
+    .toolbar { position: sticky; top: 0; z-index: 20; background: #f0f4f8; padding: .6rem 0 .7rem; margin-bottom: .6rem;
+               display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; border-bottom: 1px solid #dde6ef; }
+    .range-btns { display: flex; gap: .35rem; flex-wrap: wrap; align-items: center; }
+    .range-btns button, .tool-btn { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .35rem .9rem; cursor: pointer; font-size: .85rem; font-weight: 500; transition: all .15s; }
+    .range-btns button:hover, .tool-btn:hover { background: #f6f9fb; border-color: #aabbc8; }
+    .range-btns button.active { background: #e07820; color: #fff; border-color: #e07820; }
+    .range-btns button:disabled { opacity: .3; cursor: default; pointer-events: none; }
+    .tool-btn.on { background: #fff6e0; border-color: #f2a600; color: #8a5a00; }
+    .toolbar label { font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; }
+    .toolbar select, .toolbar input[type=date] { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .3rem .6rem; font-size: .85rem; font-family: inherit; }
+    #window-label { font-size: .85rem; color: #4a6080; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .chart-wrap { background: #fff; border-radius: 12px; padding: 1rem 1.2rem .8rem; margin-bottom: .9rem; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); }
+    .chart-wrap h3 { font-size: .78rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; margin-bottom: .3rem; display: flex; gap: .6rem; align-items: baseline; }
+    .chart-wrap h3 a { color: #2e7dd4; text-decoration: none; text-transform: none; letter-spacing: 0; font-weight: 500; margin-left: auto; font-size: .78rem; }
+    .chart-wrap h3 a:hover { text-decoration: underline; }
+    .chart-wrap .note { font-size: .75rem; color: #7a90a8; margin-top: .3rem; }
+    .chart-wrap .chart-err { font-size: .8rem; color: #c0392b; margin-top: .3rem; }
+    .chart-wrap .chart-err:empty, .chart-wrap .note:empty { display: none; }
+    .plot { position: relative; touch-action: pan-y; }
+    .tt { position: absolute; pointer-events: none; background: rgba(20,30,45,.86); color: #fff; border-radius: 6px; padding: 5px 9px; font-size: 12px; white-space: nowrap; z-index: 10; display: none; line-height: 1.45; font-variant-numeric: tabular-nums; }
+    .tt .t { font-weight: 600; margin-bottom: 2px; }
+    .tt .r { display: flex; align-items: center; gap: 5px; }
+    .tt .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; flex-shrink: 0; }
+    .solar-key { display: none; align-items: center; gap: .5rem; font-size: .75rem; color: #4a6080; }
+    .solar-key .ramp { display: inline-block; width: 7rem; height: .65rem; border-radius: 3px; border: 1px solid #e3eaf1; background: linear-gradient(to right, rgba(242,166,0,0), rgba(242,166,0,.45)); }
+    .subhead { font-size: .75rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; margin: 1.6rem 0 .6rem; }
+    .more-links { display: flex; gap: .6rem; flex-wrap: wrap; }
+    .more-links a { background: #fff; border-radius: 10px; padding: .6rem 1.1rem; text-decoration: none; color: #1a2535; font-size: .85rem; font-weight: 600; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .more-links a:hover { box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+    .more-links a span { color: #aabbc8; margin-left: .4rem; }
+    #error-bar { display: none; background: #fde8e8; color: #c0392b; border-radius: 8px; padding: .6rem 1rem; margin-bottom: 1rem; font-size: .85rem; font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div id="error-bar"></div>
+  <h1>Climate</h1>
+
+  <!-- ═══════════════════ CURRENT CLIMATE ═══════════════════ -->
+  <div class="section">
+    <div class="section-head"><h2>Current climate</h2><span class="sub" id="current-asof"></span></div>
+    <div class="cards" id="current-cards"><div class="card"><div class="label">Loading&hellip;</div></div></div>
+    <div class="events-list" id="climate-events"></div>
+  </div>
+
+  <!-- ═══════════════════ CLIMATE TRENDS ═══════════════════ -->
+  <div class="section">
+    <div class="section-head"><h2>Climate trends</h2><span class="sub">Every chart shares the same time window &mdash; hover one to see the same moment in all of them.</span></div>
+
+    <div class="toolbar">
+      <div class="range-btns" id="range-btns">
+        <button id="btn-prev" onclick="shiftWindow(-1)" title="Earlier">&#8592;</button>
+        <button data-days="0.125" onclick="setRange(0.125)">3h</button>
+        <button data-days="1" onclick="setRange(1)">24h</button>
+        <button data-days="3" onclick="setRange(3)">3d</button>
+        <button data-days="7" onclick="setRange(7)">7d</button>
+        <button data-days="30" onclick="setRange(30)">30d</button>
+        <button id="btn-next" onclick="shiftWindow(1)" title="Later">&#8594;</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:.4rem">
+        <label for="day-pick">Day</label><input type="date" id="day-pick" onchange="pickDay(this.value)">
+      </div>
+      <div style="display:flex;align-items:center;gap:.4rem">
+        <label for="res">Resolution</label>
+        <select id="res" onchange="resolution = this.value; loadTrends()">
+          <option value="low">Low</option><option value="medium">Medium</option><option value="max">Max</option>
+        </select>
+      </div>
+      <button class="tool-btn on" id="btn-shade" onclick="toggleShade()" title="Shade the charts by how hard the sun is hitting the solar panels">&#9728; Sun shading</button>
+      <span class="solar-key" id="solar-key"><span>0</span><span class="ramp"></span><span id="solar-key-max"></span></span>
+      <span id="window-label"></span>
+    </div>
+
+    <div class="chart-wrap"><h3>Temperature (&deg;F)<a href="/chart/temperature">Full temperature chart &rarr;</a></h3>
+      <div class="plot" style="height:300px"><canvas id="c-temp"></canvas></div><div class="chart-err" id="e-temp"></div></div>
+    <div class="chart-wrap"><h3>Relative humidity (%)<a href="/chart/humidity">Humidity chart &rarr;</a></h3>
+      <div class="plot" style="height:200px"><canvas id="c-hum"></canvas></div><div class="chart-err" id="e-hum"></div></div>
+    <div class="chart-wrap"><h3>Inside vs outside (&deg;F, indoor average minus outside shade)<a href="/chart/differential">Differentials &rarr;</a></h3>
+      <div class="plot" style="height:170px"><canvas id="c-io"></canvas></div><div class="chart-err" id="e-io"></div></div>
+    <div class="chart-wrap"><h3>Sun on the east probe (&deg;F, east probe minus outside shade)</h3>
+      <div class="plot" style="height:150px"><canvas id="c-east"></canvas></div><div class="chart-err" id="e-east"></div></div>
+    <div class="chart-wrap"><h3>Sunlight (kW of solar production)<a href="/solar">Solar &rarr;</a></h3>
+      <div class="plot" style="height:150px"><canvas id="c-sun"></canvas></div><div class="note" id="n-sun"></div><div class="chart-err" id="e-sun"></div></div>
+
+    <div class="subhead">Day by day &middot; past year</div>
+    <div class="chart-wrap"><h3>Daily highs and lows (&deg;F)<a href="/trends">Trends &rarr;</a></h3>
+      <div class="plot" style="height:260px"><canvas id="c-daily"></canvas></div><div class="chart-err" id="e-daily"></div></div>
+    <div class="chart-wrap"><h3>Cloudiness (% below the clearest nearby day)<a href="/solar">Solar &rarr;</a></h3>
+      <div class="plot" style="height:150px"><canvas id="c-cloud"></canvas></div><div class="note" id="n-cloud"></div><div class="chart-err" id="e-cloud"></div></div>
+
+    <div class="subhead">More climate views</div>
+    <div class="more-links">
+      <a href="/chart/temperature">Temperature<span>&rarr;</span></a>
+      <a href="/chart/typical-day">Typical Day<span>&rarr;</span></a>
+      <a href="/chart/humidity">Humidity<span>&rarr;</span></a>
+      <a href="/chart/differential">Differentials<span>&rarr;</span></a>
+      <a href="/trends">Temperature Trends<span>&rarr;</span></a>
+      <a href="/events">Temperature Events<span>&rarr;</span></a>
+      <a href="/solar">Solar<span>&rarr;</span></a>
+      <a href="/water-chemistry">Water Chemistry<span>&rarr;</span></a>
+    </div>
+  </div>
+
+<script>
+// ───────────────────────── shared helpers ─────────────────────────
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const _errors = new Set();
+function showError(section, msg) {
+  _errors.add(section);
+  const bar = document.getElementById('error-bar');
+  bar.style.display = '';
+  bar.textContent = 'Failed to load: ' + [..._errors].join(', ') + (msg ? ' (' + msg + ')' : '');
+}
+function clearError(section) {
+  if (!_errors.delete(section)) return;
+  const bar = document.getElementById('error-bar');
+  if (!_errors.size) bar.style.display = 'none';
+  else bar.textContent = 'Failed to load: ' + [..._errors].join(', ');
+}
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  let body = null;
+  try { body = await r.json(); } catch (e) { if (r.ok) throw new Error('bad JSON from ' + url); }
+  if (!r.ok) throw new Error((body && body.error) || `HTTP ${r.status} ${r.statusText}`);
+  return body;
+}
+// Server timestamps are naive local time ("2026-12-10 15:30:00"); parse as local.
+const parseTs = s => new Date(String(s).replace(' ', 'T')).getTime();
+const fmtF = v => v == null ? '&mdash;' : v.toFixed(1) + '&deg;F';
+const fmtSigned = v => (v > 0 ? '+' : v < 0 ? '&minus;' : '') + Math.abs(v).toFixed(1) + '&deg;F';
+const isIndoor = l => /^(indoor|inside)-/i.test(l);
+const isProbe = l => /^outside-shade-/i.test(l);
+const prettyRoom = l => l.replace(/^in(door|side)-/i, '').replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+const OFFLINE_MS = 10 * 60 * 1000;
+
+// Colour follows the thing measured, the same in every chart and card.
+const COLOR = { outside: '#2e7dd4', indoor: '#2a9d6e', east: '#e07820', warmer: '#e74c3c', cooler: '#2980b9', solar: '#f2a600', cloud: '#7f96b2' };
+const ROOM_COLORS = ['#9b4dca', '#c0392b', '#16a085', '#8e44ad', '#d35400'];
+const POOL_COLOR = '#e07820';
+let roomLabels = [];     // sorted inside-* labels, fixed order → fixed colour
+let poolLabels = [];
+const roomColor = l => ROOM_COLORS[Math.max(0, roomLabels.indexOf(l)) % ROOM_COLORS.length];
+
+// ───────────────────────── CURRENT CLIMATE ─────────────────────────
+let _sunData = null, _sunExtra = '';
+function card({ label, color, big, bigColor, lines = [], ts, href, offline, cls = '' }) {
+  const tag = href ? 'a' : 'div';
+  const sw = color ? `<span class="swatch" style="background:${color}"></span>` : '';
+  return `<${tag} class="card ${offline ? 'offline' : ''} ${cls}"${href ? ` href="${href}"` : ''}>
+    <div class="label">${sw}${esc(label)}</div>
+    <div class="big"${bigColor ? ` style="color:${bigColor}"` : ''}>${big}</div>
+    ${lines.join('')}${ts ? `<div class="ts">${ts}</div>` : ''}</${tag}>`;
+}
+function errCard(label, msg) {
+  return `<div class="card err"><div class="label">${esc(label)}</div><div class="ts">&#9888; Couldn&rsquo;t load: ${esc(msg)}</div></div>`;
+}
+function todayRange(rows, pick) {
+  const vals = rows.filter(pick).map(r => r.temp_f).filter(v => v != null);
+  return vals.length ? `<div class="ts">Today ${Math.min(...vals).toFixed(1)}&deg; &ndash; ${Math.max(...vals).toFixed(1)}&deg;</div>` : '';
+}
+
+async function loadCurrent() {
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  const [cur, today, pool, lastIO] = await Promise.allSettled([
+    fetchJSON('/api/current?sensors=all'),
+    fetchJSON(`/api/history?start=${midnight.toISOString()}&bucket_minutes=5&sensors=all`),
+    fetchJSON('/api/pool/current'),
+    fetchJSON('/api/events?event_type=inside_outside_parity&limit=1'),
+  ]);
+  const out = [];
+  if (cur.status === 'rejected') {
+    showError('current readings', cur.reason.message);
+    out.push(errCard('Sensors', cur.reason.message));
+  } else {
+    clearError('current readings');
+    const now = Date.now();
+    const sensors = cur.value.filter(s => s.source === 'reading' && s.label);
+    const todayRows = today.status === 'fulfilled' ? today.value : [];
+    if (today.status === 'rejected') showError('today’s highs and lows', today.reason.message);
+    else clearError('today’s highs and lows');
+    roomLabels = sensors.map(s => s.label).filter(isIndoor).sort();
+    const online = s => s && now - parseTs(s.ts) < OFFLINE_MS;
+    const tsOf = s => new Date(parseTs(s.ts)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const outside = sensors.find(s => s.label === 'outside-shade');
+    const east = sensors.find(s => s.label === 'outside-shade-east');
+    const rooms = roomLabels.map(l => sensors.find(s => s.label === l)).filter(online);
+
+    // Outside
+    if (outside) out.push(online(outside)
+      ? card({ label: 'Outside (shade)', color: COLOR.outside, big: fmtF(outside.temp_f), bigColor: COLOR.outside,
+          lines: [outside.humidity != null ? `<div class="hum">${outside.humidity.toFixed(1)}% RH</div>` : '',
+                  todayRange(todayRows, r => r.label === 'outside-shade')], ts: tsOf(outside), href: '/chart/temperature' })
+      : card({ label: 'Outside (shade)', big: 'Offline', offline: true, ts: 'Last reading ' + tsOf(outside) }));
+
+    // Indoor average
+    let indoorAvg = null;
+    if (rooms.length) {
+      indoorAvg = rooms.reduce((a, s) => a + s.temp_f, 0) / rooms.length;
+      const hums = rooms.map(s => s.humidity).filter(v => v != null);
+      // Today's indoor range: the per-bucket average across rooms, as charted below
+      const byTs = {};
+      todayRows.filter(r => isIndoor(r.label) && r.temp_f != null).forEach(r => (byTs[r.ts] ??= []).push(r.temp_f));
+      const avgRows = Object.values(byTs).map(v => ({ temp_f: v.reduce((a, b) => a + b, 0) / v.length }));
+      out.push(card({ label: `Indoor average (${rooms.length} room${rooms.length > 1 ? 's' : ''})`, color: COLOR.indoor,
+        big: fmtF(indoorAvg), bigColor: COLOR.indoor,
+        lines: [hums.length ? `<div class="hum">${(hums.reduce((a, b) => a + b, 0) / hums.length).toFixed(1)}% RH</div>` : '',
+                todayRange(avgRows, () => true)] }));
+    }
+
+    // Inside vs outside
+    if (indoorAvg != null && online(outside)) {
+      const d = indoorAvg - outside.temp_f;
+      let since = '';
+      if (lastIO.status === 'fulfilled' && lastIO.value.length) {
+        const t = parseTs(lastIO.value[0].ts);
+        since = 'Last crossed ' + new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+      } else if (lastIO.status === 'rejected') since = '&#9888; ' + esc(lastIO.reason.message);
+      out.push(card({ label: 'Inside vs outside', big: fmtSigned(d), bigColor: d >= 0 ? COLOR.warmer : COLOR.cooler,
+        lines: [`<div class="mid">${d >= 0 ? 'warmer' : 'cooler'} inside</div>`], ts: since, href: '/chart/differential' }));
+    }
+
+    // Each room
+    for (const l of roomLabels) {
+      const s = sensors.find(x => x.label === l);
+      out.push(online(s)
+        ? card({ label: prettyRoom(l), color: roomColor(l), big: fmtF(s.temp_f),
+            lines: [s.humidity != null ? `<div class="hum">${s.humidity.toFixed(1)}% RH</div>` : '',
+                    todayRange(todayRows, r => r.label === l)], ts: tsOf(s) })
+        : card({ label: prettyRoom(l), big: 'Offline', offline: true, ts: 'Last reading ' + tsOf(s) }));
+    }
+
+    // Sun on the east probe
+    if (online(east) && online(outside)) {
+      const d = east.temp_f - outside.temp_f;
+      out.push(card({ label: 'Sun on east probe', color: COLOR.east, big: fmtSigned(d),
+        lines: [`<div class="mid">${east.temp_f.toFixed(1)}&deg;F vs ${outside.temp_f.toFixed(1)}&deg;F shade</div>`], ts: tsOf(east) }));
+    }
+
+    // Any other sensor (not a probe, not a room, not outside) still gets a card
+    for (const s of sensors) {
+      if (s.label === 'outside-shade' || isIndoor(s.label) || isProbe(s.label)) continue;
+      out.push(online(s)
+        ? card({ label: s.label, big: fmtF(s.temp_f), lines: [s.humidity != null ? `<div class="hum">${s.humidity.toFixed(1)}% RH</div>` : ''], ts: tsOf(s) })
+        : card({ label: s.label, big: 'Offline', offline: true, ts: 'Last reading ' + tsOf(s) }));
+    }
+  }
+
+  // Sun (filled in by tickSun) and pool water
+  out.push('<div id="sun-card"></div>');
+  if (pool.status === 'rejected') {
+    out.push(errCard('Pool water', pool.reason.message));
+  } else {
+    poolLabels = pool.value.map(r => r.label).sort();
+    for (const r of pool.value) {
+      const ago = Math.round((Date.now() - parseTs(r.ts)) / 86400000);
+      out.push(r.offline
+        ? card({ label: r.label + ' water', big: 'Offline', offline: true, href: '/water-chemistry',
+            ts: 'Last reading ' + (ago >= 1 ? ago + ' days ago' : new Date(parseTs(r.ts)).toLocaleTimeString()) })
+        : card({ label: r.label + ' water', color: POOL_COLOR, big: fmtF(r.temp_f), href: '/water-chemistry',
+            lines: r.ph != null ? [`<div class="mid">pH ${r.ph.toFixed(2)}</div>`] : [], ts: r.ts.slice(11, 16) }));
+    }
+  }
+  document.getElementById('current-cards').innerHTML = out.join('');
+  document.getElementById('current-asof').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  tickSun();
+}
+
+// Sun card: countdown to sunrise/sunset, current sunlight and recent cloudiness
+async function loadSun() {
+  try {
+    _sunData = await fetchJSON('/api/sun-times');
+    clearError('sunrise/sunset');
+  } catch (e) { _sunData = null; _sunExtra = `<div class="ts" style="color:#c0392b">&#9888; ${esc(e.message)}</div>`; showError('sunrise/sunset', e.message); }
+  const bits = [];
+  try {
+    const now = new Date();
+    const [st, inten, cloud] = await Promise.all([
+      fetchJSON('/api/solar/status'),
+      fetchJSON(`/api/solar/intensity?start=${new Date(now - 3600000).toISOString()}&end=${now.toISOString()}&bucket_minutes=60`),
+      fetchJSON('/api/solar/sun?days=7'),
+    ]);
+    if (st.configured && st.latest && st.latest.production_w != null && Date.now() - new Date(st.latest.ts) < OFFLINE_MS) {
+      const pct = inten.max_w ? Math.round(100 * st.latest.production_w / inten.max_w) : null;
+      bits.push(`<div class="mid">Sunlight ${(st.latest.production_w / 1000).toFixed(2)} kW${pct != null ? ` &middot; ${pct}% of peak` : ''}</div>`);
+    }
+    const done = (cloud.days || []).filter(d => d.cloudy_pct != null);
+    if (done.length) {
+      const d = done[done.length - 1];
+      const day = new Date(d.day + 'T12:00:00').toLocaleDateString([], { weekday: 'long' });
+      bits.push(`<div class="ts">${esc(day)}: ${d.cloudy_pct}% cloudy</div>`);
+    }
+    if (cloud.sun_error) bits.push(`<div class="ts" style="color:#c0392b">&#9888; ${esc(cloud.sun_error)}</div>`);
+    clearError('sunlight');
+  } catch (e) {
+    bits.push(`<div class="ts" style="color:#c0392b">&#9888; Sunlight: ${esc(e.message)}</div>`);
+    showError('sunlight', e.message);
+  }
+  _sunExtra = (_sunData ? '' : _sunExtra) + bits.join('');
+  tickSun();
+}
+function tickSun() {
+  const el = document.getElementById('sun-card');
+  if (!el) return;
+  if (!_sunData) { el.innerHTML = _sunExtra ? `<div class="card"><div class="label">Sun</div>${_sunExtra}</div>` : ''; return; }
+  const now = Date.now();
+  const evs = _sunData.flatMap(r => [{ type: 'sunrise', ts: +new Date(r.sunrise) }, { type: 'sunset', ts: +new Date(r.sunset) }]).sort((a, b) => a.ts - b.ts);
+  const prev = [...evs].reverse().find(e => e.ts <= now), next = evs.find(e => e.ts > now);
+  if (!prev || !next) return;
+  const day = prev.type === 'sunrise';
+  const mid = (prev.ts + next.ts) / 2;
+  const label = now < mid ? (day ? 'Since sunrise' : 'Since sunset') : (day ? 'Until sunset' : 'Until sunrise');
+  const s = Math.max(0, Math.floor((now < mid ? now - prev.ts : next.ts - now) / 1000));
+  const time = `${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  const at = new Date(next.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  el.innerHTML = `<div class="card"><div class="label"><span class="swatch" style="background:${COLOR.solar}"></span>${label}</div>
+    <div class="big" style="color:${day ? '#e07820' : '#5b7fa6'}">${time}</div>
+    <div class="ts">${day ? 'Sunset' : 'Sunrise'} at ${at}</div>${_sunExtra}</div>`;
+}
+
+const EV = { inside_outside_parity: ['Inside = outside', 'b-io'], sun_shade_parity: ['Sun = shade', 'b-sun'] };
+async function loadEvents() {
+  const el = document.getElementById('climate-events');
+  try {
+    const all = await fetchJSON('/api/events?limit=100');
+    const rows = all.filter(e => EV[e.event_type]).slice(0, 6);
+    el.innerHTML = rows.map(e => {
+      const [lbl, cls] = EV[e.event_type];
+      const detail = e.details || (e.value != null ? `Both at ${e.value.toFixed(1)}°F` : '');
+      return `<div class="ev-row"><span class="ev-badge ${cls}">${lbl}</span><span class="ev-detail">${esc(detail)}</span>
+        <span class="ev-time">${new Date(parseTs(e.ts)).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span></div>`;
+    }).join('') + (rows.length ? `<a href="/events" style="font-size:.8rem;color:#2e7dd4;text-decoration:none;margin-top:.2rem">All temperature events &rarr;</a>` : '');
+    clearError('climate events');
+  } catch (e) {
+    el.innerHTML = `<div class="ev-row" style="color:#c0392b;font-size:.85rem">&#9888; Couldn&rsquo;t load climate events: ${esc(e.message)}</div>`;
+    showError('climate events', e.message);
+  }
+}
+
+// ───────────────────────── CLIMATE TRENDS ─────────────────────────
+// Every chart in a group shares an x-range and a cursor: hovering any of them
+// draws the same instant on all of them, each with its own readout.
+const groups = { recent: [], year: [] };
+const hover = { group: null, x: null };
+const Y_AXIS_WIDTH = 58;   // fixed, so stacked charts' time axes line up exactly
+let shadeOn = true, solar = null;   // solar: {points:[{t,w}], max_w, bucket_ms}
+const SOLAR_ALPHA = 0.45;
+
+const hidden = new Set(JSON.parse(localStorage.getItem('climate-hidden') || '[]'));
+function toggleKey(key) {
+  hidden.has(key) ? hidden.delete(key) : hidden.add(key);
+  localStorage.setItem('climate-hidden', JSON.stringify([...hidden]));
+  for (const ch of [...groups.recent, ...groups.year]) {
+    ch.data.datasets.forEach(ds => { ds.hidden = hidden.has(ds.key); });
+    ch.update('none');
+  }
+}
+
+function nearest(ds, x, maxDist) {
+  const d = ds.data;
+  let lo = 0, hi = d.length - 1;
+  if (hi < 0) return null;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (d[m].x < x) lo = m + 1; else hi = m; }
+  let best = null;
+  for (const i of [lo - 1, lo]) {
+    const p = d[i];
+    if (!p || p.y == null) continue;
+    if (!best || Math.abs(p.x - x) < Math.abs(best.x - x)) best = p;
+  }
+  return best && Math.abs(best.x - x) <= maxDist ? best : null;
+}
+
+const solarBands = {
+  id: 'solarBands',
+  beforeDatasetsDraw(chart) {
+    if (!chart.$shade || !shadeOn || !solar || !solar.max_w) return;
+    const { ctx, chartArea: a, scales: { x } } = chart, pts = solar.points;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(a.left, a.top, a.right - a.left, a.bottom - a.top); ctx.clip();
+    for (let i = 0; i < pts.length; i++) {
+      if (!(pts[i].w > 0)) continue;
+      const next = pts[i + 1] && pts[i + 1].t - pts[i].t <= Math.max(2 * solar.bucket_ms, 20 * 60000) ? pts[i + 1].t : pts[i].t + solar.bucket_ms;
+      const x0 = Math.round(x.getPixelForValue(pts[i].t)), x1 = Math.round(x.getPixelForValue(next));
+      if (x1 < a.left || x0 > a.right || x1 <= x0) continue;
+      ctx.fillStyle = `rgba(242,166,0,${(SOLAR_ALPHA * Math.min(1, pts[i].w / solar.max_w)).toFixed(3)})`;
+      ctx.fillRect(x0, a.top, x1 - x0, a.bottom - a.top);
+    }
+    ctx.restore();
+  },
+};
+const crosshair = {
+  id: 'crosshair',
+  afterDatasetsDraw(chart) {
+    if (hover.group !== chart.$group || hover.x == null) return;
+    const { ctx, chartArea: a, scales: { x } } = chart;
+    const px = x.getPixelForValue(hover.x);
+    if (px < a.left || px > a.right) return;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(26,37,53,.45)'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(px, a.top); ctx.lineTo(px, a.bottom); ctx.stroke();
+    ctx.setLineDash([]);
+    for (const it of chart.$items || []) {
+      if (it.bar) continue;
+      ctx.beginPath(); ctx.arc(x.getPixelForValue(it.p.x), chart.scales.y.getPixelForValue(it.p.y), 3.5, 0, 2 * Math.PI);
+      ctx.fillStyle = it.color; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
+  },
+};
+
+function makeChart(id, group, { type = 'line', yFmt, yMin, legend = true, shade = false, unit, tipFmt, timeFmt, maxDist }) {
+  const canvas = document.getElementById(id);
+  const tt = document.createElement('div'); tt.className = 'tt'; canvas.parentNode.appendChild(tt);
+  const ch = new Chart(canvas, {
+    type, data: { datasets: [] }, plugins: [solarBands, crosshair],
+    options: {
+      animation: false, parsing: false, normalized: true, maintainAspectRatio: false, responsive: true,
+      events: ['click'],   // hover is handled by the shared cursor below; clicks are for the legend
+      plugins: {
+        tooltip: { enabled: false },
+        legend: {
+          display: legend, align: 'start',
+          labels: { color: '#4a6080', boxWidth: 12, boxHeight: 12, font: { size: 12 },
+                    filter: (item, data) => !data.datasets[item.datasetIndex].legendHide },
+          onClick: (e, item, lg) => toggleKey(lg.chart.data.datasets[item.datasetIndex].key),
+        },
+      },
+      scales: {
+        x: { type: 'time', ticks: { color: '#7a90a8', maxTicksLimit: 14, maxRotation: 0 }, grid: { color: '#eef2f6' },
+             offset: false },   // bars too, so every chart's time axis lines up
+        y: { ticks: { color: '#7a90a8', callback: yFmt }, grid: { color: '#eef2f6' }, min: yMin,
+             afterFit: s => { s.width = Y_AXIS_WIDTH; } },
+      },
+    },
+  });
+  Object.assign(ch, { $group: group, $shade: shade, $tt: tt, $unit: unit, $tipFmt: tipFmt, $timeFmt: timeFmt, $maxDist: maxDist, $err: document.getElementById('e' + id.slice(1)) });
+  groups[group].push(ch);
+  let raf = 0;
+  const move = e => {
+    const a = ch.chartArea, r = canvas.getBoundingClientRect();
+    const px = e.clientX - r.left;
+    if (!a || px < a.left || px > a.right) return leave();
+    hover.group = group; hover.x = ch.scales.x.getValueForPixel(px);
+    if (!raf) raf = requestAnimationFrame(() => { raf = 0; syncHover(); });
+  };
+  const leave = () => { if (hover.group === group) { hover.x = null; syncHover(group); } };
+  canvas.addEventListener('pointermove', move);
+  canvas.addEventListener('pointerdown', move);
+  canvas.addEventListener('pointerleave', leave);
+  return ch;
+}
+
+function syncHover(onlyGroup) {
+  for (const [g, charts] of Object.entries(groups)) {
+    if (onlyGroup && g !== onlyGroup) continue;
+    for (const ch of charts) {
+      const active = hover.group === g && hover.x != null;
+      ch.$items = [];
+      if (active) {
+        const maxDist = typeof ch.$maxDist === 'function' ? ch.$maxDist() : ch.$maxDist;
+        ch.data.datasets.forEach(ds => {
+          if (ds.hidden || ds.noTip) return;
+          const p = nearest(ds, hover.x, maxDist);
+          if (p && !(p.parity && ds.noTipParity)) ch.$items.push({ p, ds, color: ds.tipColor || ds.borderColor, bar: ch.config.type === 'bar' });
+        });
+      }
+      ch.draw();
+      const tt = ch.$tt;
+      const sp = ch.$shade && shadeOn && solar && active ? solarAt(hover.x) : null;
+      if (!active || (!ch.$items.length && !sp)) { tt.style.display = 'none'; continue; }
+      let html = `<div class="t">${esc(ch.$timeFmt(hover.x))}</div>`;
+      for (const it of ch.$items) html += `<div class="r"><span class="sw" style="background:${it.color}"></span>${ch.$tipFmt(it)}</div>`;
+      if (sp) html += `<div class="r"><span class="sw" style="background:${COLOR.solar}"></span>Sun ${(sp.w / 1000).toFixed(2)} kW (${Math.round(100 * sp.w / solar.max_w)}%)</div>`;
+      tt.innerHTML = html; tt.style.display = 'block';
+      const px = ch.scales.x.getPixelForValue(hover.x), w = ch.canvas.parentNode.offsetWidth, tw = tt.offsetWidth;
+      tt.style.left = (px + tw + 16 > w ? px - tw - 10 : px + 12) + 'px';
+      tt.style.top = (ch.chartArea.top + 2) + 'px';
+    }
+  }
+}
+function solarAt(t) {
+  if (!solar) return null;
+  let best = null;
+  for (const p of solar.points) {
+    if (p.t > t) break;
+    if (t - p.t < Math.max(solar.bucket_ms, 15 * 60000)) best = p;
+  }
+  return best;
+}
+
+// ── series building ──
+// Break a line where readings stop instead of drawing straight across the gap.
+function gapify(pts, gapMs) {
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (i && pts[i].x - pts[i - 1].x > gapMs) out.push({ x: (pts[i].x + pts[i - 1].x) / 2, y: null });
+    out.push(pts[i]);
+  }
+  return out;
+}
+function seriesFor(rows, label, key) {
+  return rows.filter(r => r.label === label && r[key] != null).map(r => ({ x: parseTs(r.ts), y: r[key] })).sort((a, b) => a.x - b.x);
+}
+function averageOf(rows, pick, key) {
+  const by = {};
+  for (const r of rows) if (pick(r.label) && r[key] != null) (by[r.ts] ??= []).push(r[key]);
+  return Object.entries(by).map(([ts, v]) => ({ x: parseTs(ts), y: v.reduce((a, b) => a + b, 0) / v.length })).sort((a, b) => a.x - b.x);
+}
+function difference(a, b) {   // a − b at matching timestamps
+  const bm = new Map(b.map(p => [p.x, p.y]));
+  return a.filter(p => bm.has(p.x)).map(p => ({ x: p.x, y: p.y - bm.get(p.x) }));
+}
+// Split a signed series into a positive and a negative line that meet at y=0,
+// with the crossing interpolated between the two buckets either side of it.
+function splitSigned(pts) {
+  const pos = [], neg = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[i - 1];
+    if (q && q.y != null && p.y != null && ((q.y > 0 && p.y < 0) || (q.y < 0 && p.y > 0))) {
+      const x = q.x + (p.x - q.x) * q.y / (q.y - p.y);
+      pos.push({ x, y: 0, parity: true }); neg.push({ x, y: 0, parity: true });
+    }
+    if (p.y == null) { pos.push(p); neg.push(p); continue; }
+    pos.push({ x: p.x, y: p.y >= 0 ? p.y : null });
+    neg.push({ x: p.x, y: p.y < 0 ? p.y : null });
+  }
+  return { pos, neg };
+}
+const line = (key, label, data, color, extra = {}) => ({ key, label, data, borderColor: color, backgroundColor: color,
+  borderWidth: 2, pointRadius: 0, tension: 0, spanGaps: false, hidden: hidden.has(key), ...extra });
+
+// ── state ──
+const BUCKETS = {
+  low:    { 0.125: 10, 1: 30, 3: 60, 7: 120, 30: 360 },
+  medium: { 0.125: 3,  1: 10, 3: 20, 7: 30,  30: 60 },
+  max:    { 0.125: 1,  1: 2,  3: 5,  7: 10,  30: 20 },
+};
+const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const isLocal = /^192\.168\./.test(location.hostname) || /\.local$/.test(location.hostname);
+let resolution = isLocal ? 'max' : isMobile ? 'low' : 'medium';
+document.getElementById('res').value = resolution;
+let rangeDays = 1, endMs = null;   // endMs null = live, ending now
+const bucketMin = () => BUCKETS[resolution][rangeDays] || 60;
+const windowEnd = () => endMs ?? Date.now();
+
+function setRange(days) { rangeDays = days; endMs = null; document.getElementById('day-pick').value = ''; loadTrends(); }
+function shiftWindow(dir) {
+  const end = windowEnd() + dir * rangeDays * 86400000;
+  endMs = end >= Date.now() - 60000 ? null : end;
+  document.getElementById('day-pick').value = '';
+  loadTrends();
+}
+function pickDay(v) {
+  if (!v) return setRange(1);
+  const [y, m, d] = v.split('-').map(Number);
+  rangeDays = 1; endMs = new Date(y, m - 1, d + 1).getTime();
+  if (endMs > Date.now()) endMs = null;
+  loadTrends();
+}
+function toggleShade() {
+  shadeOn = !shadeOn;
+  document.getElementById('btn-shade').classList.toggle('on', shadeOn);
+  loadTrends();
+}
+
+const fmtWhen = rangeDays => t => new Date(t).toLocaleString([], rangeDays >= 3
+  ? { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+  : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const maxDistRecent = () => Math.max(1.5 * bucketMin() * 60000, 5 * 60000);
+const tipDeg = it => `${esc(it.ds.tipLabel ?? it.ds.label)}: ${it.p.y.toFixed(1)}°F`;
+const tipSigned = it => it.p.parity ? '<b>Parity</b> (equal)' : `${esc(it.ds.label)} ${Math.abs(it.p.y).toFixed(1)}°F`;
+
+const cTemp = makeChart('c-temp', 'recent', { yFmt: v => (+v).toFixed(0) + '°', shade: true, tipFmt: tipDeg, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
+const cHum  = makeChart('c-hum',  'recent', { yFmt: v => v + '%', shade: true, tipFmt: it => `${esc(it.ds.label)}: ${it.p.y.toFixed(1)}%`, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
+const cIO   = makeChart('c-io',   'recent', { yFmt: v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°', shade: true, tipFmt: tipSigned, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
+const cEast = makeChart('c-east', 'recent', { yFmt: v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°', shade: true, tipFmt: tipSigned, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
+const cSun  = makeChart('c-sun',  'recent', { yFmt: v => (+v).toFixed(1) + ' kW', yMin: 0, legend: false,
+  tipFmt: it => `Sunlight ${it.p.y.toFixed(2)} kW` + (solar && solar.max_w ? ` (${Math.round(100 * it.p.y * 1000 / solar.max_w)}% of peak)` : ''),
+  timeFmt: t => fmtWhen(rangeDays)(t), maxDist: () => Math.max(1.5 * Math.max(bucketMin(), 5) * 60000, 15 * 60000) });
+const dayFmt = t => new Date(t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+const cDaily = makeChart('c-daily', 'year', { yFmt: v => (+v).toFixed(0) + '°', tipFmt: tipDeg, timeFmt: dayFmt, maxDist: 12 * 3600000 });
+const cCloud = makeChart('c-cloud', 'year', { type: 'bar', yFmt: v => v + '%', yMin: 0, legend: false,
+  tipFmt: it => `${it.p.y}% cloudy` + (it.p.kwh != null ? ` · ${it.p.kwh} kWh` : ''), timeFmt: dayFmt, maxDist: 12 * 3600000 });
+cCloud.options.scales.y.max = 100;
+
+function setChartError(ch, msg) { if (ch.$err) ch.$err.textContent = msg ? '⚠ ' + msg : ''; }
+
+let trendsSeq = 0;
+async function loadTrends() {
+  const seq = ++trendsSeq;
+  const xMax = windowEnd(), xMin = xMax - rangeDays * 86400000;
+  const bucket = bucketMin();
+  document.querySelectorAll('#range-btns button[data-days]').forEach(b => b.classList.toggle('active', +b.dataset.days === rangeDays));
+  document.getElementById('btn-next').disabled = endMs == null;
+  const f = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  document.getElementById('window-label').textContent = endMs == null ? `Last ${rangeDays < 1 ? rangeDays * 24 + ' hours' : rangeDays === 1 ? '24 hours' : rangeDays + ' days'} (live)` : `${f(xMin)} – ${f(xMax)}`;
+
+  const iso = t => new Date(t).toISOString();
+  const [hist, sol] = await Promise.allSettled([
+    fetchJSON(`/api/history?start=${iso(xMin)}&end=${iso(xMax)}&bucket_minutes=${bucket}&sensors=all`),
+    fetchJSON(`/api/solar/intensity?start=${iso(xMin)}&end=${iso(xMax)}&bucket_minutes=${Math.max(bucket, 5)}`),
+  ]);
+  if (seq !== trendsSeq) return;   // a newer request superseded this one
+
+  // Sunlight (also the shading behind the other charts)
+  if (sol.status === 'fulfilled') {
+    const d = sol.value;
+    solar = { points: d.points.map(p => ({ t: parseTs(p.ts), w: p.w })), max_w: d.max_w, bucket_ms: d.bucket_minutes * 60000 };
+    const pts = gapify(solar.points.map(p => ({ x: p.t, y: p.w / 1000 })), Math.max(3 * solar.bucket_ms, 30 * 60000));
+    cSun.data.datasets = [line('sunlight', 'Sunlight', pts, COLOR.solar, { fill: 'origin', backgroundColor: 'rgba(242,166,0,.25)', borderWidth: 1.5 })];
+    document.getElementById('n-sun').textContent = solar.points.length ? '' : 'No solar readings in this window (recording began Nov 30, 2026).';
+    setChartError(cSun, ''); clearError('sunlight history');
+  } else {
+    solar = null; cSun.data.datasets = [];
+    setChartError(cSun, 'Couldn’t load solar data: ' + sol.reason.message); showError('sunlight history', sol.reason.message);
+  }
+  const key = document.getElementById('solar-key');
+  key.style.display = shadeOn && solar && solar.max_w ? 'flex' : 'none';
+  document.getElementById('solar-key-max').textContent = solar && solar.max_w ? (solar.max_w / 1000).toFixed(1) + ' kW peak' : '';
+
+  const sensorCharts = [cTemp, cHum, cIO, cEast];
+  if (hist.status === 'rejected') {
+    for (const ch of sensorCharts) { ch.data.datasets = []; setChartError(ch, 'Couldn’t load readings: ' + hist.reason.message); }
+    showError('sensor history', hist.reason.message);
+  } else {
+    clearError('sensor history');
+    sensorCharts.forEach(ch => setChartError(ch, ''));
+    const rows = hist.value;
+    const labels = [...new Set(rows.map(r => r.label).filter(Boolean))];
+    if (!roomLabels.length) roomLabels = labels.filter(isIndoor).sort();
+    const rooms = [...new Set([...roomLabels, ...labels.filter(isIndoor)])].sort();
+    const pools = labels.filter(l => poolLabels.includes(l));
+    const gap = Math.max(3 * bucket * 60000, 15 * 60000);
+    const G = pts => gapify(pts, gap);
+
+    const outT = seriesFor(rows, 'outside-shade', 'temp_f');
+    const inT = averageOf(rows, isIndoor, 'temp_f');
+    const eastT = seriesFor(rows, 'outside-shade-east', 'temp_f');
+    cTemp.data.datasets = [
+      line('outside', 'Outside (shade)', G(outT), COLOR.outside),
+      line('indoor', 'Indoor average', G(inT), COLOR.indoor, { borderWidth: 2.5 }),
+      ...rooms.map(l => line(l, prettyRoom(l), G(seriesFor(rows, l, 'temp_f')), roomColor(l), { borderWidth: 1.5 })),
+      ...pools.map(l => line('pool:' + l, l + ' water', G(seriesFor(rows, l, 'temp_f')), POOL_COLOR, { borderWidth: 1.5 })),
+    ];
+    cHum.data.datasets = [
+      line('outside', 'Outside (shade)', G(seriesFor(rows, 'outside-shade', 'humidity')), COLOR.outside),
+      line('indoor', 'Indoor average', G(averageOf(rows, isIndoor, 'humidity')), COLOR.indoor, { borderWidth: 2.5 }),
+      ...rooms.map(l => line(l, prettyRoom(l), G(seriesFor(rows, l, 'humidity')), roomColor(l), { borderWidth: 1.5 })),
+    ];
+    const io = splitSigned(G(difference(inT, outT)));
+    cIO.data.datasets = [
+      line('io-warm', 'Warmer inside', io.pos, COLOR.warmer, { fill: 'origin', backgroundColor: 'rgba(231,76,60,.10)' }),
+      line('io-cool', 'Cooler inside', io.neg, COLOR.cooler, { fill: 'origin', backgroundColor: 'rgba(41,128,185,.10)' }),
+    ];
+    const es = splitSigned(G(difference(eastT, outT)));
+    cEast.data.datasets = [
+      line('east-warm', 'Warmer in sun', es.pos, COLOR.warmer, { fill: 'origin', backgroundColor: 'rgba(231,76,60,.10)' }),
+      line('east-cool', 'Cooler in sun', es.neg, COLOR.cooler, { fill: 'origin', backgroundColor: 'rgba(41,128,185,.10)' }),
+    ];
+    // a parity point appears in both halves; only report it once
+    [cIO, cEast].forEach(ch => { ch.data.datasets[1].noTipParity = true; });
+    if (!outT.length) setChartError(cTemp, 'No outside (shade) readings in this window.');
+  }
+  const unit = rangeDays < 0.5 ? 'minute' : rangeDays <= 1 ? 'hour' : 'day';
+  for (const ch of groups.recent) {
+    ch.options.scales.x.min = xMin; ch.options.scales.x.max = xMax;
+    ch.options.scales.x.time.unit = unit;
+    ch.update('none');
+  }
+  syncHover('recent');
+}
+
+async function loadYear() {
+  const [tr, cl] = await Promise.allSettled([fetchJSON('/api/trends'), fetchJSON('/api/solar/sun?days=365')]);
+  const day = s => parseTs(s + ' 12:00:00');
+  let xMin = Date.now() - 365 * 86400000;
+  if (tr.status === 'fulfilled') {
+    const rows = tr.value;
+    const out = rows.filter(r => r.label === 'outside-shade' && r.max_f != null && r.min_f != null).map(r => ({ x: day(r.date), hi: r.max_f, lo: r.min_f })).sort((a, b) => a.x - b.x);
+    const byDay = {};
+    rows.filter(r => isIndoor(r.label) && r.max_f != null && r.min_f != null).forEach(r => { const d = (byDay[r.date] ??= { hi: -Infinity, lo: Infinity, n: 0 }); d.hi = Math.max(d.hi, r.max_f); d.lo = Math.min(d.lo, r.min_f); });
+    const ind = Object.entries(byDay).map(([d, v]) => ({ x: day(d), hi: v.hi, lo: v.lo })).sort((a, b) => a.x - b.x);
+    const G = pts => gapify(pts, 2.5 * 86400000);
+    cDaily.data.datasets = [
+      line('outside', 'Outside high', G(out.map(p => ({ x: p.x, y: p.hi }))), COLOR.outside, { borderWidth: 1.5 }),
+      line('outside', 'Outside low', G(out.map(p => ({ x: p.x, y: p.lo }))), COLOR.outside, { borderWidth: 1.5, borderDash: [4, 3], fill: '-1', backgroundColor: 'rgba(46,125,212,.12)', legendHide: true }),
+      line('indoor', 'Indoor high', G(ind.map(p => ({ x: p.x, y: p.hi }))), COLOR.indoor, { borderWidth: 1.5 }),
+      line('indoor', 'Indoor low', G(ind.map(p => ({ x: p.x, y: p.lo }))), COLOR.indoor, { borderWidth: 1.5, borderDash: [4, 3], fill: '-1', backgroundColor: 'rgba(42,157,110,.14)', legendHide: true }),
+    ];
+    // One legend entry per band; the readout names high and low separately
+    Object.assign(cDaily.data.datasets[0], { label: 'Outside (shade) high / low', tipLabel: 'Outside high' });
+    Object.assign(cDaily.data.datasets[2], { label: 'Indoor high / low', tipLabel: 'Indoor high' });
+    if (out.length || ind.length) xMin = Math.min(...[out[0], ind[0]].filter(Boolean).map(p => p.x)) - 86400000;
+    setChartError(cDaily, ''); clearError('daily highs and lows');
+  } else {
+    cDaily.data.datasets = [];
+    setChartError(cDaily, 'Couldn’t load daily highs and lows: ' + tr.reason.message); showError('daily highs and lows', tr.reason.message);
+  }
+  if (cl.status === 'fulfilled') {
+    const days = (cl.value.days || []).filter(d => d.cloudy_pct != null);
+    cCloud.data.datasets = [{ key: 'cloud', label: 'Cloudiness', data: days.map(d => ({ x: day(d.day), y: d.cloudy_pct, kwh: d.kwh })),
+      backgroundColor: COLOR.cloud, borderColor: COLOR.cloud, borderRadius: { topLeft: 3, topRight: 3 }, borderSkipped: 'bottom',
+      barPercentage: .85, categoryPercentage: 1, maxBarThickness: 14, hidden: hidden.has('cloud') }];
+    document.getElementById('n-cloud').textContent = (days.length ? '' : 'No finished days with solar readings yet. ')
+      + 'Estimated from each day’s solar energy compared with the clearest day near it; solar recording began Nov 30, 2026.';
+    setChartError(cCloud, cl.value.sun_error || ''); clearError('cloudiness');
+  } else {
+    cCloud.data.datasets = [];
+    setChartError(cCloud, 'Couldn’t load cloudiness: ' + cl.reason.message); showError('cloudiness', cl.reason.message);
+  }
+  const xMax = Date.now() + 86400000;
+  for (const ch of groups.year) {
+    ch.options.scales.x.min = xMin; ch.options.scales.x.max = xMax; ch.options.scales.x.time.unit = 'month';
+    ch.update('none');
+  }
+}
+
+// ───────────────────────── start ─────────────────────────
+loadCurrent().then(() => loadTrends());
+loadSun();
+loadEvents();
+loadYear();
+setInterval(loadCurrent, 30000);
+setInterval(tickSun, 1000);
+setInterval(loadSun, 5 * 60000);
+setInterval(loadEvents, 60000);
+setInterval(() => { if (endMs == null) loadTrends(); }, 60000);
+setInterval(loadYear, 60 * 60000);
+</script>
+</body>
+</html>
