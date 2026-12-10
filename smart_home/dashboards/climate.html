@@ -64,6 +64,10 @@
     .tt .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; flex-shrink: 0; }
     .solar-key { display: none; align-items: center; gap: .5rem; font-size: .75rem; color: #4a6080; }
     .solar-key .ramp { display: inline-block; width: 7rem; height: .65rem; border-radius: 3px; border: 1px solid #e3eaf1; background: linear-gradient(to right, rgba(242,166,0,0), rgba(242,166,0,.45)); }
+    .seg { display: inline-flex; border: 1px solid #d0dce8; border-radius: 6px; overflow: hidden; text-transform: none; letter-spacing: 0; }
+    .seg button { background: #fff; color: #4a6080; border: 0; padding: .15rem .6rem; font-size: .75rem; font-weight: 500; cursor: pointer; font-family: inherit; }
+    .seg button + button { border-left: 1px solid #d0dce8; }
+    .seg button.on { background: #e07820; color: #fff; }
     .subhead { font-size: .75rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; margin: 1.6rem 0 .6rem; }
     .more-links { display: flex; gap: .6rem; flex-wrap: wrap; }
     .more-links a { background: #fff; border-radius: 10px; padding: .6rem 1.1rem; text-decoration: none; color: #1a2535; font-size: .85rem; font-weight: 600; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
@@ -126,6 +130,12 @@
     </div>
     <div class="subhead">Day by day &middot; past year</div>
     <div class="chart-grid">
+    <div class="chart-wrap"><h3>Typical day by month (&deg;F)
+        <span class="seg" id="tod-seg"><button data-v="outside" class="on">Outside</button><button data-v="indoor">Indoor</button></span>
+        <a href="/chart/typical-day">Typical Day &rarr;</a></h3>
+      <div class="plot"><canvas id="c-tod"></canvas></div>
+      <div class="note">Each month&rsquo;s average day, time of day by time of day. Solid: January&ndash;July, dashed: August&ndash;December. Black: today.</div>
+      <div class="chart-err" id="e-tod"></div></div>
     <div class="chart-wrap"><h3>Daily highs and lows (&deg;F)<a href="/trends">Trends &rarr;</a></h3>
       <div class="plot"><canvas id="c-daily"></canvas></div><div class="chart-err" id="e-daily"></div></div>
     <div class="chart-wrap"><h3>Cloudiness (%)<a href="/solar">Solar &rarr;</a></h3>
@@ -220,6 +230,7 @@ async function loadCurrent() {
     const now = Date.now();
     const sensors = cur.value.filter(s => s.source === 'reading' && s.label);
     const todayRows = today.status === 'fulfilled' ? today.value : [];
+    todayRowsForTod = todayRows;
     if (today.status === 'rejected') showError('today’s highs and lows', today.reason.message);
     else clearError('today’s highs and lows');
     roomLabels = sensors.map(s => s.label).filter(isIndoor).sort();
@@ -262,6 +273,9 @@ async function loadCurrent() {
       out.push(card({ label: 'Inside vs outside', big: fmtSigned(d), bigColor: d >= 0 ? COLOR.warmer : COLOR.cooler,
         lines: [`<div class="mid">${d >= 0 ? 'warmer' : 'cooler'} inside</div>`], ts: since, href: '/chart/differential' }));
     }
+
+    // Today so far vs this month's typical day
+    out.push(todayVsTypicalCard(todayRows));
 
     // Each room
     for (const l of roomLabels) {
@@ -307,6 +321,69 @@ async function loadCurrent() {
   document.getElementById('current-cards').innerHTML = out.join('');
   document.getElementById('current-asof').textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   tickSun();
+}
+
+// ── Typical day per month (shared by the card above and the chart below) ──
+const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+const TYPICAL_BUCKET = 10;   // minutes
+const typical = {};          // month (1-12) → { outside: Map(minuteOfDay → °F), indoor: Map, rows } ; absent = not loaded
+let typicalError = null;
+const minuteOfDay = ts => { const d = new Date(parseTs(ts)); return d.getHours() * 60 + d.getMinutes(); };
+async function loadTypical() {
+  const res = await Promise.allSettled(MONTHS.map((_, i) =>
+    fetchJSON(`/api/history/typical-day?range_type=month&month=${i + 1}&bucket_minutes=${TYPICAL_BUCKET}`)));
+  typicalError = null;
+  res.forEach((r, i) => {
+    if (r.status === 'rejected') { typicalError = r.reason.message; return; }
+    const outside = new Map(), byMin = {};
+    for (const row of r.value) {
+      if (row.temp_f == null) continue;
+      const m = minuteOfDay(row.ts);
+      if (row.label === 'outside-shade') outside.set(m, row.temp_f);
+      else if (isIndoor(row.label)) (byMin[m] ??= []).push(row.temp_f);
+    }
+    const indoor = new Map(Object.entries(byMin).map(([m, v]) => [+m, v.reduce((a, b) => a + b, 0) / v.length]));
+    typical[i + 1] = { outside, indoor };
+  });
+  if (typicalError) showError('typical days', typicalError); else clearError('typical days');
+}
+// Today's readings against this month's typical day, minute-of-day bucket by bucket
+function compareToTypical(todayRows, which) {
+  const t = typical[new Date().getMonth() + 1];
+  if (!t || !t[which].size) return null;
+  const by = {};
+  for (const r of todayRows) {
+    if (r.temp_f == null) continue;
+    if (which === 'outside' ? r.label !== 'outside-shade' : !isIndoor(r.label)) continue;
+    const m = Math.floor(minuteOfDay(r.ts) / TYPICAL_BUCKET) * TYPICAL_BUCKET;
+    (by[m] ??= []).push(r.temp_f);
+  }
+  const pairs = Object.entries(by).map(([m, v]) => ({ m: +m, today: v.reduce((a, b) => a + b, 0) / v.length, typ: t[which].get(+m) }))
+    .filter(p => p.typ != null).sort((a, b) => a.m - b.m);
+  if (!pairs.length) return null;
+  const last = pairs[pairs.length - 1];
+  return {
+    diff: pairs.reduce((a, p) => a + p.today - p.typ, 0) / pairs.length,
+    now: last.today, nowTyp: last.typ, nowMin: last.m,
+    hi: Math.max(...pairs.map(p => p.today)), hiTyp: Math.max(...pairs.map(p => p.typ)),
+    lo: Math.min(...pairs.map(p => p.today)), loTyp: Math.min(...pairs.map(p => p.typ)),
+  };
+}
+function todayVsTypicalCard(todayRows) {
+  const month = MONTHS[new Date().getMonth()];
+  const label = `Today vs typical ${month}`;
+  if (typicalError && !typical[new Date().getMonth() + 1]) return errCard(label, typicalError);
+  const o = compareToTypical(todayRows, 'outside'), i = compareToTypical(todayRows, 'indoor');
+  if (!o && !i) return card({ label, big: '&mdash;', lines: [`<div class="mid">${typical[new Date().getMonth() + 1] ? 'No readings today yet' : 'Loading typical day&hellip;'}</div>`] });
+  const main = o || i;
+  const hm = m => new Date(2000, 0, 1, 0, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const word = d => Math.abs(d) < 0.5 ? 'about typical' : d > 0 ? 'warmer than typical' : 'cooler than typical';
+  const lines = [`<div class="mid">${o ? 'Outside' : 'Inside'} ${word(main.diff)} so far</div>`];
+  if (o) lines.push(`<div class="ts">Outside now ${o.now.toFixed(1)}&deg; vs typical ${o.nowTyp.toFixed(1)}&deg; at ${hm(o.nowMin)}<br>
+    Low so far ${o.lo.toFixed(1)}&deg; vs typical ${o.loTyp.toFixed(1)}&deg; &middot; high ${o.hi.toFixed(1)}&deg; vs ${o.hiTyp.toFixed(1)}&deg;</div>`);
+  if (o && i) lines.push(`<div class="ts">Inside ${fmtSigned(i.diff)} vs typical (${word(i.diff)})</div>`);
+  return card({ label, big: fmtSigned(main.diff), bigColor: Math.abs(main.diff) < 0.5 ? '#4a6080' : main.diff > 0 ? COLOR.warmer : COLOR.cooler,
+    lines, href: '/chart/typical-day' });
 }
 
 // Sun card: countdown to sunrise/sunset, current sunlight and recent cloudiness
@@ -383,7 +460,7 @@ async function loadEvents() {
 // ───────────────────────── CLIMATE TRENDS ─────────────────────────
 // Every chart in a group shares an x-range and a cursor: hovering any of them
 // draws the same instant on all of them, each with its own readout.
-const groups = { recent: [], year: [] };
+const groups = { recent: [], year: [], tod: [] };
 const hover = { group: null, x: null };
 const Y_AXIS_WIDTH = 58;   // fixed, so stacked charts' time axes line up exactly
 let shadeOn = true, solar = null;   // solar: {points:[{t,w}], max_w, bucket_ms}
@@ -393,7 +470,7 @@ const hidden = new Set(JSON.parse(localStorage.getItem('climate-hidden') || '[]'
 function toggleKey(key) {
   hidden.has(key) ? hidden.delete(key) : hidden.add(key);
   localStorage.setItem('climate-hidden', JSON.stringify([...hidden]));
-  for (const ch of [...groups.recent, ...groups.year]) {
+  for (const ch of Object.values(groups).flat()) {
     ch.data.datasets.forEach(ds => { ds.hidden = hidden.has(ds.key); });
     ch.update('none');
   }
@@ -626,6 +703,49 @@ const cCloud = makeChart('c-cloud', 'year', { type: 'bar', yFmt: v => v + '%', y
   tipFmt: it => `${it.p.y}% cloudy` + (it.p.kwh != null ? ` · ${it.p.kwh} kWh` : ''), timeFmt: dayFmt, maxDist: 12 * 3600000 });
 cCloud.options.scales.y.max = 100;
 
+// Months coloured around the year: winter blues → spring greens → summer
+// oranges/reds, alternating dark and light so neighbouring months stand apart
+// (palette checked for colour-blind separation). August on mirrors its
+// counterpart (Jun↔Aug, May↔Sep…) and is dashed, so the two halves stay apart.
+const MONTH_HUES = ['#24508f', '#58a2e8', '#00806a', '#8fc04c', '#7d5a00', '#f29544', '#b01f2a'];
+const MONTH_COLOR = [...MONTH_HUES, ...MONTH_HUES.slice(1, 6).reverse()];
+let todSeries = 'outside';
+const todFmt = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const cTod = makeChart('c-tod', 'tod', { yFmt: v => (+v).toFixed(0) + '°', tipFmt: tipDeg, timeFmt: todFmt, maxDist: TYPICAL_BUCKET * 60000 });
+cTod.options.plugins.legend.labels.boxHeight = 2;
+document.getElementById('tod-seg').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  todSeries = b.dataset.v;
+  document.querySelectorAll('#tod-seg button').forEach(x => x.classList.toggle('on', x === b));
+  drawTypical();
+});
+let todayRowsForTod = [];
+function drawTypical() {
+  const base = new Date(2000, 0, 1).getTime(), cur = new Date().getMonth() + 1;
+  const ds = [];
+  for (let m = 1; m <= 12; m++) {
+    const t = typical[m];
+    if (!t || !t[todSeries].size) continue;
+    const pts = [...t[todSeries]].sort((a, b) => a[0] - b[0]).map(([min, y]) => ({ x: base + min * 60000, y }));
+    ds.push(line('m' + m, MONTHS[m - 1].slice(0, 3), gapify(pts, 3 * TYPICAL_BUCKET * 60000), MONTH_COLOR[m - 1],
+      { borderWidth: m === cur ? 3 : 1.5, borderDash: m >= 8 ? [5, 3] : [], tipLabel: MONTHS[m - 1] + (m === cur ? ' (typical)' : '') }));
+  }
+  // Today so far, on the same clock
+  const by = {};
+  for (const r of todayRowsForTod) {
+    if (r.temp_f == null || (todSeries === 'outside' ? r.label !== 'outside-shade' : !isIndoor(r.label))) continue;
+    (by[minuteOfDay(r.ts)] ??= []).push(r.temp_f);
+  }
+  const today = Object.entries(by).map(([m, v]) => ({ x: base + +m * 60000, y: v.reduce((a, b) => a + b, 0) / v.length })).sort((a, b) => a.x - b.x);
+  if (today.length) ds.push(line('today', 'Today', gapify(today, 30 * 60000), '#1a2535', { borderWidth: 2.5 }));
+  cTod.data.datasets = ds;
+  setChartError(cTod, typicalError ? 'Some months couldn’t be loaded: ' + typicalError : ds.length ? '' : 'No typical-day data yet.');
+  Object.assign(cTod.options.scales.x, { min: base, max: base + 86400000 });
+  cTod.options.scales.x.time.unit = 'hour';
+  cTod.options.scales.x.ticks.maxTicksLimit = 9;
+  cTod.update('none');
+}
+
 function setChartError(ch, msg) { if (ch.$err) ch.$err.textContent = msg ? '⚠ ' + msg : ''; }
 
 let trendsSeq = 0;
@@ -760,10 +880,13 @@ async function loadYear() {
 
 // ───────────────────────── start ─────────────────────────
 loadCurrent().then(() => loadTrends());
+const refreshTypical = () => loadTypical().then(() => { drawTypical(); loadCurrent(); });
+refreshTypical();
+setInterval(refreshTypical, 60 * 60000);
 loadSun();
 loadEvents();
 loadYear();
-setInterval(loadCurrent, 30000);
+setInterval(() => loadCurrent().then(drawTypical), 30000);
 setInterval(tickSun, 1000);
 setInterval(loadSun, 5 * 60000);
 setInterval(loadEvents, 60000);
