@@ -203,15 +203,22 @@ _TO_OZ = {"GAL": 128, "QT": 32, "PT": 16, "KG": 1000 / 28.349523125, "G": 1 / 28
           "L": 1000 / 29.5735295625, "ML": 1 / 29.5735295625}
 
 
-def parse_size(text: str | None) -> tuple[float, str] | None:
+def parse_size(text: str | None, _net: bool = True) -> tuple[float, str] | None:
     """Net weight or volume from a size as printed, e.g. "NET WT 32 OZ (2 LB) 908g"
     gives (32, "oz"). The model reads the label well but often gets the number
     or the conversion wrong, so this does it instead. An ounce figure as
     printed is preferred; "1 LB 6.3 OZ" is 22.3 oz; a size printed only in
-    pounds stays in lb; grams, kilograms, liters etc. are converted to oz."""
+    pounds stays in lb; grams, kilograms, liters etc. are converted to oz.
+    The size after "NET" wins over one printed before it: "4 - 10.7 OZ NET
+    WT 42.8 OZ" (one of four pizzas, then the package) is 42.8 oz."""
     import re
     if not text:
         return None
+    net = re.search(r"\bNET\b", text, re.I) if _net else None
+    if net and net.start() > 0:
+        found = parse_size(text[net.start():], _net=False)
+        if found:
+            return found
     t = re.sub(r"(?<=\d),(?=\d{3})", "", text.upper())
     # Fractions: "1 1/2 LB" is 1.5, "1/2 GAL" is 0.5
     t = re.sub(r"(?:(\d+)\s+)?(\d+)\s*/\s*(\d+)",
