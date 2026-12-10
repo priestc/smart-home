@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly Smart Home backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+# Run at the next boot if tank2 was off at 02:30
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

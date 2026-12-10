@@ -6231,7 +6231,27 @@ async function loadDisks() {
       <div class="disk-bar"><div class="disk-fill" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>
       <div class="disk-sub">${fmtBytes(d.free)} free of ${fmtBytes(d.total)}${d.stale ? ` &middot; <span title="${esc(d.stale_reason)}">as of ${fmtAge(d.as_of)}</span>` : ''}</div></div>`;
   }).join('');
-  setWidget('disk-widget', `<div class="card disk-card"><div class="label">Storage</div>${rows}</div>`);
+  setWidget('disk-widget', `<div class="card disk-card"><div class="label">Storage</div>${rows}${await backupRow(esc, fmtAge)}</div>`);
+}
+// One line under the drives: the nightly backup to the RAID, red if it failed or is stale
+async function backupRow(esc, fmtAge) {
+  let r, b;
+  try {
+    r = await fetch('/api/backup-status');
+    b = await r.json();
+  } catch (e) {
+    return `<div class="disk"><div class="disk-sub" style="color:#c0392b">&#9888; Backups: ${esc(e.message)}</div></div>`;
+  }
+  if (!r.ok) {
+    return `<div class="disk"><div class="disk-sub" style="color:#c0392b">&#9888; Backups: ${esc(b.error || 'HTTP ' + r.status)}</div></div>`;
+  }
+  const when = b.newest_ts ? `last ${fmtAge(b.newest_ts)} &middot; ${b.count} kept` : 'none yet';
+  if (b.problem) {
+    return `<div class="disk" title="${esc(b.dest)}"><div class="disk-head"><span>Backups</span></div>
+      <div class="disk-sub" style="color:#c0392b">&#9888; ${esc(b.problem)}${b.newest_ts ? ' &middot; ' + when : ''}</div></div>`;
+  }
+  return `<div class="disk" title="${esc(b.dest)}"><div class="disk-head"><span>Backups</span><span class="disk-pct" style="color:#2a9d6e">&#10003;</span></div>
+    <div class="disk-sub">${when}</div></div>`;
 }
 loadCurrent();
 loadDisks();
@@ -12003,6 +12023,16 @@ def api_disks():
             continue
         drives.append({"label": label, "mount": mount, "total": u.total, "used": u.used, "free": u.free})
     return jsonify({"drives": drives})
+
+
+@app.get("/api/backup-status")
+def api_backup_status():
+    """The nightly backup's last outcome and the backups on /mnt/md0 (smart_home/backup.py)."""
+    from smart_home import backup as _backup
+    try:
+        return jsonify(_backup.summary())
+    except OSError as e:
+        return jsonify({"error": f"Can't read backups: {e}"}), 500
 
 
 _GAS_PAGE = r"""<!DOCTYPE html>

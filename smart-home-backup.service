@@ -1,0 +1,11 @@
+# User unit (lingering is on for chris): install into ~/.config/systemd/user/ on tank2,
+# with smart-home-backup.timer, then: systemctl --user enable --now smart-home-backup.timer
+[Unit]
+Description=Smart Home nightly backup to /mnt/md0
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/smart-home backup
+# Stay out of the way of the monitor, web server and Ollama
+Nice=10
+IOSchedulingClass=idle

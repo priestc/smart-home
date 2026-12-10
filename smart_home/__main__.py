@@ -3662,5 +3662,24 @@ def see_monitor():
     os.execvp("journalctl", ["journalctl", "-u", "smart-home.service"])
 
 
+@main.command("backup")
+@click.option("--list", "list_only", is_flag=True, help="List the backups on the array instead of making one.")
+@click.option("--no-notify", is_flag=True, help="Don't send a push notification if the backup fails.")
+def backup_cmd(list_only, no_notify):
+    """Back up databases, data and config to /mnt/md0 (run nightly by smart-home-backup.timer)."""
+    import sys
+    from smart_home import backup as _backup
+    if list_only:
+        s = _backup.summary()
+        if s["problem"]:
+            click.echo(f"Problem: {s['problem']}", err=True)
+        for b in _backup.list_backups():
+            click.echo(b.name)
+        click.echo(f"{s['count']} backups in {s['dest']}")
+        return
+    if not _backup.run_and_record(notify=not no_notify):
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()
