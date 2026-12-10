@@ -2598,7 +2598,7 @@ _TEMP_PAGE = """\
   <div class="chart-wrap"><h2>Temperature (&deg;F)</h2><canvas id="chart" height="120"></canvas>
     <div id="solar-key" style="display:none;align-items:center;gap:.5rem;font-size:.75rem;color:#4a6080;margin-top:.6rem">
       <span style="font-weight:600;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em">Solar intensity</span>
-      <span>0</span><span style="display:inline-block;width:9rem;height:.7rem;border-radius:3px;border:1px solid #e3eaf1;background:linear-gradient(to right, rgba(242,166,0,0), rgba(242,166,0,.45))"></span>
+      <span>0%</span><span style="display:inline-block;width:9rem;height:.7rem;border-radius:3px;border:1px solid #e3eaf1;background:linear-gradient(to right, rgba(242,166,0,0), rgba(242,166,0,.45))"></span>
       <span id="solar-key-max"></span><span id="solar-key-note" style="color:#7a90a8"></span>
     </div></div>
 <script>
@@ -3100,7 +3100,7 @@ const solarBands = {
 function renderSolarKey(note) {
   const key = document.getElementById('solar-key');
   key.style.display = solar || note ? 'flex' : 'none';
-  document.getElementById('solar-key-max').textContent = solar && solar.max_w ? (solar.max_w / 1000).toFixed(1) + ' kW (highest recorded)' : '';
+  document.getElementById('solar-key-max').textContent = solar && solar.max_w ? '100% (highest recorded)' : '';
   document.getElementById('solar-key-note').textContent = note || '';
 }
 async function loadSolar(xMin, xMax) {
@@ -3154,7 +3154,7 @@ const chart = new Chart(document.getElementById("chart"), {
           }
           const sp = solar && tooltip.dataPoints && tooltip.dataPoints.length ? solarAt(tooltip.dataPoints[0].parsed.x) : null;
           if (sp) {
-            html += '<div style="display:flex;align-items:center;gap:5px;"><span style="display:inline-block;width:10px;height:10px;background:#f2a600;border:1px solid #f2a600;flex-shrink:0;"></span><span>Solar: ' + (sp.w / 1000).toFixed(2) + ' kW (' + Math.round(100 * sp.w / solar.max_w) + '%)</span></div>';
+            html += '<div style="display:flex;align-items:center;gap:5px;"><span style="display:inline-block;width:10px;height:10px;background:#f2a600;border:1px solid #f2a600;flex-shrink:0;"></span><span>Sunlight: ' + Math.round(100 * sp.w / solar.max_w) + '% of peak</span></div>';
           }
           el.innerHTML = html;
           el.style.display = 'block';

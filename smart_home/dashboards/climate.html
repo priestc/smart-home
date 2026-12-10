@@ -111,7 +111,7 @@
         </select>
       </div>
       <button class="tool-btn on" id="btn-shade" onclick="toggleShade()" title="Shade the charts by how hard the sun is hitting the solar panels">&#9728; Sun shading</button>
-      <span class="solar-key" id="solar-key"><span>0</span><span class="ramp"></span><span id="solar-key-max"></span></span>
+      <span class="solar-key" id="solar-key"><span>0%</span><span class="ramp"></span><span id="solar-key-max"></span></span>
       <span id="window-label"></span>
     </div>
 
@@ -124,8 +124,8 @@
       <div class="plot"><canvas id="c-io"></canvas></div><div class="note">Indoor average minus outside (shade).</div><div class="chart-err" id="e-io"></div></div>
     <div class="chart-wrap"><h3>Sun on the east probe (&deg;F)</h3>
       <div class="plot"><canvas id="c-east"></canvas></div><div class="note">East probe minus outside (shade).</div><div class="chart-err" id="e-east"></div></div>
-    <div class="chart-wrap"><h3>Sunlight (kW solar)<a href="/solar">Solar &rarr;</a></h3>
-      <div class="plot"><canvas id="c-sun"></canvas></div><div class="note" id="n-sun"></div><div class="chart-err" id="e-sun"></div></div>
+    <div class="chart-wrap"><h3>Sunlight (% of peak)<a href="/solar">Solar &rarr;</a></h3>
+      <div class="plot"><canvas id="c-sun"></canvas></div><div class="note">Solar panel output as a share of the most they&rsquo;ve ever produced.</div><div class="note" id="n-sun"></div><div class="chart-err" id="e-sun"></div></div>
 
     </div>
     <div class="subhead">Day by day &middot; past year</div>
@@ -402,7 +402,7 @@ async function loadSun() {
     ]);
     if (st.configured && st.latest && st.latest.production_w != null && Date.now() - new Date(st.latest.ts) < OFFLINE_MS) {
       const pct = inten.max_w ? Math.round(100 * st.latest.production_w / inten.max_w) : null;
-      bits.push(`<div class="mid">Sunlight ${(st.latest.production_w / 1000).toFixed(2)} kW${pct != null ? ` &middot; ${pct}% of peak` : ''}</div>`);
+      if (pct != null) bits.push(`<div class="mid">Sunlight ${pct}% of peak</div>`);
     }
     const done = (cloud.days || []).filter(d => d.cloudy_pct != null);
     if (done.length) {
@@ -590,7 +590,7 @@ function syncHover(onlyGroup) {
       if (!active || (!ch.$items.length && !sp)) { tt.style.display = 'none'; continue; }
       let html = `<div class="t">${esc(ch.$timeFmt(hover.x))}</div>`;
       for (const it of ch.$items) html += `<div class="r"><span class="sw" style="background:${it.color}"></span>${ch.$tipFmt(it)}</div>`;
-      if (sp) html += `<div class="r"><span class="sw" style="background:${COLOR.solar}"></span>Sun ${(sp.w / 1000).toFixed(2)} kW (${Math.round(100 * sp.w / solar.max_w)}%)</div>`;
+      if (sp) html += `<div class="r"><span class="sw" style="background:${COLOR.solar}"></span>Sunlight ${Math.round(100 * sp.w / solar.max_w)}% of peak</div>`;
       tt.innerHTML = html; tt.style.display = 'block';
       const px = ch.scales.x.getPixelForValue(hover.x), w = ch.canvas.parentNode.offsetWidth, tw = tt.offsetWidth;
       tt.style.left = (px + tw + 16 > w ? px - tw - 10 : px + 12) + 'px';
@@ -694,14 +694,15 @@ const cTemp = makeChart('c-temp', 'recent', { yFmt: v => (+v).toFixed(0) + '°',
 const cHum  = makeChart('c-hum',  'recent', { yFmt: v => v + '%', shade: true, tipFmt: it => `${esc(it.ds.label)}: ${it.p.y.toFixed(1)}%`, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
 const cIO   = makeChart('c-io',   'recent', { yFmt: v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°', shade: true, tipFmt: tipSigned, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
 const cEast = makeChart('c-east', 'recent', { yFmt: v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°', shade: true, tipFmt: tipSigned, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
-const cSun  = makeChart('c-sun',  'recent', { yFmt: v => (+v).toFixed(1) + ' kW', yMin: 0, legend: false,
-  tipFmt: it => `Sunlight ${it.p.y.toFixed(2)} kW` + (solar && solar.max_w ? ` (${Math.round(100 * it.p.y * 1000 / solar.max_w)}% of peak)` : ''),
+const cSun  = makeChart('c-sun',  'recent', { yFmt: v => v + '%', yMin: 0, legend: false,
+  tipFmt: it => `Sunlight ${Math.round(it.p.y)}% of peak`,
   timeFmt: t => fmtWhen(rangeDays)(t), maxDist: () => Math.max(1.5 * Math.max(bucketMin(), 5) * 60000, 15 * 60000) });
 const dayFmt = t => new Date(t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 const cDaily = makeChart('c-daily', 'year', { yFmt: v => (+v).toFixed(0) + '°', tipFmt: tipDeg, timeFmt: dayFmt, maxDist: 12 * 3600000 });
 const cCloud = makeChart('c-cloud', 'year', { type: 'bar', yFmt: v => v + '%', yMin: 0, legend: false,
-  tipFmt: it => `${it.p.y}% cloudy` + (it.p.kwh != null ? ` · ${it.p.kwh} kWh` : ''), timeFmt: dayFmt, maxDist: 12 * 3600000 });
+  tipFmt: it => `${it.p.y}% cloudy`, timeFmt: dayFmt, maxDist: 12 * 3600000 });
 cCloud.options.scales.y.max = 100;
+cSun.options.scales.y.max = 100;
 
 // Months coloured around the year: winter blues → spring greens → summer
 // oranges/reds, alternating dark and light so neighbouring months stand apart
@@ -769,7 +770,8 @@ async function loadTrends() {
   if (sol.status === 'fulfilled') {
     const d = sol.value;
     solar = { points: d.points.map(p => ({ t: parseTs(p.ts), w: p.w })), max_w: d.max_w, bucket_ms: d.bucket_minutes * 60000 };
-    const pts = gapify(solar.points.map(p => ({ x: p.t, y: p.w / 1000 })), Math.max(3 * solar.bucket_ms, 30 * 60000));
+    // Climate cares how strong the sun is, not the panels' kW: a share of the highest ever recorded
+    const pts = gapify(solar.max_w ? solar.points.map(p => ({ x: p.t, y: 100 * p.w / solar.max_w })) : [], Math.max(3 * solar.bucket_ms, 30 * 60000));
     cSun.data.datasets = [line('sunlight', 'Sunlight', pts, COLOR.solar, { fill: 'origin', backgroundColor: 'rgba(242,166,0,.25)', borderWidth: 1.5 })];
     document.getElementById('n-sun').textContent = solar.points.length ? '' : 'No solar readings in this window (recording began Nov 30, 2026).';
     setChartError(cSun, ''); clearError('sunlight history');
@@ -779,7 +781,7 @@ async function loadTrends() {
   }
   const key = document.getElementById('solar-key');
   key.style.display = shadeOn && solar && solar.max_w ? 'flex' : 'none';
-  document.getElementById('solar-key-max').textContent = solar && solar.max_w ? (solar.max_w / 1000).toFixed(1) + ' kW peak' : '';
+  document.getElementById('solar-key-max').textContent = solar && solar.max_w ? '100% of peak' : '';
 
   const sensorCharts = [cTemp, cHum, cIO, cEast];
   if (hist.status === 'rejected') {
