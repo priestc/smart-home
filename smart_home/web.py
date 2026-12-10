@@ -16667,7 +16667,8 @@ const fmtOz = oz => oz >= 16 ? `${+(oz / 16).toFixed(2)} lb` : `${+oz.toFixed(1)
 // weight; a variable-label one's weight from the receipt line
 function amountText(x, p) {
   if (x.unit === 'gal') return `${+x.quantity} gal`;
-  if (p.label_type === 'variable') return x.oz != null ? fmtOz(x.oz) : '';
+  if (p.label_type === 'variable') return x.oz == null ? '' : x.oz_estimated
+    ? `<span class="muted" title="No weight on the receipt; worked out from the price and the usual price per oz">\u2248 ${fmtOz(x.oz)}</span>` : fmtOz(x.oz);
   const size = p.quantity != null ? `${+p.quantity} ${esc(p.unit)}` : '';
   if (!size) return x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : '';
   return x.packages > 1 ? `${+x.packages} \u00d7 ${size}` : size;
@@ -16728,7 +16729,7 @@ function detailsHTML(d) {
   const p = d.product;
   if (!editingDetails) {
     const variable = p.label_type === 'variable';
-    const weighed = d.purchases.filter(x => x.oz != null);
+    const weighed = d.purchases.filter(x => x.oz != null && !x.oz_estimated);
     const avgOz = weighed.length ? weighed.reduce((a, x) => a + x.oz, 0) / weighed.length : null;
     const rows = [
       ['Label', variable ? 'Variable weight: weighed and priced by the store, so each purchase\u2019s weight comes from its receipt'
@@ -17579,7 +17580,7 @@ def _line_weight(qty, unit, prod_qty, prod_unit, label_type):
     line_oz = qty * to_oz[unit] if unit in to_oz and qty else None
     prod_oz = packages * prod_qty * to_oz[prod_unit] if prod_unit in to_oz and prod_qty else None
     if label_type == 'variable':
-        return line_oz or prod_oz, packages
+        return line_oz, packages   # none printed: not known (its price per oz isn't either)
     return prod_oz or line_oz, packages
 
 
@@ -17590,6 +17591,8 @@ def _line_unit_price(price, qty, unit, prod_qty, prod_unit, label_type=None):
         return price / qty, 'gal'   # fuel
     oz, packages = _line_weight(qty, unit, prod_qty, prod_unit, label_type)
     if not oz:
+        if label_type == 'variable':
+            return None, None   # priced by weight, but no weight on this line
         return price / packages, 'each'
     return price / oz, 'oz'
 
@@ -17641,7 +17644,8 @@ def api_product_detail(pid):
     def recent_unit_price(rows):
         """Average over the last three purchases, in the basis of the newest."""
         pts = [_line_unit_price(r['total_price'], r['quantity'], r['unit'], r['pq'], r['pu'], r['plt'])
-               for r in rows if r['total_price'] > 0][:3]
+               for r in rows if r['total_price'] > 0]
+        pts = [x for x in pts if x[0] is not None][:3]
         if not pts:
             return None, None
         basis = pts[0][1]
@@ -17654,8 +17658,17 @@ def api_product_detail(pid):
         oz, packages = _line_weight(ln['quantity'], ln['unit'], ln['pq'], ln['pu'], ln['plt'])
         purchases.append({'receipt_id': ln['receipt_id'], 'day': ln['day'], 'merchant': ln['merchant'],
                           'raw_text': ln['raw_text'], 'quantity': ln['quantity'], 'unit': ln['unit'],
-                          'oz': round(oz, 2) if oz else None, 'packages': packages,
-                          'price': ln['total_price'], 'unit_price': round(up, 4), 'basis': basis})
+                          'oz': round(oz, 2) if oz else None, 'packages': packages, 'oz_estimated': False,
+                          'price': ln['total_price'], 'unit_price': round(up, 4) if up is not None else None,
+                          'basis': basis})
+    # A variable-label line with no weight printed: its weight is about its
+    # price over the product's usual price per oz (from the lines that have one)
+    per_oz = [x['unit_price'] for x in purchases if x['basis'] == 'oz']
+    if per_oz:
+        usual = median(per_oz)
+        for x in purchases:
+            if x['unit_price'] is None and x['price'] > 0:
+                x['oz'], x['oz_estimated'] = round(x['price'] / usual, 2), True
 
     days = sorted({ln['day'] for ln in mine})
     freq = {'times_bought': len(mine), 'first': days[0] if days else None, 'last': days[-1] if days else None,
