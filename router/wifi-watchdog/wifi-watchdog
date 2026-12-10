@@ -54,8 +54,6 @@ load() {
 	config_get KEEP main keep_incidents 20
 	config_get NOTIFY_URL main notify_url ''
 	config_get NOTIFY_TOKEN main notify_token ''
-	# Default to the token BandwidthByDevice already uses for smart-home
-	[ -n "$NOTIFY_TOKEN" ] || NOTIFY_TOKEN=$(uci -q get bandwidthbydevice.backup.smarthome_token)
 	RADIOS=""
 	config_foreach add_radio radio
 }

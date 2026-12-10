@@ -39,7 +39,7 @@ file. To put back afterwards:
 - wifi-watchdog (`router/wifi-watchdog`, copied by its deploy.sh)
 
 Until they're back: no Tailscale (no remote access to the router), no
-bandwidth data to smart-home, no Wi-Fi watchdog. So do it from home, on a
+per-device bandwidth totals, no Wi-Fi watchdog. So do it from home, on a
 wired computer, when about 15 minutes without internet is fine (the flash and
 reboot take about 3–5 minutes).
 
@@ -88,7 +88,7 @@ ssh router 'wifi-watchdog check; tailscale status | head -3; /etc/init.d/bandwid
 
 - Both radios: every device answered.
 - Tailscale: logged in under the same name (its state was kept).
-- smart-home: bandwidth page has new data; solar page "Last read" is recent.
+- BandwidthByDevice: its device pages still show daily history (kept by keep.d); solar page "Last read" is recent.
 - Phones and IoT devices back on Wi-Fi.
 
 ## If something goes wrong

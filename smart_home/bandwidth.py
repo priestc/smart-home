@@ -1,3 +1,7 @@
+"""Bearer tokens the router uses to call smart-home (router/wifi-watchdog).
+
+The file keeps its old name from when BandwidthByDevice pushed bandwidth here.
+"""
 from __future__ import annotations
 import json
 import secrets
