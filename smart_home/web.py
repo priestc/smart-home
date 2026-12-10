@@ -16552,11 +16552,13 @@ _PRODUCT_PAGE = r"""<!DOCTYPE html>
     .nf-actions { display: flex; gap: .5rem; align-items: center; margin-top: .7rem; flex-wrap: wrap; }
     .nf-actions button { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .35rem .8rem; font-size: .82rem; cursor: pointer; }
     .nf-actions button.primary { background: #2e7dd4; border-color: #2e7dd4; color: #fff; }
-    .nf-drop { margin-top: .8rem; border: 2px dashed #c9d3de; border-radius: 8px; padding: .7rem; text-align: center; font-size: .82rem; color: #7a90a8; }
-    .nf-drop.busy { opacity: .6; }
-    #nf-card.drag { outline: 3px dashed #2e7dd4; outline-offset: -6px; background: #f0f6fd; }
-    #nf-card.drag .nf-drop { border-color: #2e7dd4; color: #2e7dd4; }
-    .nf-pick { color: #2e7dd4; cursor: pointer; text-decoration: underline; }
+    .drop { margin-top: .7rem; border: 2px dashed #c9d3de; border-radius: 8px; padding: .6rem; text-align: center; font-size: .8rem; color: #7a90a8; }
+    .drop span { display: block; font-size: .72rem; margin-top: .25rem; }
+    .drop.busy { opacity: .6; }
+    .pick { color: #2e7dd4; cursor: pointer; text-decoration: underline; }
+    body.dragging::after { content: 'Drop the photos to add them to this product'; position: fixed; inset: .6rem; z-index: 9998;
+      border: 4px dashed #2e7dd4; border-radius: 14px; background: rgba(240, 246, 253, .85); color: #1f5fa8;
+      display: flex; align-items: center; justify-content: center; font-size: 1.3rem; font-weight: 700; pointer-events: none; }
   </style>
 </head>
 <body>
@@ -16599,7 +16601,10 @@ function render(d) {
     <div class="photo">${p.photo_id
       ? `<a href="/receipts/photos#photo-${p.photo_id}" title="See what was read from this photo"><img src="/api/product-photos/${p.photo_id}/image" alt="${esc(p.name)}"></a>`
       : '<div class="no-photo">No picture yet. Products bought in the last two weeks without one are listed in the app\u2019s Products tab.</div>'}
-      ${p.photo_id ? readBox(p) : ''}${gallery(d.photos, p.photo_id)}</div>
+      ${p.photo_id ? readBox(p) : ''}${gallery(d.photos, p.photo_id)}
+      <div class="drop" id="drop">Drop photos of the package anywhere on this page, or
+        <label class="pick">choose them<input type="file" id="drop-file" accept="image/*,.heic,.heif" multiple hidden></label>.
+        <span>Any side: front, Nutrition Facts, ingredients, expiration date\u2026 They\u2019re read together with the product\u2019s other photos.</span></div></div>
     <div>
       <div class="name-row" id="name-row">${nameHTML(p)}</div>
       <div class="sub zone-row">${zoneSelect(p)}${categorySelect(p)}
@@ -16638,9 +16643,7 @@ function render(d) {
         Only products priced the same way are compared.</div>`;
   }
 
-  const nutrition = `<div class="card" id="label-card">${labelHTML(d)}</div><div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div>
-    <div class="nf-drop" id="nf-drop">Drop a photo of the Nutrition Facts panel here, or
-      <label class="nf-pick">choose one<input type="file" id="nf-file" accept="image/*,.heic,.heif" hidden></label>. It\u2019s read into the facts above.</div></div>`;
+  const nutrition = `<div class="card" id="label-card">${labelHTML(d)}</div><div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div></div>`;
   const rows = d.purchases.map(x => `<tr>
     <td>${fmtDate(x.day)}</td><td>${esc(x.merchant || '—')}</td><td class="raw">${esc(x.raw_text || '')}</td>
     <td class="num">${x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : ''}</td>
@@ -16776,7 +16779,7 @@ function labelHTML(d) {
   else if (l.status === 'error') status = `<div class="err">Reading the photos failed: ${esc(l.error || 'unknown error')}</div>`;
   const missing = (l.missing || []).length
     ? `<div class="missing"><b>Not found on any photo:</b> ${l.missing.map(m => esc(m.title)).join(', ')}.
-        <span class="muted">Take more photos of the package in the app\u2019s Products tab (it\u2019s listed there while it was bought in the last two weeks); they\u2019re read together with these.</span></div>`
+        <span class="muted">Drop more photos of the package on this page, or take them in the app\u2019s Products tab; they\u2019re read together with these.</span></div>`
     : l.status === 'done' && l.read_at ? '<div class="muted">Everything looked for was found.</div>' : '';
   const exp = l.expiration_text
     ? `<dt>Expiration</dt><dd>${l.expiration_date ? `<b>${fmtDate(l.expiration_date)}</b> ` : ''}<span class="muted">(printed \u201c${esc(l.expiration_text)}\u201d)</span></dd>` : '';
@@ -16849,7 +16852,7 @@ function nutritionHTML(d) {
   else if (ph && ph.info_status === 'error') status = `<div class="err">Reading the Nutrition Facts photo failed: ${esc(ph.info_error || 'unknown error')}
     <button class="btn secondary" id="read-nutrition" data-photo="${ph.id}">Read it again</button></div>`;
   if (!n && !editingNutrition) {
-    return status + `<div class="muted">${ph ? '' : 'No nutrition facts yet. Take a photo of the Nutrition Facts panel in the app\u2019s Products tab. '}
+    return status + `<div class="muted">${ph ? '' : 'No nutrition facts yet. Drop a photo of the Nutrition Facts panel on this page. '}
       </div><div class="nf-actions"><button id="nf-edit">Enter them by hand</button></div>`;
   }
   const v = k => (n || {})[k];
@@ -16898,51 +16901,46 @@ document.addEventListener('click', async e => {
   }
 });
 
-// A photo of the Nutrition Facts panel dropped on (or chosen in) the card is
-// uploaded as this product's nutrition photo; reading it fills in the facts.
-async function uploadNutrition(file) {
-  if (!file) return;
-  // Chrome gives HEIC files (from an iPhone) no type; the server converts them to JPEG
-  const heic = /\.(heic|heif)$/i.test(file.name || '');
-  const type = file.type || (heic ? 'image/heic' : '');
-  if (!type.startsWith('image/')) { showNetworkError(`${file.name || 'That file'} isn\u2019t an image`); return; }
-  const drop = document.getElementById('nf-drop');
-  if (drop) { drop.classList.add('busy'); drop.textContent = 'Uploading\u2026'; }
-  try {
-    const r = await fetch(`/api/product-photos?product_id=${PID}&kind=nutrition`,
-                          {method: 'POST', headers: {'Content-Type': type}, body: file});
-    const data = await r.json().catch(() => null);
-    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
-    editingNutrition = false;
-  } catch (err) {
-    showNetworkError('Could not upload the Nutrition Facts photo: ' + err.message);
+// Photos of the package dropped anywhere on the page (or chosen) are uploaded
+// as one set; the server reads them together with the product's other photos
+// (once the last has arrived) and fills in whatever they show.
+const isImage = f => (f.type || '').startsWith('image/') || /\.(heic|heif)$/i.test(f.name || '');
+async function uploadPhotos(files) {
+  const images = files.filter(isImage), skipped = files.filter(f => !isImage(f));
+  if (!images.length) { showNetworkError('Nothing dropped was an image'); return; }
+  const drop = document.getElementById('drop');
+  if (drop) drop.classList.add('busy');
+  const failed = skipped.map(f => `${f.name || 'a file'} (not an image)`);
+  for (const [i, f] of images.entries()) {
+    if (drop) drop.firstChild.textContent = `Uploading ${i + 1} of ${images.length}\u2026 `;
+    // Chrome gives HEIC files (from an iPhone) no type; the server converts them to JPEG
+    const type = f.type || 'image/heic';
+    try {
+      const r = await fetch(`/api/product-photos?product_id=${PID}&kind=other&together=1`,
+                            {method: 'POST', headers: {'Content-Type': type}, body: f});
+      const data = await r.json().catch(() => null);
+      if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    } catch (err) {
+      failed.push(`${f.name || 'a photo'} (${err.message})`);
+    }
   }
+  if (failed.length) showNetworkError('Not uploaded: ' + failed.join(', '));
   loadProduct();
 }
-const inNfCard = e => e.target.closest && e.target.closest('#nf-card');
-document.addEventListener('dragover', e => {
-  const card = inNfCard(e);
-  if (!card || !e.dataTransfer.types.includes('Files')) return;
-  e.preventDefault();
-  e.dataTransfer.dropEffect = 'copy';
-  card.classList.add('drag');
-});
-document.addEventListener('dragleave', e => {
-  const card = inNfCard(e);
-  if (card && !card.contains(e.relatedTarget)) card.classList.remove('drag');
-});
+let dragDepth = 0;
+const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+document.addEventListener('dragenter', e => { if (hasFiles(e)) { dragDepth++; document.body.classList.add('dragging'); } });
+document.addEventListener('dragleave', e => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
+document.addEventListener('dragover', e => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
 document.addEventListener('drop', e => {
-  const card = inNfCard(e);
-  if (!card) return;
+  if (!hasFiles(e)) return;
   e.preventDefault();
-  card.classList.remove('drag');
-  const files = [...e.dataTransfer.files];
-  if (!files.length) { showNetworkError('Nothing was dropped that could be uploaded; drop an image file'); return; }
-  if (files.length > 1) showNetworkError('Only the first of the dropped files was uploaded');
-  uploadNutrition(files[0]);
+  dragDepth = 0;
+  document.body.classList.remove('dragging');
+  uploadPhotos([...e.dataTransfer.files]);
 });
 document.addEventListener('change', e => {
-  if (e.target.id === 'nf-file') uploadNutrition(e.target.files[0]);
+  if (e.target.id === 'drop-file') uploadPhotos([...e.target.files]);
 });
 
 // Reading the picture with the vision model (brand, size, UPC...). Pictures
