@@ -13354,7 +13354,7 @@ def api_receipt_detail(rid):
             "SELECT i.id, i.description, i.quantity, i.unit, i.total_price, i.category, i.raw_text, i.item_code, "
             "i.name_key, i.product_id, p.name AS product_name, p.quantity AS default_quantity, p.zone, "
             "p.amazon_category, p.category_id, "
-            "p.unit AS default_unit, p.subcategory_id, "
+            "p.unit AS default_unit, p.label_type, p.subcategory_id, "
             "(SELECT COUNT(*) FROM receipt_items i2 WHERE i2.product_id = i.product_id) AS product_lines, "
             "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = i.product_id AND COALESCE(ph.kind, 'front') = 'front') AS photo_id "
             "FROM receipt_items i LEFT JOIN products p ON p.id = i.product_id "
@@ -14272,6 +14272,7 @@ _RECEIPT_DETAIL_PAGE = """\\
     td select.unit { margin-left: .25rem; }
     .qty-cell { white-space: nowrap; }
     .unit-price { font-size: .74rem; color: #7a90a8; margin-top: .2rem; }
+    .qty-cell .pkg { font-size: .8rem; color: #7a90a8; margin-left: .25rem; }
     td input.price { width: 6rem; text-align: right; }
     .printed { font-family: ui-monospace, Menlo, monospace; font-size: .76rem; color: #7a90a8; margin-top: .2rem; }
     .row-status { font-size: .75rem; white-space: nowrap; }
@@ -14441,10 +14442,7 @@ function itemRow(it) {
           : `<a class="prod-link" href="/receipts/products/${it.product_id}">${esc(it.description)}</a>`}
         ${printed && printed !== it.description ? `<div class="printed">${esc(printed)}</div>` : ''}
         ${it.id != null ? `<button class="link-btn" data-change-product>Change product</button>` : ''}${it.product_lines > 1 ? `<span class="shared">on ${it.product_lines} lines</span>` : ''}</td>
-    <td class="qty-cell"><input type="text" class="qty" data-f="quantity" inputmode="decimal" value="${it.quantity ?? ''}"
-          placeholder="${it.default_quantity ?? ''}" title="${it.default_quantity != null ? `Product default: ${fmtQty(it.default_quantity, it.default_unit)}. Type here to override it for this line.` : 'Amount bought on this line'}"
-        ><select class="unit" data-f="unit">${UNITS.map(u => `<option value="${u}"${u === (it.unit || it.default_unit || 'ea') ? ' selected' : ''}>${u}</option>`).join('')}</select>
-        ${it.quantity == null && it.default_quantity != null ? '<div class="unit-price">product default</div>' : ''}</td>
+    <td class="qty-cell">${qtyCell(it)}</td>
     <td class="num"><input type="text" class="price" data-f="total_price" inputmode="decimal" value="${it.id == null ? '' : it.total_price.toFixed(2)}">
         <div class="unit-price">${unitPrice(it)}</div></td>
     <td class="sub-cell"><input type="hidden" data-f="category" value="${esc(it.category || 'Other')}">${zoneCell(it)}</td>
@@ -14521,14 +14519,53 @@ const UNITS = ['ea', 'oz', 'lb', 'gal'];
 function fmtQty(q, unit) {
   return `${+q.toFixed(3)} ${unit || 'ea'}`;
 }
-// Price per unit using the line's own quantity, or the product's default
+// How a line's amount is read, the same as on the product page
+// (_line_weight in web.py): a fixed-label product (or one not decided yet)
+// with a net weight is the same package every time, so the line says only how
+// many packages were bought and the weight comes from the product. A
+// variable-label product (weighed by the store) weighs what its line says.
+const TO_OZ = {oz: 1, lb: 16};
+const isVariable = it => it.label_type === 'variable';
+const byPackage = it => !isVariable(it) && it.unit !== 'gal' && TO_OZ[it.default_unit] && it.default_quantity;
+function lineWeight(it) {
+  const q = it.quantity, unit = it.unit;
+  const packages = unit === 'ea' && q ? q : 1;
+  const lineOz = TO_OZ[unit] && q ? q * TO_OZ[unit] : null;
+  const prodOz = TO_OZ[it.default_unit] && it.default_quantity ? packages * it.default_quantity * TO_OZ[it.default_unit] : null;
+  return {oz: isVariable(it) ? lineOz : (prodOz || lineOz), packages};
+}
+const perOz = v => v < 1 ? (v * 100).toFixed(1) + '\u00a2/oz' : '$' + v.toFixed(2) + '/oz';
+// The line's price per gallon (fuel), per lb as weighed, per oz, or per package
 function unitPrice(it) {
-  const q = it.quantity ?? it.default_quantity;
-  const unit = it.quantity != null ? it.unit : it.default_unit;
-  if (q == null || it.id == null || (unit === 'ea' && q === 1)) return '';
+  if (it.id == null) return '';
   // Fuel is priced per gallon to a tenth of a cent, as pumps show it
-  if (unit === 'gal') return `$${(it.total_price / q).toFixed(3)}/gal`;
-  return `${money(it.total_price / q)}/${unit || 'ea'}`;
+  if (it.unit === 'gal' && it.quantity) return `$${(it.total_price / it.quantity).toFixed(3)}/gal`;
+  const {oz, packages} = lineWeight(it);
+  if (oz) return isVariable(it) && it.unit === 'lb' ? `${money(it.total_price / it.quantity)}/lb` : perOz(it.total_price / oz);
+  if (isVariable(it)) return 'no weight';
+  return packages > 1 ? `${money(it.total_price / packages)} each` : '';
+}
+// The amount box: packages for a fixed-label product with a net weight
+// (always "ea"; the weight is the product's), the weight for a variable-label
+// one, else an amount in any unit as before
+function qtyCell(it) {
+  if (byPackage(it)) {
+    const n = it.unit === 'ea' && it.quantity ? it.quantity : null;
+    const size = fmtQty(it.default_quantity, it.default_unit);
+    return `<input type="text" class="qty" data-f="quantity" inputmode="decimal" value="${n ?? ''}" placeholder="1"
+        title="Packages bought. The weight comes from the product: ${size} each."><input type="hidden" data-f="unit" value="ea"><span class="pkg">pkg</span>
+      <div class="unit-price qty-hint">\u00d7 ${size}${it.unit && it.unit !== 'ea' && it.quantity
+        ? ` <span title="The receipt printed ${fmtQty(it.quantity, it.unit)}; a fixed-label product\u2019s weight comes from the product">(receipt: ${fmtQty(it.quantity, it.unit)})</span>` : ''}</div>`;
+  }
+  const variable = isVariable(it);
+  const units = variable ? ['lb', 'oz'] : UNITS;
+  const sel = it.unit || (variable ? 'lb' : it.default_unit || 'ea');
+  return `<input type="text" class="qty" data-f="quantity" inputmode="decimal" value="${it.quantity ?? ''}"
+      placeholder="${variable ? 'weight' : it.default_quantity ?? ''}" title="${variable ? 'Weight on the receipt: this product is weighed and priced by the store'
+        : it.default_quantity != null ? `Product default: ${fmtQty(it.default_quantity, it.default_unit)}. Type here to override it for this line.` : 'Amount bought on this line'}"
+    ><select class="unit" data-f="unit">${units.map(u => `<option value="${u}"${u === sel ? ' selected' : ''}>${u}</option>`).join('')}</select>
+    <div class="unit-price qty-hint">${variable ? (it.quantity == null ? 'variable weight: none on the receipt' : 'variable weight')
+      : it.quantity == null && it.default_quantity != null ? 'product default' : ''}</div>`;
 }
 
 function parseAmount(s) {
@@ -14633,8 +14670,9 @@ async function saveRow(tr) {
     const saved = (receipt.items || []).find(x => String(x.id) === tr.dataset.id);
     if (saved) {
       tr.querySelector('td.num .unit-price').textContent = unitPrice(saved);
-      const hint = tr.querySelector('.qty-cell .unit-price');
-      if (hint && saved.quantity != null) hint.remove();
+      // Redraw the amount box unless it's being typed in
+      const cell = tr.querySelector('.qty-cell');
+      if (!cell.contains(document.activeElement)) cell.innerHTML = qtyCell(saved);
     }
   } catch (e) {
     status.className = 'row-status err'; status.textContent = 'Save failed';
