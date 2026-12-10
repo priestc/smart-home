@@ -87,9 +87,10 @@
     <div class="events-list" id="climate-events"></div>
   </div>
 
+  <!-- The time-window toolbar sticks while scrolling through both of these sections -->
+  <div class="windowed">
   <!-- ═══════════════════ CLIMATE TRENDS ═══════════════════ -->
-  <div class="section">
-    <div class="section-head"><h2>Climate trends</h2><span class="sub">Every chart shares the same time window &mdash; hover one to see the same moment in all of them.</span></div>
+    <div class="section-head"><h2>Climate trends</h2><span class="sub">The time window below drives these charts and the ones in Your home &mdash; hover one to see the same moment in all of them.</span></div>
 
     <div class="toolbar">
       <div class="range-btns" id="range-btns">
@@ -120,10 +121,6 @@
       <div class="plot"><canvas id="c-temp"></canvas></div><div class="chart-err" id="e-temp"></div></div>
     <div class="chart-wrap"><h3>Relative humidity (%)<a href="/chart/humidity">Humidity chart &rarr;</a></h3>
       <div class="plot"><canvas id="c-hum"></canvas></div><div class="chart-err" id="e-hum"></div></div>
-    <div class="chart-wrap"><h3>Inside vs outside (&deg;F)<a href="/chart/differential">Differentials &rarr;</a></h3>
-      <div class="plot"><canvas id="c-io"></canvas></div><div class="note">Indoor average minus outside (shade).</div><div class="chart-err" id="e-io"></div></div>
-    <div class="chart-wrap"><h3>Sun on the east probe (&deg;F)</h3>
-      <div class="plot"><canvas id="c-east"></canvas></div><div class="note">East probe minus outside (shade).</div><div class="chart-err" id="e-east"></div></div>
     <div class="chart-wrap"><h3>Sunlight (% of peak)<a href="/solar">Solar &rarr;</a></h3>
       <div class="plot"><canvas id="c-sun"></canvas></div><div class="note">Solar panel output as a share of the most they&rsquo;ve ever produced.</div><div class="note" id="n-sun"></div><div class="chart-err" id="e-sun"></div></div>
 
@@ -142,7 +139,22 @@
       <div class="plot"><canvas id="c-cloud"></canvas></div><div class="note" id="n-cloud"></div><div class="chart-err" id="e-cloud"></div></div>
 
     </div>
-    <div class="subhead">More climate views</div>
+    <div style="height:2.2rem"></div>
+
+  <!-- ═══════════════════ YOUR HOME ═══════════════════ -->
+  <div class="section">
+    <div class="section-head"><h2>Your home</h2><span class="sub">How this house responds to the weather, rather than the weather itself. Same time window as the climate trends.</span></div>
+    <div class="chart-grid">
+    <div class="chart-wrap"><h3>Inside vs outside (&deg;F)<a href="/chart/differential">Differentials &rarr;</a></h3>
+      <div class="plot"><canvas id="c-io"></canvas></div><div class="note">Indoor average minus outside (shade).</div><div class="chart-err" id="e-io"></div></div>
+    <div class="chart-wrap"><h3>Sun on the east probe (&deg;F)</h3>
+      <div class="plot"><canvas id="c-east"></canvas></div><div class="note">East probe minus outside (shade).</div><div class="chart-err" id="e-east"></div></div>
+    </div>
+  </div>
+  </div>
+
+  <div class="section">
+    <div class="subhead" style="margin-top:0">More climate views</div>
     <div class="more-links">
       <a href="/chart/temperature">Temperature<span>&rarr;</span></a>
       <a href="/chart/typical-day">Typical Day<span>&rarr;</span></a>
