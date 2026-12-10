@@ -899,6 +899,7 @@ _LABEL_PROMPT = f"""These {{n}} photos are all of the same grocery or household 
 - storage_text: any storage instruction exactly as printed (e.g. "KEEP FROZEN"), or null.
 - upc: the barcode number, digits only, if its digits are readable; otherwise null.
 - other_text: other details printed prominently, e.g. "Family Size", "Organic", "Gluten free"; or null.
+- variable_weight: true if the package has a scale label printed by the store for this one package, with its own weight and price (e.g. "NET WT 1.43 LB  PRICE/LB $5.12  TOTAL $7.32"), as on deli salads, meat or cheese packed at the store; false otherwise, including a weight printed by the maker as part of the package. When true, quantity and unit are that label's weight.
 - ingredients: the ingredients list exactly as printed, after "INGREDIENTS:", including any "CONTAINS:" allergen statement; null if no photo shows it.
 - expiration_text: the expiration, best-by, use-by or sell-by date exactly as printed or stamped, with its words (e.g. "BEST BY 03 14 2027", "USE BY JAN 05 27", "EXP 2027/03/14"); null if no photo shows one. Lot numbers and times printed next to it aren't part of it.
 - expiration_date: that date as YYYY-MM-DD (two-digit years are 20xx; a date with only a month and year is the last day of that month); null if there isn't one or it's ambiguous.
@@ -918,6 +919,7 @@ _LABEL_PROPERTIES = {
     "ingredients": {"type": ["string", "null"], "maxLength": 2000},
     "expiration_text": {"type": ["string", "null"], "maxLength": 100},
     "expiration_date": {"type": ["string", "null"], "pattern": r"^\d{4}-\d{2}-\d{2}$"},
+    "variable_weight": {"type": "boolean"},
     **{k: v for k, v in _NUTRITION_PROPERTIES.items() if k != "notes"},
     "notes": {"type": ["string", "null"], "maxLength": 300},
 }
@@ -1026,6 +1028,10 @@ def read_label(db_path: str, product_id: int) -> dict:
             facts = whole_unit(data)
 
             apply_info(conn, product_id, info)
+            if data.get("variable_weight") is True:
+                # Weighed and priced by the store; never overrides a choice made by hand
+                conn.execute("UPDATE products SET label_type='variable' WHERE id=? AND label_type IS NULL",
+                             (product_id,))
             edited = conn.execute("SELECT edited_at FROM product_nutrition WHERE product_id=?",
                                   (product_id,)).fetchone()
             has_panel = facts.get("calories") is not None

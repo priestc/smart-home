@@ -13793,7 +13793,8 @@ def _with_amazon_category(p: dict) -> dict:
 def api_product_update(pid):
     """Update a product: `name` (renames every receipt-item pointing to it)
     and/or `quantity` + `unit` (null clears it), the amount in one purchase,
-    and/or `count` (items per package) and/or `storage`, and/or `brand`,
+    and/or `count` (items per package) and/or `storage`, and/or `label_type`
+    ('fixed' or 'variable', see db.py), and/or `brand`,
     `size_text`, `upc`, `other_text` (empty clears them),
     and/or `subcategory_id` (null clears it), and/or `category_id` (a
     category, which also sets the zone; null clears it), and/or `zone` (a zone's name,
@@ -13828,6 +13829,10 @@ def api_product_update(pid):
         if st is not None and st not in _photos.STORAGE:
             return jsonify({'error': f'storage must be one of: {", ".join(_photos.STORAGE)}'}), 400
         fields['storage'] = st
+    if 'label_type' in data:
+        if data['label_type'] not in ('fixed', 'variable', None):
+            return jsonify({'error': 'label_type must be "fixed", "variable" or null'}), 400
+        fields['label_type'] = data['label_type']
     for k in ('brand', 'size_text', 'upc', 'other_text'):
         if k in data:
             # '' (not null) so a cleared value isn't filled back in from the photo's reading
@@ -16646,14 +16651,26 @@ function render(d) {
   const nutrition = `<div class="card" id="label-card">${labelHTML(d)}</div><div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div></div>`;
   const rows = d.purchases.map(x => `<tr>
     <td>${fmtDate(x.day)}</td><td>${esc(x.merchant || '—')}</td><td class="raw">${esc(x.raw_text || '')}</td>
-    <td class="num">${x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : ''}</td>
+    <td class="num">${amountText(x, p)}</td>
     <td class="num">${money(x.price)}</td><td class="num">${unitPrice(x.unit_price, x.basis)}</td>
     <td><a href="/receipts/${x.receipt_id}">Receipt #${x.receipt_id}</a></td></tr>`).join('');
   document.getElementById('main').innerHTML = head + nutrition
     + `<div class="card"><h2>Price against ${c ? esc(c.group === 'category' ? 'its category' : c.group === 'subcategory' ? 'its Amazon sub-category' : 'its zone') : 'similar products'}</h2>${compare}</div>`
     + `<div class="card"><h2>Purchases</h2>${d.purchases.length ? `<table><thead><tr><th>Date</th><th>Store</th><th>Printed as</th>
-        <th class="num">Quantity</th><th class="num">Price</th><th class="num">Unit price</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+        <th class="num" title="${p.label_type === 'variable' ? 'Weight from the receipt line' : 'Packages bought times the product\u2019s net weight'}">Amount</th><th class="num">Price</th><th class="num">Unit price</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
         : '<div class="muted">No purchases on scanned receipts.</div>'}</div>`;
+}
+
+// Ounces as a person would say it: "1.4 lb" from a pound up, else "9.5 oz"
+const fmtOz = oz => oz >= 16 ? `${+(oz / 16).toFixed(2)} lb` : `${+oz.toFixed(1)} oz`;
+// What one purchase was: a fixed-label product's packages times its net
+// weight; a variable-label one's weight from the receipt line
+function amountText(x, p) {
+  if (x.unit === 'gal') return `${+x.quantity} gal`;
+  if (p.label_type === 'variable') return x.oz != null ? fmtOz(x.oz) : '';
+  const size = p.quantity != null ? `${+p.quantity} ${esc(p.unit)}` : '';
+  if (!size) return x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : '';
+  return x.packages > 1 ? `${+x.packages} \u00d7 ${size}` : size;
 }
 
 // The product's name, with Rename: renames it on every receipt line too
@@ -16710,8 +16727,15 @@ const pkgText = (d, k) => d.product[k] != null ? d.product[k] : (d.info || {})[k
 function detailsHTML(d) {
   const p = d.product;
   if (!editingDetails) {
+    const variable = p.label_type === 'variable';
+    const weighed = d.purchases.filter(x => x.oz != null);
+    const avgOz = weighed.length ? weighed.reduce((a, x) => a + x.oz, 0) / weighed.length : null;
     const rows = [
-      ['Net weight', p.quantity != null ? `${+p.quantity} ${p.unit}` : '\u2014'],
+      ['Label', variable ? 'Variable weight: weighed and priced by the store, so each purchase\u2019s weight comes from its receipt'
+        : `Fixed: the same package every time${p.label_type ? '' : ' (assumed)'}`],
+      ['Net weight', variable
+        ? (avgOz != null ? `Varies; ${fmtOz(avgOz)} on average over ${weighed.length} purchase${weighed.length === 1 ? '' : 's'}` : 'Varies')
+        : p.quantity != null ? `${+p.quantity} ${p.unit}` : '\u2014'],
       ['Items per package', p.package_count != null ? String(p.package_count) : '\u2014'],
       ['Storage', STORAGE[p.storage] || '\u2014'], ['Brand', pkgText(d, 'brand')], ['Size as printed', pkgText(d, 'size_text')],
       ['UPC', pkgText(d, 'upc')], ['Other', pkgText(d, 'other_text')],
@@ -16721,7 +16745,12 @@ function detailsHTML(d) {
   }
   const text = (k, label, ph) => `<dt><label for="pd-${k}">${label}</label></dt>
     <dd><input type="text" id="pd-${k}" data-pd="${k}" value="${esc(pkgText(d, k))}" placeholder="${ph}"></dd>`;
+  const lt = p.label_type || '';
   return `<dl class="facts edit">
+    <dt><label for="pd-label">Label</label></dt>
+    <dd><select id="pd-label" data-pd="label_type">${[['', 'Not decided (treated as fixed)'], ['fixed', 'Fixed: the same package every time'],
+      ['variable', 'Variable weight: weighed and priced by the store']].map(([v, t]) =>
+      `<option value="${v}"${lt === v ? ' selected' : ''}>${t}</option>`).join('')}</select></dd>
     <dt><label for="pd-quantity">Net weight</label></dt>
     <dd><input type="number" step="any" min="0" id="pd-quantity" data-pd="quantity" value="${esc(p.quantity ?? '')}" style="width:7rem">
       <select data-pd="unit" aria-label="Unit">${PKG_UNITS.map(u => `<option${(p.unit || 'oz') === u ? ' selected' : ''}>${u}</option>`).join('')}</select></dd>
@@ -16746,6 +16775,7 @@ document.addEventListener('click', async e => {
   document.querySelectorAll('[data-pd]').forEach(el => { body[el.dataset.pd] = el.value.trim(); });
   if (!body.quantity) { body.quantity = null; body.unit = null; }
   if (!body.count) body.count = null;
+  if (!body.label_type) body.label_type = null;
   e.target.disabled = true;
   try {
     const r = await fetch(`/api/products/${PID}`, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
@@ -17538,18 +17568,28 @@ load();
 </html>"""
 
 
-def _line_unit_price(price, qty, unit, prod_qty, prod_unit):
-    """Price per oz when the weight is known (from the line, else the product's
-    net weight times the packages bought), else per package. Returns (value, basis)."""
+def _line_weight(qty, unit, prod_qty, prod_unit, label_type):
+    """(ounces bought, packages bought) on one receipt line; ounces None if not
+    known. A fixed-label product (or one not decided yet) is the same package
+    every time, so its weight is the product's net weight times the packages
+    (a weight on the line is used only if the product has none). A
+    variable-label one (weighed by the store) weighs what its line says."""
     to_oz = {'oz': 1, 'lb': 16}
+    packages = qty if unit == 'ea' and qty else 1
+    line_oz = qty * to_oz[unit] if unit in to_oz and qty else None
+    prod_oz = packages * prod_qty * to_oz[prod_unit] if prod_unit in to_oz and prod_qty else None
+    if label_type == 'variable':
+        return line_oz or prod_oz, packages
+    return prod_oz or line_oz, packages
+
+
+def _line_unit_price(price, qty, unit, prod_qty, prod_unit, label_type=None):
+    """Price per oz when the weight is known (_line_weight), else per package.
+    Returns (value, basis)."""
     if unit == 'gal' and qty:
         return price / qty, 'gal'   # fuel
-    packages = qty if unit == 'ea' and qty else 1
-    if unit in to_oz and qty:
-        oz = qty * to_oz[unit]
-    elif prod_unit in to_oz and prod_qty:
-        oz = packages * prod_qty * to_oz[prod_unit]
-    else:
+    oz, packages = _line_weight(qty, unit, prod_qty, prod_unit, label_type)
+    if not oz:
         return price / packages, 'each'
     return price / oz, 'oz'
 
@@ -17563,7 +17603,7 @@ def api_product_detail(pid):
     with _conn() as conn:
         prod = conn.execute(
             "SELECT p.id, p.name, p.quantity, p.unit, p.count AS package_count, p.storage, p.subcategory_id, "
-            "p.brand, p.size_text, p.upc, p.other_text, "
+            "p.brand, p.size_text, p.upc, p.other_text, p.label_type, "
             "s.name AS subcategory, p.zone, p.amazon_category, p.category_id, "
             "(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id AND COALESCE(ph.kind, 'front') = 'front') AS photo_id "
             "FROM products p LEFT JOIN subcategories s ON s.id = p.subcategory_id WHERE p.id=?", (pid,)).fetchone()
@@ -17589,7 +17629,7 @@ def api_product_detail(pid):
         lines = conn.execute(
             "SELECT i.id, i.receipt_id, i.product_id, i.quantity, i.unit, i.total_price, i.category, i.raw_text, "
             "COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10)) AS day, r.merchant, "
-            "p.name, p.quantity AS pq, p.unit AS pu, p.subcategory_id, p.zone, p.amazon_category, p.category_id "
+            "p.name, p.quantity AS pq, p.unit AS pu, p.label_type AS plt, p.subcategory_id, p.zone, p.amazon_category, p.category_id "
             "FROM receipt_items i JOIN receipts r ON r.id = i.receipt_id JOIN products p ON p.id = i.product_id "
             "WHERE r.kind = 'receipt' ORDER BY day DESC, i.id DESC").fetchall()
 
@@ -17600,7 +17640,7 @@ def api_product_detail(pid):
 
     def recent_unit_price(rows):
         """Average over the last three purchases, in the basis of the newest."""
-        pts = [_line_unit_price(r['total_price'], r['quantity'], r['unit'], r['pq'], r['pu'])
+        pts = [_line_unit_price(r['total_price'], r['quantity'], r['unit'], r['pq'], r['pu'], r['plt'])
                for r in rows if r['total_price'] > 0][:3]
         if not pts:
             return None, None
@@ -17610,9 +17650,11 @@ def api_product_detail(pid):
 
     purchases = []
     for ln in mine:
-        up, basis = _line_unit_price(ln['total_price'], ln['quantity'], ln['unit'], ln['pq'], ln['pu'])
+        up, basis = _line_unit_price(ln['total_price'], ln['quantity'], ln['unit'], ln['pq'], ln['pu'], ln['plt'])
+        oz, packages = _line_weight(ln['quantity'], ln['unit'], ln['pq'], ln['pu'], ln['plt'])
         purchases.append({'receipt_id': ln['receipt_id'], 'day': ln['day'], 'merchant': ln['merchant'],
                           'raw_text': ln['raw_text'], 'quantity': ln['quantity'], 'unit': ln['unit'],
+                          'oz': round(oz, 2) if oz else None, 'packages': packages,
                           'price': ln['total_price'], 'unit_price': round(up, 4), 'basis': basis})
 
     days = sorted({ln['day'] for ln in mine})

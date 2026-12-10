@@ -612,12 +612,20 @@ def open_db(path: str) -> sqlite3.Connection:
     # net weight in quantity/unit. Both come from a product photo.
     # brand, size_text (every size as printed), upc, other_text: read off the
     # package or entered on the product's page; '' is one cleared by hand.
-    for col in ("storage TEXT", "count INTEGER", "brand TEXT", "size_text TEXT", "upc TEXT", "other_text TEXT"):
+    # label_type: 'fixed' (the same package every time: its weight and count
+    # come from the product) or 'variable' (weighed and priced by the store,
+    # like a deli salad: each purchase's weight comes from its receipt line).
+    # NULL is not decided yet, treated as fixed; detect_variable_label() and
+    # reading the package's photos only ever change a NULL.
+    for col in ("storage TEXT", "count INTEGER", "brand TEXT", "size_text TEXT", "upc TEXT", "other_text TEXT",
+                "label_type TEXT"):
         try:
             conn.execute(f"ALTER TABLE products ADD COLUMN {col}")
             conn.commit()
         except sqlite3.OperationalError:
             pass  # column already exists
+    detect_variable_label(conn)
+    conn.commit()
     # Products are sorted into the zones on /zones (wc_zones; see
     # receipts.zones). The zones for products were added there once.
     if not conn.execute("SELECT 1 FROM settings WHERE key='product_zones_added'").fetchone():
@@ -831,6 +839,19 @@ def match_product(conn: sqlite3.Connection, name_key: str | None, description: s
     if name_key:
         conn.execute("INSERT OR REPLACE INTO product_keys (name_key, product_id) VALUES (?,?)", (name_key, pid))
     return pid
+
+
+def detect_variable_label(conn: sqlite3.Connection) -> int:
+    """Mark undecided products (label_type NULL) as variable-label when their
+    receipt lines print different weights (1.35 lb, 1.39 lb...): a fixed
+    package weighs the same every time. Returns how many were marked."""
+    cur = conn.execute("""
+        UPDATE products SET label_type='variable' WHERE label_type IS NULL AND id IN (
+            SELECT i.product_id FROM receipt_items i JOIN receipts r ON r.id = i.receipt_id
+            WHERE r.kind = 'receipt' AND i.unit IN ('oz', 'lb') AND i.quantity > 0
+            GROUP BY i.product_id
+            HAVING COUNT(DISTINCT ROUND(i.quantity * CASE i.unit WHEN 'lb' THEN 16 ELSE 1 END, 1)) >= 2)""")
+    return cur.rowcount   # committed by the caller
 
 
 def prune_products(conn: sqlite3.Connection) -> None:

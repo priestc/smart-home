@@ -592,6 +592,7 @@ def _store_result(conn: sqlite3.Connection, rid: int, data: dict) -> None:
         rows,
     )
     db.prune_products(conn)
+    db.detect_variable_label(conn)
     utility = usage = usage_unit = unit_price = lease_fee = reconnect_fee = None
     if bill:
         unit_price, lease_fee = data.get("unit_price"), data.get("lease_fee")
