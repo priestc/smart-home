@@ -90,7 +90,7 @@
   <!-- The time-window toolbar sticks while scrolling through both of these sections -->
   <div class="windowed">
   <!-- ═══════════════════ CLIMATE TRENDS ═══════════════════ -->
-    <div class="section-head"><h2>Climate trends</h2><span class="sub">The time window below drives these charts and the ones in Your home &mdash; hover one to see the same moment in all of them.</span></div>
+    <div class="section-head"><h2>Climate trends</h2><span class="sub">Every chart here shares the same time window &mdash; hover one to see the same moment in all of them.</span></div>
 
     <div class="toolbar">
       <div class="range-btns" id="range-btns">
@@ -139,18 +139,22 @@
       <div class="plot"><canvas id="c-cloud"></canvas></div><div class="note" id="n-cloud"></div><div class="chart-err" id="e-cloud"></div></div>
 
     </div>
-    <div style="height:2.2rem"></div>
+  </div>
+  <div style="height:2.2rem"></div>
 
   <!-- ═══════════════════ YOUR HOME ═══════════════════ -->
   <div class="section">
-    <div class="section-head"><h2>Your home</h2><span class="sub">How this house responds to the weather, rather than the weather itself. Same time window as the climate trends.</span></div>
+    <div class="section-head"><h2>Your home</h2><span class="sub">How this house responds to the weather, rather than the weather itself. These charts keep fixed axes.</span></div>
     <div class="chart-grid">
-    <div class="chart-wrap"><h3>Inside vs outside (&deg;F)<a href="/chart/differential">Differentials &rarr;</a></h3>
-      <div class="plot"><canvas id="c-io"></canvas></div><div class="note">Indoor average minus outside (shade).</div><div class="chart-err" id="e-io"></div></div>
-    <div class="chart-wrap"><h3>Sun on the east probe (&deg;F)</h3>
-      <div class="plot"><canvas id="c-east"></canvas></div><div class="note">East probe minus outside (shade).</div><div class="chart-err" id="e-east"></div></div>
+    <div class="chart-wrap"><h3>Inside vs outside through the year (&deg;F)<a href="/chart/differential">Differentials &rarr;</a></h3>
+      <div class="plot"><canvas id="c-io"></canvas></div>
+      <div class="note">Each day&rsquo;s indoor average minus outside (shade). Above zero the house is warmer than outside (heating season); below zero it&rsquo;s cooler (cooling season).</div>
+      <div class="chart-err" id="e-io"></div></div>
+    <div class="chart-wrap"><h3>East vs west patio through the day (&deg;F)</h3>
+      <div class="plot"><canvas id="c-east"></canvas></div>
+      <div class="note" id="n-east"></div>
+      <div class="chart-err" id="e-east"></div></div>
     </div>
-  </div>
   </div>
 
   <div class="section">
@@ -472,7 +476,7 @@ async function loadEvents() {
 // ───────────────────────── CLIMATE TRENDS ─────────────────────────
 // Every chart in a group shares an x-range and a cursor: hovering any of them
 // draws the same instant on all of them, each with its own readout.
-const groups = { recent: [], year: [], tod: [] };
+const groups = { recent: [], year: [], tod: [], calendar: [] };
 const hover = { group: null, x: null };
 const Y_AXIS_WIDTH = 58;   // fixed, so stacked charts' time axes line up exactly
 let shadeOn = true, solar = null;   // solar: {points:[{t,w}], max_w, bucket_ms}
@@ -704,8 +708,6 @@ const tipSigned = it => it.p.parity ? '<b>Parity</b> (equal)' : `${esc(it.ds.lab
 
 const cTemp = makeChart('c-temp', 'recent', { yFmt: v => (+v).toFixed(0) + '°', shade: true, tipFmt: tipDeg, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
 const cHum  = makeChart('c-hum',  'recent', { yFmt: v => v + '%', shade: true, tipFmt: it => `${esc(it.ds.label)}: ${it.p.y.toFixed(1)}%`, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
-const cIO   = makeChart('c-io',   'recent', { yFmt: v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°', shade: true, tipFmt: tipSigned, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
-const cEast = makeChart('c-east', 'recent', { yFmt: v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°', shade: true, tipFmt: tipSigned, timeFmt: t => fmtWhen(rangeDays)(t), maxDist: maxDistRecent });
 const cSun  = makeChart('c-sun',  'recent', { yFmt: v => v + '%', yMin: 0, legend: false,
   tipFmt: it => `Sunlight ${Math.round(it.p.y)}% of peak`,
   timeFmt: t => fmtWhen(rangeDays)(t), maxDist: () => Math.max(1.5 * Math.max(bucketMin(), 5) * 60000, 15 * 60000) });
@@ -759,6 +761,86 @@ function drawTypical() {
   cTod.update('none');
 }
 
+// ── Your home: fixed axes, independent of the time window ──
+const signedDeg = v => (v > 0 ? '+' : '') + (+v).toFixed(0) + '°';
+const cIO = makeChart('c-io', 'calendar', { yFmt: signedDeg, tipFmt: tipSigned,
+  timeFmt: t => new Date(t).toLocaleDateString([], { month: 'long', day: 'numeric' }), maxDist: 1.5 * 86400000 });
+// Time of day, on the same clock as "Typical day by month" so the cursor lines them up
+const cEast = makeChart('c-east', 'tod', { yFmt: signedDeg, legend: true, timeFmt: todFmt, maxDist: TYPICAL_BUCKET * 60000,
+  tipFmt: it => it.p.parity ? '<b>Both patios equal</b>' : `${esc(it.ds.label)} by ${Math.abs(it.p.y).toFixed(1)}°F` });
+const WEST_COLOR = '#9b4dca';
+
+async function loadHome() {
+  // Inside vs outside: daily averages, every year laid over one January–December axis
+  try {
+    const rows = await fetchJSON('/api/history/year?bucket_minutes=1440');
+    const days = {};   // year → 'MM-DD' → {out, ins:[]}
+    for (const r of rows) {
+      if (r.temp_f == null) continue;
+      const md = String(r.ts).slice(5, 10);
+      const d = ((days[r.year] ??= {})[md] ??= { out: null, ins: [] });
+      if (r.label === 'outside-shade') d.out = r.temp_f;
+      else if (isIndoor(r.label)) d.ins.push(r.temp_f);
+    }
+    const years = Object.keys(days).sort();
+    const ds = [];
+    years.forEach((y, yi) => {
+      const pts = Object.entries(days[y]).filter(([, d]) => d.out != null && d.ins.length)
+        .map(([md, d]) => ({ x: new Date(2000, +md.slice(0, 2) - 1, +md.slice(3, 5), 12).getTime(),
+                             y: d.ins.reduce((a, b) => a + b, 0) / d.ins.length - d.out }))
+        .sort((a, b) => a.x - b.x);
+      const sp = splitSigned(gapify(pts, 2.5 * 86400000));
+      const latest = yi === years.length - 1, sfx = years.length > 1 ? ' ' + y : '';
+      const style = { borderWidth: latest ? 2 : 1.25, borderDash: latest ? [] : [4, 3] };
+      ds.push(line('io-warm' + sfx, 'Warmer inside' + sfx, sp.pos, COLOR.warmer, { ...style, fill: latest ? 'origin' : false, backgroundColor: 'rgba(231,76,60,.10)' }));
+      ds.push(line('io-cool' + sfx, 'Cooler inside' + sfx, sp.neg, COLOR.cooler, { ...style, fill: latest ? 'origin' : false, backgroundColor: 'rgba(41,128,185,.10)', noTipParity: true }));
+    });
+    cIO.data.datasets = ds;
+    setChartError(cIO, ds.length ? '' : 'No days with both indoor and outside readings yet.');
+    clearError('inside vs outside');
+  } catch (e) {
+    cIO.data.datasets = [];
+    setChartError(cIO, 'Couldn’t load: ' + e.message); showError('inside vs outside', e.message);
+  }
+  Object.assign(cIO.options.scales.x, { min: new Date(2000, 0, 1).getTime(), max: new Date(2001, 0, 1).getTime() });
+  cIO.options.scales.x.time.unit = 'month';
+  cIO.options.scales.x.time.displayFormats = { month: 'MMM' };
+  cIO.update('none');
+
+  // East vs west patio: a typical day over only the days both probes have been recording
+  try {
+    const first = await fetchJSON('/api/history?label=outside-shade-west&limit=1');
+    if (!first.length) throw new Error('the west probe has no readings yet');
+    const since = first[0].ts;
+    const rows = await fetchJSON(`/api/history/typical-day?range_type=all&sensors=all&bucket_minutes=${TYPICAL_BUCKET}&start=${encodeURIComponent(new Date(parseTs(since)).toISOString())}`);
+    const east = new Map(), west = new Map();
+    for (const r of rows) {
+      if (r.temp_f == null) continue;
+      if (r.label === 'outside-shade-east') east.set(minuteOfDay(r.ts), r.temp_f);
+      else if (r.label === 'outside-shade-west') west.set(minuteOfDay(r.ts), r.temp_f);
+    }
+    const base = new Date(2000, 0, 1).getTime();
+    const pts = [...east].filter(([m]) => west.has(m)).sort((a, b) => a[0] - b[0]).map(([m, e]) => ({ x: base + m * 60000, y: e - west.get(m) }));
+    const sp = splitSigned(gapify(pts, 3 * TYPICAL_BUCKET * 60000));
+    cEast.data.datasets = [
+      line('patio-east', 'East patio warmer', sp.pos, COLOR.east, { fill: 'origin', backgroundColor: 'rgba(224,120,32,.12)' }),
+      line('patio-west', 'West patio warmer', sp.neg, WEST_COLOR, { fill: 'origin', backgroundColor: 'rgba(155,77,202,.12)', noTipParity: true }),
+    ];
+    const nDays = Math.max(1, Math.round((Date.now() - parseTs(since)) / 86400000));
+    document.getElementById('n-east').textContent = `East probe minus west probe, averaged time of day by time of day over the ${nDays} day${nDays > 1 ? 's' : ''} both have been recording (since ${new Date(parseTs(since)).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}).`;
+    setChartError(cEast, pts.length ? '' : 'No times of day with readings from both probes yet.');
+    clearError('east vs west patio');
+  } catch (e) {
+    cEast.data.datasets = [];
+    setChartError(cEast, 'Couldn’t load: ' + e.message); showError('east vs west patio', e.message);
+  }
+  const base = new Date(2000, 0, 1).getTime();
+  Object.assign(cEast.options.scales.x, { min: base, max: base + 86400000 });
+  cEast.options.scales.x.time.unit = 'hour';
+  cEast.options.scales.x.ticks.maxTicksLimit = 9;
+  cEast.update('none');
+}
+
 function setChartError(ch, msg) { if (ch.$err) ch.$err.textContent = msg ? '⚠ ' + msg : ''; }
 
 let trendsSeq = 0;
@@ -795,7 +877,7 @@ async function loadTrends() {
   key.style.display = shadeOn && solar && solar.max_w ? 'flex' : 'none';
   document.getElementById('solar-key-max').textContent = solar && solar.max_w ? '100% of peak' : '';
 
-  const sensorCharts = [cTemp, cHum, cIO, cEast];
+  const sensorCharts = [cTemp, cHum];
   if (hist.status === 'rejected') {
     for (const ch of sensorCharts) { ch.data.datasets = []; setChartError(ch, 'Couldn’t load readings: ' + hist.reason.message); }
     showError('sensor history', hist.reason.message);
@@ -812,7 +894,6 @@ async function loadTrends() {
 
     const outT = seriesFor(rows, 'outside-shade', 'temp_f');
     const inT = averageOf(rows, isIndoor, 'temp_f');
-    const eastT = seriesFor(rows, 'outside-shade-east', 'temp_f');
     cTemp.data.datasets = [
       line('outside', 'Outside (shade)', G(outT), COLOR.outside),
       line('indoor', 'Indoor average', G(inT), COLOR.indoor, { borderWidth: 2.5 }),
@@ -824,18 +905,6 @@ async function loadTrends() {
       line('indoor', 'Indoor average', G(averageOf(rows, isIndoor, 'humidity')), COLOR.indoor, { borderWidth: 2.5 }),
       ...rooms.map(l => line(l, prettyRoom(l), G(seriesFor(rows, l, 'humidity')), roomColor(l), { borderWidth: 1.5 })),
     ];
-    const io = splitSigned(G(difference(inT, outT)));
-    cIO.data.datasets = [
-      line('io-warm', 'Warmer inside', io.pos, COLOR.warmer, { fill: 'origin', backgroundColor: 'rgba(231,76,60,.10)' }),
-      line('io-cool', 'Cooler inside', io.neg, COLOR.cooler, { fill: 'origin', backgroundColor: 'rgba(41,128,185,.10)' }),
-    ];
-    const es = splitSigned(G(difference(eastT, outT)));
-    cEast.data.datasets = [
-      line('east-warm', 'Warmer in sun', es.pos, COLOR.warmer, { fill: 'origin', backgroundColor: 'rgba(231,76,60,.10)' }),
-      line('east-cool', 'Cooler in sun', es.neg, COLOR.cooler, { fill: 'origin', backgroundColor: 'rgba(41,128,185,.10)' }),
-    ];
-    // a parity point appears in both halves; only report it once
-    [cIO, cEast].forEach(ch => { ch.data.datasets[1].noTipParity = true; });
     if (!outT.length) setChartError(cTemp, 'No outside (shade) readings in this window.');
   }
   const unit = rangeDays < 0.5 ? 'minute' : rangeDays <= 1 ? 'hour' : 'day';
@@ -906,6 +975,8 @@ setInterval(loadSun, 5 * 60000);
 setInterval(loadEvents, 60000);
 setInterval(() => { if (endMs == null) loadTrends(); }, 60000);
 setInterval(loadYear, 60 * 60000);
+loadHome();
+setInterval(loadHome, 60 * 60000);
 </script>
 </body>
 </html>
