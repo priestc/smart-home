@@ -16494,6 +16494,11 @@ _PRODUCT_PAGE = r"""<!DOCTYPE html>
     .nf-actions { display: flex; gap: .5rem; align-items: center; margin-top: .7rem; flex-wrap: wrap; }
     .nf-actions button { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .35rem .8rem; font-size: .82rem; cursor: pointer; }
     .nf-actions button.primary { background: #2e7dd4; border-color: #2e7dd4; color: #fff; }
+    .nf-drop { margin-top: .8rem; border: 2px dashed #c9d3de; border-radius: 8px; padding: .7rem; text-align: center; font-size: .82rem; color: #7a90a8; }
+    .nf-drop.busy { opacity: .6; }
+    #nf-card.drag { outline: 3px dashed #2e7dd4; outline-offset: -6px; background: #f0f6fd; }
+    #nf-card.drag .nf-drop { border-color: #2e7dd4; color: #2e7dd4; }
+    .nf-pick { color: #2e7dd4; cursor: pointer; text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -16582,7 +16587,9 @@ function render(d) {
         Only products priced the same way are compared.</div>`;
   }
 
-  const nutrition = labelHTML(d) + `<div class="card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div></div>`;
+  const nutrition = labelHTML(d) + `<div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div>
+    <div class="nf-drop" id="nf-drop">Drop a photo of the Nutrition Facts panel here, or
+      <label class="nf-pick">choose one<input type="file" id="nf-file" accept="image/*" hidden></label>. It\u2019s read into the facts above.</div></div>`;
   const rows = d.purchases.map(x => `<tr>
     <td>${fmtDate(x.day)}</td><td>${esc(x.merchant || '—')}</td><td class="raw">${esc(x.raw_text || '')}</td>
     <td class="num">${x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : ''}</td>
@@ -16745,6 +16752,50 @@ document.addEventListener('click', async e => {
     showNetworkError('Could not save the nutrition facts: ' + err.message);
     e.target.disabled = false;
   }
+});
+
+// A photo of the Nutrition Facts panel dropped on (or chosen in) the card is
+// uploaded as this product's nutrition photo; reading it fills in the facts.
+async function uploadNutrition(file) {
+  if (!file) return;
+  if (!file.type.startsWith('image/')) { showNetworkError(`${file.name || 'That file'} isn\u2019t an image`); return; }
+  const drop = document.getElementById('nf-drop');
+  if (drop) { drop.classList.add('busy'); drop.textContent = 'Uploading\u2026'; }
+  try {
+    const r = await fetch(`/api/product-photos?product_id=${PID}&kind=nutrition`,
+                          {method: 'POST', headers: {'Content-Type': file.type}, body: file});
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    editingNutrition = false;
+  } catch (err) {
+    showNetworkError('Could not upload the Nutrition Facts photo: ' + err.message);
+  }
+  loadProduct();
+}
+const inNfCard = e => e.target.closest && e.target.closest('#nf-card');
+document.addEventListener('dragover', e => {
+  const card = inNfCard(e);
+  if (!card || !e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  card.classList.add('drag');
+});
+document.addEventListener('dragleave', e => {
+  const card = inNfCard(e);
+  if (card && !card.contains(e.relatedTarget)) card.classList.remove('drag');
+});
+document.addEventListener('drop', e => {
+  const card = inNfCard(e);
+  if (!card) return;
+  e.preventDefault();
+  card.classList.remove('drag');
+  const files = [...e.dataTransfer.files];
+  if (!files.length) { showNetworkError('Nothing was dropped that could be uploaded; drop an image file'); return; }
+  if (files.length > 1) showNetworkError('Only the first of the dropped files was uploaded');
+  uploadNutrition(files[0]);
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'nf-file') uploadNutrition(e.target.files[0]);
 });
 
 // Reading the picture with the vision model (brand, size, UPC...). Pictures
