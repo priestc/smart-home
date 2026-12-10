@@ -249,13 +249,44 @@ def _now() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+HEIC_TYPES = {"image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"}
+_HEIC_BRANDS = {b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"}
+
+
+def is_heic(image: bytes) -> bool:
+    """An HEIC/HEIF file (an ISO media file with an HEIF brand), whatever type
+    the browser called it (it often sends no type for one)."""
+    return len(image) >= 12 and image[4:8] == b"ftyp" and image[8:12] in _HEIC_BRANDS
+
+
+def heic_to_jpeg(image: bytes) -> bytes:
+    """iPhone photos are HEIC; browsers can't show them and the model wants
+    JPEG, so they're converted (turned upright) when uploaded."""
+    import io
+    try:
+        import pillow_heif
+        from PIL import Image, ImageOps
+    except ImportError as e:
+        raise PhotoError(f"Can't convert HEIC images: {e} (pip install pillow-heif)")
+    pillow_heif.register_heif_opener()
+    try:
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(image)))
+        out = io.BytesIO()
+        img.convert("RGB").save(out, "JPEG", quality=92)
+    except Exception as e:
+        raise PhotoError(f"Could not read the HEIC image: {e}")
+    return out.getvalue()
+
+
 def save_upload(db_path: str, image: bytes, media_type: str, kind: str | None = None,
                 together: bool = False) -> int:
     """Store the photo and create a 'processing' row. Returns its id.
     `together`: one of a set read with the product's other photos."""
+    if media_type in HEIC_TYPES or is_heic(image):
+        image, media_type = heic_to_jpeg(image), "image/jpeg"
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(media_type)
     if ext is None:
-        raise PhotoError(f"Unsupported image type {media_type!r}; send JPEG, PNG or WebP")
+        raise PhotoError(f"Unsupported image type {media_type!r}; send JPEG, PNG, WebP or HEIC")
     if kind is not None and kind not in KINDS:
         raise PhotoError(f"kind must be one of: {', '.join(KINDS)}")
     conn = sqlite3.connect(db_path, timeout=30)

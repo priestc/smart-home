@@ -16589,7 +16589,7 @@ function render(d) {
 
   const nutrition = labelHTML(d) + `<div class="card" id="nf-card"><h2>Nutrition Facts</h2><div id="nutrition">${nutritionHTML(d)}</div>
     <div class="nf-drop" id="nf-drop">Drop a photo of the Nutrition Facts panel here, or
-      <label class="nf-pick">choose one<input type="file" id="nf-file" accept="image/*" hidden></label>. It\u2019s read into the facts above.</div></div>`;
+      <label class="nf-pick">choose one<input type="file" id="nf-file" accept="image/*,.heic,.heif" hidden></label>. It\u2019s read into the facts above.</div></div>`;
   const rows = d.purchases.map(x => `<tr>
     <td>${fmtDate(x.day)}</td><td>${esc(x.merchant || '—')}</td><td class="raw">${esc(x.raw_text || '')}</td>
     <td class="num">${x.quantity != null ? `${+x.quantity} ${esc(x.unit || '')}` : ''}</td>
@@ -16758,12 +16758,15 @@ document.addEventListener('click', async e => {
 // uploaded as this product's nutrition photo; reading it fills in the facts.
 async function uploadNutrition(file) {
   if (!file) return;
-  if (!file.type.startsWith('image/')) { showNetworkError(`${file.name || 'That file'} isn\u2019t an image`); return; }
+  // Chrome gives HEIC files (from an iPhone) no type; the server converts them to JPEG
+  const heic = /\.(heic|heif)$/i.test(file.name || '');
+  const type = file.type || (heic ? 'image/heic' : '');
+  if (!type.startsWith('image/')) { showNetworkError(`${file.name || 'That file'} isn\u2019t an image`); return; }
   const drop = document.getElementById('nf-drop');
   if (drop) { drop.classList.add('busy'); drop.textContent = 'Uploading\u2026'; }
   try {
     const r = await fetch(`/api/product-photos?product_id=${PID}&kind=nutrition`,
-                          {method: 'POST', headers: {'Content-Type': file.type}, body: file});
+                          {method: 'POST', headers: {'Content-Type': type}, body: file});
     const data = await r.json().catch(() => null);
     if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
     editingNutrition = false;
