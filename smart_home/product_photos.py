@@ -548,13 +548,12 @@ def clean_nutrition(data: dict) -> tuple[dict, str | None]:
 # front label gives the name and storage (and the size, when it's printed
 # there); the net weight photo gives only the size. Read in the order taken,
 # so the net weight photo (taken after the label) has the last word on size.
+# Printed details kept on the product as text
+PACKAGE_TEXT_FIELDS = ("brand", "size_text", "upc", "other_text")
 AUTO_APPLY = {
     "front": ("name", "quantity", "count", "storage", *PACKAGE_TEXT_FIELDS),
     "net_weight": ("quantity", "count"),
 }
-
-
-PACKAGE_TEXT_FIELDS = ("brand", "size_text", "upc", "other_text")
 
 
 def apply_info(conn: sqlite3.Connection, product_id: int, info: dict,
