@@ -1144,13 +1144,15 @@ def history_typical_day():
       days: 7 or 30 (when range_type=days)
       month: 1-12 (when range_type=month)
       bucket_minutes: default 10
+      start: only readings from this time on (optional)
+      sensors: 'all' to include the outside-shade-east/west probes (optional)
     """
     import datetime as _dt
     range_type = request.args.get("range_type", "all")
     bucket_minutes = max(1, request.args.get("bucket_minutes", 10, type=int))
     bucket_secs = bucket_minutes * 60
 
-    where_parts = ["temp_f IS NOT NULL", "label IS NOT NULL", _HIDE_PROBES]
+    where_parts = ["temp_f IS NOT NULL", "label IS NOT NULL", _sensor_filter()]
     params = [bucket_secs, bucket_secs]
 
     if range_type == "days":
@@ -1160,6 +1162,10 @@ def history_typical_day():
         month = max(1, min(12, request.args.get("month", 1, type=int)))
         where_parts.append("strftime('%m', ts) = ?")
         params.append(f"{month:02d}")
+    start = _arg_ts("start")
+    if start:
+        where_parts.append("ts >= ?")
+        params.append(start)
 
     where_sql = " AND ".join(where_parts)
 
