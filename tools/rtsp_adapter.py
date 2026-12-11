@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""RTSP -> HTTP snapshot adapter.
+"""RTSP -> HTTP snapshot adapter (and optional recorder).
 
-Decodes an RTSP stream with ffmpeg into a continuously-overwritten latest.jpg
-(1 fps) and serves it over HTTP so smart-home can treat the camera as an
-ordinary pull-snapshot camera. A watchdog restarts ffmpeg if the stream drops.
+A single ffmpeg holds the one RTSP session to the camera and fans it out to
+both outputs at once (a tee): a continuously-overwritten latest.jpg (1 fps),
+served over HTTP so smart-home can treat the camera as an ordinary pull-snapshot
+camera, and -- when REC_DIR is set -- segmented MP4 recordings. A watchdog
+restarts ffmpeg if the stream drops.
+
+Why one ffmpeg for both: this camera's RTSP server drops the control channel
+under concurrent sessions. Pulling snapshots and recording as two separate
+ffmpeg connections put two continuous sessions on it and triggered periodic
+"CSeq N expected, 0 received" freezes. One session avoids that entirely.
 
 Endpoints (same contract as the emulator bridge, so the 'window' camera can be
 repointed here with no other change):
@@ -18,6 +25,8 @@ Config via env:
   RTSP_IO_TIMEOUT_S   ffmpeg socket I/O timeout, default 15
   RTSP_STALE_KILL_S   kill+respawn ffmpeg if no fresh frame for this long, default 25
   RTSP_STALE_SERVE_S  /snapshot returns 503 if newest frame is older, default 30
+  REC_DIR             if set, also record segmented MP4s into this dir
+  REC_SEGMENT_S       segment length in seconds, default 300
 
 Errors are never swallowed: ffmpeg stderr is logged and surfaced via /health and
 /vitals; /snapshot returns 500 when no frame exists and 503 when the newest frame
@@ -40,6 +49,8 @@ FPS = os.environ.get("RTSP_FPS", "1")
 IO_TIMEOUT_S = float(os.environ.get("RTSP_IO_TIMEOUT_S", "15"))
 STALE_KILL_S = float(os.environ.get("RTSP_STALE_KILL_S", "25"))
 STALE_SERVE_S = float(os.environ.get("RTSP_STALE_SERVE_S", "30"))
+REC_DIR = os.environ.get("REC_DIR", "").strip()
+REC_SEGMENT_S = os.environ.get("REC_SEGMENT_S", "300")
 WORKDIR = tempfile.mkdtemp(prefix="rtsp_adapter_")
 LATEST = os.path.join(WORKDIR, "latest.jpg")
 
@@ -59,11 +70,29 @@ def run_ffmpeg():
             # ffmpeg block forever instead of exiting, so it never restarts.
             "-timeout", str(int(IO_TIMEOUT_S * 1_000_000)),
             "-i", RTSP_URL,
-            "-an", "-vf", f"fps={FPS}", "-q:v", "3",
-            "-update", "1", "-y", LATEST,
             "-loglevel", "warning",
         ]
-        print(f"[rtsp-adapter] starting ffmpeg -> {LATEST}", flush=True)
+        # Output 1: the 1-fps snapshot JPEG (decoded + re-encoded).
+        cmd += [
+            "-map", "0:v:0", "-an", "-r", FPS, "-q:v", "3",
+            "-update", "1", "-y", LATEST,
+        ]
+        # Output 2 (optional): segmented recording, stream-copied so it adds no
+        # decode cost and stays crash-resilient (fragmented MP4). Same single
+        # RTSP session as the snapshot output above.
+        if REC_DIR:
+            seg = os.path.join(REC_DIR, "window-%Y%m%d-%H%M%S.mp4")
+            cmd += [
+                "-map", "0:v:0", "-an", "-c:v", "copy",
+                "-f", "segment", "-segment_time", REC_SEGMENT_S,
+                "-segment_format", "mp4",
+                "-segment_format_options",
+                "movflags=+frag_keyframe+empty_moov+default_base_moof",
+                "-reset_timestamps", "1", "-strftime", "1",
+                seg,
+            ]
+        print(f"[rtsp-adapter] starting ffmpeg -> {LATEST}"
+              f"{' + recording ' + REC_DIR if REC_DIR else ''}", flush=True)
         try:
             proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
             _proc = proc
@@ -112,6 +141,21 @@ def frame_age():
         return None
 
 
+def rec_segment_age():
+    """Seconds since the newest recording segment was last written, or None."""
+    if not REC_DIR:
+        return None
+    try:
+        newest = max(
+            (os.path.getmtime(os.path.join(REC_DIR, f))
+             for f in os.listdir(REC_DIR) if f.endswith(".mp4")),
+            default=None,
+        )
+    except OSError:
+        return None
+    return None if newest is None else time.time() - newest
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def _send(self, code, body, ctype):
         self.send_response(code)
@@ -131,12 +175,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "free_heap_kb": None, "psram_total_kb": None,
                 "frame_age_s": round(age, 1) if age is not None else None,
                 "ffmpeg_restarts": _restarts,
+                "recording": bool(REC_DIR),
+                "rec_segment_age_s": (round(seg, 1) if (seg := rec_segment_age()) is not None else None),
             }).encode()
             self._send(200, body, "application/json")
             return
         if path == "/health":
             age = frame_age()
             body = (f"ffmpeg_alive={_ffmpeg_alive} frame_age={age} "
+                    f"recording={bool(REC_DIR)} rec_segment_age={rec_segment_age()} "
                     f"restarts={_restarts} last_stderr={_last_stderr!r}\n").encode()
             self._send(200, body, "text/plain")
             return
@@ -175,6 +222,8 @@ if __name__ == "__main__":
     if not RTSP_URL:
         print("ERROR: set RTSP_URL env var", file=sys.stderr)
         sys.exit(2)
+    if REC_DIR:
+        os.makedirs(REC_DIR, exist_ok=True)
     threading.Thread(target=run_ffmpeg, daemon=True).start()
     threading.Thread(target=stall_watchdog, daemon=True).start()
     with ThreadingHTTPServer(("0.0.0.0", PORT), Handler) as httpd:
