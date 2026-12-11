@@ -49,6 +49,14 @@ FPS = os.environ.get("RTSP_FPS", "1")
 IO_TIMEOUT_S = float(os.environ.get("RTSP_IO_TIMEOUT_S", "15"))
 STALE_KILL_S = float(os.environ.get("RTSP_STALE_KILL_S", "25"))
 STALE_SERVE_S = float(os.environ.get("RTSP_STALE_SERVE_S", "30"))
+# Grace after a (re)start before the watchdog may judge staleness. latest.jpg
+# keeps its old mtime across a restart, so frame_age is already large the moment
+# a new ffmpeg starts; without this grace the watchdog would kill every fresh
+# ffmpeg before it can connect and produce its first frame (a restart spiral).
+STARTUP_GRACE_S = float(os.environ.get("RTSP_STARTUP_GRACE_S", "35"))
+# How long to wait after SIGTERM (for ffmpeg to send RTSP TEARDOWN, so the
+# camera frees the session) before SIGKILL.
+TERM_GRACE_S = float(os.environ.get("RTSP_TERM_GRACE_S", "8"))
 REC_DIR = os.environ.get("REC_DIR", "").strip()
 REC_SEGMENT_S = os.environ.get("REC_SEGMENT_S", "300")
 WORKDIR = tempfile.mkdtemp(prefix="rtsp_adapter_")
@@ -59,10 +67,11 @@ _restarts = 0
 _last_stderr = ""
 _ffmpeg_alive = False
 _proc = None  # current ffmpeg Popen, for the stall watchdog to kill
+_ff_start_ts = 0.0  # when the current ffmpeg started (for the startup grace)
 
 
 def run_ffmpeg():
-    global _restarts, _last_stderr, _ffmpeg_alive, _proc
+    global _restarts, _last_stderr, _ffmpeg_alive, _proc, _ff_start_ts
     while True:
         cmd = [
             "ffmpeg", "-nostdin", "-rtsp_transport", "tcp",
@@ -96,6 +105,7 @@ def run_ffmpeg():
         try:
             proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
             _proc = proc
+            _ff_start_ts = time.time()
             _ffmpeg_alive = True
             # drain stderr so it never blocks; keep the last line for diagnostics
             for raw in proc.stderr:
@@ -120,16 +130,33 @@ def stall_watchdog():
     The -timeout flag handles most half-open sockets, but belt-and-suspenders:
     if the newest frame goes older than STALE_KILL_S while ffmpeg is still
     'alive', the decode has wedged -- kill it so run_ffmpeg() respawns.
+
+    Two guards keep this from spiralling:
+      * a STARTUP_GRACE_S window after each (re)start, because latest.jpg keeps
+        its old mtime across a restart -- without the grace the watchdog would
+        kill a fresh ffmpeg before it ever connects; and
+      * SIGTERM first (so ffmpeg sends RTSP TEARDOWN and the camera frees the
+        session) before SIGKILL, so a kill can't leak a session on the camera.
     """
     while True:
         time.sleep(5)
         proc = _proc
+        if proc is None or not _ffmpeg_alive:
+            continue
+        if time.time() - _ff_start_ts < STARTUP_GRACE_S:
+            continue  # let a fresh ffmpeg connect and emit its first frame
         age = frame_age()
-        if proc is not None and _ffmpeg_alive and age is not None and age > STALE_KILL_S:
+        if age is not None and age > STALE_KILL_S:
             print(f"[rtsp-adapter] watchdog: frame_age={age:.0f}s > {STALE_KILL_S}s; "
-                  f"killing wedged ffmpeg", flush=True)
+                  f"terminating wedged ffmpeg (graceful TEARDOWN)", flush=True)
             try:
-                proc.kill()
+                proc.terminate()  # SIGTERM -> ffmpeg tears the RTSP session down
+                try:
+                    proc.wait(timeout=TERM_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    print("[rtsp-adapter] watchdog: TEARDOWN timed out; SIGKILL",
+                          flush=True)
+                    proc.kill()
             except Exception as e:
                 print(f"[rtsp-adapter] watchdog kill failed: {e}", flush=True)
 
