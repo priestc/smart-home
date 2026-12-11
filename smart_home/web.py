@@ -7253,7 +7253,7 @@ _CAMERA_PAGE = """\
     <div class="canvas-wrap">
       <canvas id="canvas"></canvas>
     </div>
-    <p class="hint" id="hint">Click on the frame to place polygon points. Click near the first point to close. Escape to cancel.</p>
+    <p class="hint" id="hint">Click on the frame to place polygon points. Click near the first point to close. Escape to cancel. Select a zone, then drag its corner handles to reshape it. Remember to Save Zones.</p>
     <div class="controls">
       <button class="btn" onclick="refreshFrame()">&#8635; Refresh Frame</button>
       <button class="btn" id="btn-cancel" onclick="cancelDraw()" style="display:none">Cancel</button>
@@ -7299,6 +7299,9 @@ let zones = [], selectedIdx = -1;
 // Polygon drawing state
 let drawing = false, currentPoly = [], mousePos = null;
 const CLOSE_RADIUS = 0.02; // normalized distance to snap-close
+let draggingVertex = null;  // {zi, pi} while dragging an existing vertex
+let suppressClick = false;  // skip the click event that trails a vertex drag
+const VERTEX_GRAB = 0.02;   // normalized radius to grab a vertex handle
 
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
@@ -7339,14 +7342,64 @@ function pointInPolygon(px, py, points) {
   return inside;
 }
 
+// Nearest grabbable vertex to (px,py): the selected zone wins, then topmost.
+function findVertexAt(px, py) {
+  const order = [];
+  if (selectedIdx >= 0) order.push(selectedIdx);
+  for (let i = zones.length - 1; i >= 0; i--) if (i !== selectedIdx) order.push(i);
+  for (const zi of order) {
+    const pts = (zones[zi] && zones[zi].points) || [];
+    for (let pi = 0; pi < pts.length; pi++) {
+      if (dist(px, py, pts[pi][0], pts[pi][1]) < VERTEX_GRAB) return { zi, pi };
+    }
+  }
+  return null;
+}
+
+// Grab a vertex (if any) on mousedown so it can be dragged. Selecting its zone
+// here, and suppressing the trailing click, keeps this from also starting or
+// re-selecting a polygon.
+canvas.addEventListener("mousedown", e => {
+  if (drawing) return;
+  const [px, py] = clientToCanvas(e);
+  const hit = findVertexAt(px, py);
+  if (hit) {
+    draggingVertex = hit;
+    if (selectedIdx !== hit.zi) selectZone(hit.zi);
+    e.preventDefault();
+  }
+});
+
 canvas.addEventListener("mousemove", e => {
   mousePos = clientToCanvas(e);
-  if (drawing) redraw();
+  if (draggingVertex) {
+    const z = zones[draggingVertex.zi];
+    z.points[draggingVertex.pi] = [
+      Math.min(1, Math.max(0, mousePos[0])),
+      Math.min(1, Math.max(0, mousePos[1])),
+    ];
+    redraw();
+    return;
+  }
+  if (drawing) { redraw(); return; }
+  // Hover affordance: show a move cursor over a grabbable handle.
+  canvas.style.cursor = findVertexAt(mousePos[0], mousePos[1]) ? "move" : "crosshair";
+});
+
+// mouseup on window so releasing outside the canvas still ends the drag.
+window.addEventListener("mouseup", () => {
+  if (draggingVertex) {
+    draggingVertex = null;
+    suppressClick = true;   // the click that follows must not add/select
+    renderZoneList();
+    redraw();
+  }
 });
 
 canvas.addEventListener("mouseleave", () => { mousePos = null; });
 
 canvas.addEventListener("click", e => {
+  if (suppressClick) { suppressClick = false; return; }
   const [px, py] = clientToCanvas(e);
 
   if (drawing) {
@@ -7387,7 +7440,7 @@ function cancelDraw() {
   drawing = false;
   currentPoly = [];
   document.getElementById("btn-cancel").style.display = "none";
-  document.getElementById("hint").textContent = "Click on the frame to place polygon points. Click near the first point to close. Escape to cancel.";
+  document.getElementById("hint").textContent = "Click on the frame to place polygon points. Click near the first point to close. Escape to cancel. Select a zone, then drag its corner handles to reshape it. Remember to Save Zones.";
   redraw();
 }
 
@@ -7401,7 +7454,7 @@ function finishPolygon() {
   drawing = false;
   currentPoly = [];
   document.getElementById("btn-cancel").style.display = "none";
-  document.getElementById("hint").textContent = "Click on the frame to place polygon points. Click near the first point to close. Escape to cancel.";
+  document.getElementById("hint").textContent = "Click on the frame to place polygon points. Click near the first point to close. Escape to cancel. Select a zone, then drag its corner handles to reshape it. Remember to Save Zones.";
   renderZoneList();
   redraw();
 }
@@ -7428,12 +7481,18 @@ function redraw() {
     ctx.lineWidth = sel ? lw * 2 : lw;
     ctx.setLineDash([]);
     ctx.stroke();
-    // Vertex dots
+    // Vertex dots. For the selected zone they are larger with a white ring so
+    // they read as draggable handles.
     z.points.forEach(([px, py]) => {
       ctx.beginPath();
-      ctx.arc(px * cw, py * ch, sel ? lw * 2.5 : lw * 1.5, 0, Math.PI * 2);
+      ctx.arc(px * cw, py * ch, sel ? lw * 3 : lw * 1.5, 0, Math.PI * 2);
       ctx.fillStyle = color;
       ctx.fill();
+      if (sel) {
+        ctx.strokeStyle = "#fff";
+        ctx.lineWidth = lw;
+        ctx.stroke();
+      }
     });
     // Label
     const cx = z.points.reduce((s, p) => s + p[0], 0) / z.points.length;
