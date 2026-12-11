@@ -1,8 +1,53 @@
 # Getting video from the Amcrest LINK window camera into smart-home
 
+## ✅ SOLVED (2026-12-11): native RTSP via the AMLINK Pro app
+
+Amcrest is rebranding to **AMLINK**, and the new **AMLINK Pro** app (official; on the
+App Store / Play Store) adds **per-camera RTSP** to this exact camera. Enabling it gives
+a normal LAN RTSP stream — no cloud, no app, no emulator. This is the clean solution.
+
+**How it was enabled:**
+1. Updated the camera firmware (1.0.0.25 → 1.0.0.144) when the LINK app prompted.
+2. Installed **AMLINK Pro**, signed in with the existing account (settings synced over).
+3. Camera → settings → **General → RTSP → enable**. (Trade-off: enabling RTSP
+   **disables Amcrest cloud storage + cloud events** — fine for a local-first setup.)
+4. The app's RTSP screen shows the exact link and its parts.
+
+**The stream (confirmed with ffprobe on tank2), creds redacted:**
+- `rtsp://<user>:<pass>@192.168.1.194:554/live0` — main, h264 **2304×1296** (2K)
+- `rtsp://<user>:<pass>@192.168.1.194:554/live1` — sub, h264 640×360
+- The RTSP user/password is the camera's **default key** (shown in AMLINK Pro → RTSP).
+  Change it in AMLINK Pro (RTSP → RTSP Security) and update `~/.config/rtsp-window.env`
+  on tank2 to match. The real credentials live only in that `600` env file, never here.
+
+**How it feeds smart-home** (smart-home pulls HTTP JPEG snapshots, not RTSP, so a tiny
+adapter bridges the two):
+- `tools/rtsp_adapter.py` runs on **tank2** as user service **`rtsp-window.service`**
+  (enabled; linger is on, so it auto-starts on boot and auto-restarts if ffmpeg drops).
+  It runs `ffmpeg` to decode the RTSP stream into a 1 fps latest-frame JPEG and serves
+  `/snapshot`, `/vitals`, `/health` on `127.0.0.1:8098`. The RTSP URL (with the password)
+  comes from `~/.config/rtsp-window.env` — passed via env, never hard-coded.
+- Registered in `~/.config/smart-home/cameras.json` as camera **`window`** →
+  `http://127.0.0.1:8098/snapshot`, rotation 0. Verified end to end through
+  `/api/camera/snapshot/window` on tank2:5000.
+
+**Remaining nice-to-haves:** draw a motion zone for `window` at `/camera`; the camera's
+on-screen clock runs ~2 h ahead (fix its timezone in AMLINK Pro); change the default
+RTSP password. A cleaner future refactor: add native RTSP (`cv2.VideoCapture`) support
+to `smart_home/camera.py` and drop the adapter.
+
+---
+
+## History (how we got here — superseded by the RTSP solution above)
+
 Status as of **2026-12-10**: **not solved.** This camera is locked to the Amcrest
 LINK app + cloud and exposes no standard video stream on the LAN. This doc records
 everything tried so a future attempt doesn't start from zero.
+
+> **Note (2026-12-11):** the firmware update + AMLINK Pro changed this — the camera now
+> *does* expose a standard LAN RTSP stream (see the SOLVED section above). The approaches
+> below (Waydroid on tank2, then a Play-certified Android emulator on the Mac mini with a
+> screencap bridge) all worked as stepping stones but are no longer used.
 
 See also `waydroid-amcrest.md`, which documents an *earlier, separate* attempt that
 was actually chasing the wrong app (Amcrest Smart Home, not LINK — see below).
