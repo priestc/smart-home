@@ -100,7 +100,9 @@ def open_db(path: str) -> sqlite3.Connection:
             wifi_rssi      INTEGER,
             free_heap_kb   INTEGER,
             uptime_s       INTEGER,
-            psram_total_kb INTEGER
+            psram_total_kb INTEGER,
+            frame_age_s    REAL,
+            ffmpeg_restarts INTEGER
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS camera_vitals_camera_ts ON camera_vitals (camera, ts DESC)")
@@ -110,6 +112,13 @@ def open_db(path: str) -> sqlite3.Connection:
         conn.commit()
     except sqlite3.OperationalError:
         pass  # column already exists
+    # Migrate: RTSP-adapter cameras report stream health instead of ESP32 sensors
+    for _col, _type in (("frame_age_s", "REAL"), ("ffmpeg_restarts", "INTEGER")):
+        try:
+            conn.execute(f"ALTER TABLE camera_vitals ADD COLUMN {_col} {_type}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # column already exists
     # 10-second per-device bandwidth from the router was stored here until 12/2026;
     # the router now keeps daily totals itself (BandwidthByDevice).
     conn.execute("DROP TABLE IF EXISTS bandwidth_readings")

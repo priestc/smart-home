@@ -6770,7 +6770,7 @@ def api_camera_vitals(name):
     days = request.args.get("days", 1, type=float)
     with _conn() as conn:
         rows = conn.execute(
-            "SELECT ts, temp_c, wifi_rssi, free_heap_kb, uptime_s, psram_total_kb FROM camera_vitals WHERE camera=? AND ts >= datetime('now', 'localtime', ?) ORDER BY ts ASC",
+            "SELECT ts, temp_c, wifi_rssi, free_heap_kb, uptime_s, psram_total_kb, frame_age_s, ffmpeg_restarts FROM camera_vitals WHERE camera=? AND ts >= datetime('now', 'localtime', ?) ORDER BY ts ASC",
             (name, f"-{days} days"),
         ).fetchall()
     return jsonify([dict(r) for r in rows])
@@ -6911,6 +6911,14 @@ _CAMERA_VIEW_PAGE = """\
       <div id="vrow-psram">
         <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">PSRAM Total (KB)</div>
         <canvas id="chart-psram" height="80"></canvas>
+      </div>
+      <div id="vrow-frameage">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">Frame Age (s) &mdash; stream freshness</div>
+        <canvas id="chart-frameage" height="80"></canvas>
+      </div>
+      <div id="vrow-restarts">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">ffmpeg Restarts (cumulative)</div>
+        <canvas id="chart-restarts" height="80"></canvas>
       </div>
     </div>
   </div>
@@ -7065,7 +7073,8 @@ async function loadVitals(days) {
   // all of them; the RTSP/ffmpeg adapter (e.g. the Amcrest 'window' cam) reports
   // only uptime, so its temp/RSSI/heap/PSRAM graphs are hidden instead of blank.
   const vfields = { temp: "temp_c", rssi: "wifi_rssi", heap: "free_heap_kb",
-                    uptime: "uptime_s", psram: "psram_total_kb" };
+                    uptime: "uptime_s", psram: "psram_total_kb",
+                    frameage: "frame_age_s", restarts: "ffmpeg_restarts" };
   let anyVital = false;
   for (const k in vfields) {
     const has = data.some(r => r[vfields[k]] != null);
@@ -7080,6 +7089,8 @@ async function loadVitals(days) {
     vitalsCharts.heap   = makeVitalsChart("chart-heap",   "#2a9d6e");
     vitalsCharts.uptime = makeVitalsChart("chart-uptime", "#9b4dca", fmtUptime);
     vitalsCharts.psram  = makeVitalsChart("chart-psram",  "#c0392b");
+    vitalsCharts.frameage = makeVitalsChart("chart-frameage", "#2a9d6e");
+    vitalsCharts.restarts = makeVitalsChart("chart-restarts", "#e07820");
   }
   const now = new Date();
   const minTime = new Date(now - vitalsRangeDays * 86400000);
@@ -7088,6 +7099,8 @@ async function loadVitals(days) {
   vitalsCharts.heap.data.datasets[0].data   = data.map(r => ({ x: new Date(r.ts.replace(' ', 'T')), y: r.free_heap_kb }));
   vitalsCharts.uptime.data.datasets[0].data = data.map(r => ({ x: new Date(r.ts.replace(' ', 'T')), y: r.uptime_s }));
   vitalsCharts.psram.data.datasets[0].data  = data.map(r => ({ x: new Date(r.ts.replace(' ', 'T')), y: r.psram_total_kb }));
+  vitalsCharts.frameage.data.datasets[0].data = data.map(r => ({ x: new Date(r.ts.replace(' ', 'T')), y: r.frame_age_s }));
+  vitalsCharts.restarts.data.datasets[0].data = data.map(r => ({ x: new Date(r.ts.replace(' ', 'T')), y: r.ffmpeg_restarts }));
   Object.values(vitalsCharts).forEach(c => {
     c.options.scales.x.min = minTime;
     c.options.scales.x.max = now;

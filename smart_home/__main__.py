@@ -2924,13 +2924,15 @@ def monitor(duration, verbose, db, no_db):
                     free_heap   = data.get("free_heap_kb")
                     uptime_s    = data.get("uptime_s")
                     psram_total = data.get("psram_total_kb")
+                    frame_age   = data.get("frame_age_s")      # RTSP-adapter cams
+                    ffmpeg_rst  = data.get("ffmpeg_restarts")  # RTSP-adapter cams
                     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     log_ts = datetime.datetime.now().strftime("%H:%M:%S")
-                    click.echo(f"[{log_ts}] Camera vitals {cam['name']}: {temp_c}°C  RSSI={wifi_rssi}dBm  heap={free_heap}KB  uptime={uptime_s}s  psram={psram_total}KB")
+                    click.echo(f"[{log_ts}] Camera vitals {cam['name']}: {temp_c}°C  RSSI={wifi_rssi}dBm  heap={free_heap}KB  uptime={uptime_s}s  psram={psram_total}KB  frame_age={frame_age}s  ffmpeg_restarts={ffmpeg_rst}")
                     if conn:
                         conn.execute(
-                            "INSERT INTO camera_vitals (ts, camera, temp_c, wifi_rssi, free_heap_kb, uptime_s, psram_total_kb) VALUES (?,?,?,?,?,?,?)",
-                            (ts, cam["name"], temp_c, wifi_rssi, free_heap, uptime_s, psram_total),
+                            "INSERT INTO camera_vitals (ts, camera, temp_c, wifi_rssi, free_heap_kb, uptime_s, psram_total_kb, frame_age_s, ffmpeg_restarts) VALUES (?,?,?,?,?,?,?,?,?)",
+                            (ts, cam["name"], temp_c, wifi_rssi, free_heap, uptime_s, psram_total, frame_age, ffmpeg_rst),
                         )
                         conn.commit()
                 except Exception as e:
