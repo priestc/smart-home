@@ -15,9 +15,14 @@ Config via env:
   RTSP_URL            (required) e.g. rtsp://user:pass@192.168.1.223:554/live0
   RTSP_ADAPTER_PORT   default 8098
   RTSP_FPS            default 1
+  RTSP_IO_TIMEOUT_S   ffmpeg socket I/O timeout, default 15
+  RTSP_STALE_KILL_S   kill+respawn ffmpeg if no fresh frame for this long, default 25
+  RTSP_STALE_SERVE_S  /snapshot returns 503 if newest frame is older, default 30
 
 Errors are never swallowed: ffmpeg stderr is logged and surfaced via /health and
-/vitals, and /snapshot returns 500 with the reason when no frame is available.
+/vitals; /snapshot returns 500 when no frame exists and 503 when the newest frame
+is stale (never a stale frame dressed up as live); and a watchdog kills a wedged
+ffmpeg so a half-open RTSP stream can't freeze the stream indefinitely.
 """
 import os
 import sys
@@ -32,6 +37,9 @@ import socketserver
 RTSP_URL = os.environ.get("RTSP_URL", "")
 PORT = int(os.environ.get("RTSP_ADAPTER_PORT", "8098"))
 FPS = os.environ.get("RTSP_FPS", "1")
+IO_TIMEOUT_S = float(os.environ.get("RTSP_IO_TIMEOUT_S", "15"))
+STALE_KILL_S = float(os.environ.get("RTSP_STALE_KILL_S", "25"))
+STALE_SERVE_S = float(os.environ.get("RTSP_STALE_SERVE_S", "30"))
 WORKDIR = tempfile.mkdtemp(prefix="rtsp_adapter_")
 LATEST = os.path.join(WORKDIR, "latest.jpg")
 
@@ -39,13 +47,17 @@ START_TS = time.time()
 _restarts = 0
 _last_stderr = ""
 _ffmpeg_alive = False
+_proc = None  # current ffmpeg Popen, for the stall watchdog to kill
 
 
 def run_ffmpeg():
-    global _restarts, _last_stderr, _ffmpeg_alive
+    global _restarts, _last_stderr, _ffmpeg_alive, _proc
     while True:
         cmd = [
             "ffmpeg", "-nostdin", "-rtsp_transport", "tcp",
+            # socket I/O timeout: without this a half-open RTSP stream makes
+            # ffmpeg block forever instead of exiting, so it never restarts.
+            "-timeout", str(int(IO_TIMEOUT_S * 1_000_000)),
             "-i", RTSP_URL,
             "-an", "-vf", f"fps={FPS}", "-q:v", "3",
             "-update", "1", "-y", LATEST,
@@ -54,6 +66,7 @@ def run_ffmpeg():
         print(f"[rtsp-adapter] starting ffmpeg -> {LATEST}", flush=True)
         try:
             proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+            _proc = proc
             _ffmpeg_alive = True
             # drain stderr so it never blocks; keep the last line for diagnostics
             for raw in proc.stderr:
@@ -66,9 +79,30 @@ def run_ffmpeg():
             _last_stderr = f"spawn failed: {e}"
             print(f"[rtsp-adapter] {_last_stderr}", flush=True)
         _ffmpeg_alive = False
+        _proc = None
         _restarts += 1
         print(f"[rtsp-adapter] ffmpeg exited (restart #{_restarts}); retrying in 3s", flush=True)
         time.sleep(3)
+
+
+def stall_watchdog():
+    """Kill ffmpeg if it stays alive but stops producing frames.
+
+    The -timeout flag handles most half-open sockets, but belt-and-suspenders:
+    if the newest frame goes older than STALE_KILL_S while ffmpeg is still
+    'alive', the decode has wedged -- kill it so run_ffmpeg() respawns.
+    """
+    while True:
+        time.sleep(5)
+        proc = _proc
+        age = frame_age()
+        if proc is not None and _ffmpeg_alive and age is not None and age > STALE_KILL_S:
+            print(f"[rtsp-adapter] watchdog: frame_age={age:.0f}s > {STALE_KILL_S}s; "
+                  f"killing wedged ffmpeg", flush=True)
+            try:
+                proc.kill()
+            except Exception as e:
+                print(f"[rtsp-adapter] watchdog kill failed: {e}", flush=True)
 
 
 def frame_age():
@@ -117,6 +151,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self.send_error(500, f"no frame yet: {e}; ffmpeg: {_last_stderr}")
             return
+        age = frame_age()
+        if age is not None and age > STALE_SERVE_S:
+            # Never hand back a stale frame as if it were live -- surface it.
+            self.send_error(
+                503,
+                f"stream stale: newest frame is {age:.0f}s old "
+                f"(> {STALE_SERVE_S:.0f}s); ffmpeg: {_last_stderr}",
+            )
+            return
         self._send(200, jpg, "image/jpeg")
 
     def log_message(self, *a):
@@ -133,6 +176,7 @@ if __name__ == "__main__":
         print("ERROR: set RTSP_URL env var", file=sys.stderr)
         sys.exit(2)
     threading.Thread(target=run_ffmpeg, daemon=True).start()
+    threading.Thread(target=stall_watchdog, daemon=True).start()
     with ThreadingHTTPServer(("0.0.0.0", PORT), Handler) as httpd:
         print(f"rtsp-adapter serving on 0.0.0.0:{PORT} (fps={FPS}, workdir={WORKDIR})", flush=True)
         httpd.serve_forever()
