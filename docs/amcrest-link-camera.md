@@ -88,6 +88,20 @@ blocker, not from scratch.**
   to add `--dhcp-option=3,${LXC_ADDR} --dhcp-option=6,8.8.8.8,8.8.4.4`. Original backed up
   as `waydroid-net.sh.bak-*`. This survives reboots and every session now self-configures.
   (Waydroid handles NAT/forwarding itself via **iptables-legacy** — don't add nft rules.)
+  - **Why upstream Waydroid works for most people but failed here.** Confirmed against
+    upstream 1.6.3: the stock script has *no* `--dhcp-option` at all. That's normally fine —
+    dnsmasq's built-in default hands out its own address (`192.168.240.1`) as both gateway
+    and DNS, then forwards DNS upstream via the host's `/etc/resolv.conf`. So our opt-3 is
+    effectively redundant (same value dnsmasq would default to); the opt-3 part was never
+    the real problem. The real failure was the **DNS-forwarding step** on tank2: the host's
+    `/etc/resolv.conf` points at the systemd-resolved stub (`127.0.0.53`) and/or the
+    host firewall is **nftables** while Waydroid writes **iptables-legacy** rules, so
+    dnsmasq's forwarded queries never completed. Setting opt-6 to `8.8.8.8,8.8.4.4` makes
+    Android bypass dnsmasq and query public resolvers directly — a pragmatic local
+    workaround, **not an upstream-mergeable fix** (hardcoding Google DNS leaks queries and
+    breaks local name resolution). If this is ever revisited for upstreaming, the proper fix
+    is to repair dnsmasq's forwarding (resolved stub / firewall table) or make the DNS
+    server configurable, not hardcode `8.8.8.8`.
 - Also set (persist in /data): `settings put global captive_portal_mode 0` and
   `captive_portal_detection_enabled 0`, so Android validates the ethernet net for apps.
 - **Display: Weston RDP backend on port 3390.** tank2 is headless, so Weston runs with the
