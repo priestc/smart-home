@@ -49,8 +49,9 @@ def get_snapshot_jpeg(base_url: str, snapshot_path: str = "/snapshot") -> tuple[
     Returns (jpeg_bytes, None) on success or (None, error_message) on failure.
     """
     import httpx
+    url = f"{base_url.rstrip('/')}{snapshot_path}"
     try:
-        r = httpx.get(f"{base_url.rstrip('/')}{snapshot_path}", timeout=5.0)
+        r = httpx.get(url, timeout=5.0)
         if r.status_code != 200:
             # Surface the source's own explanation (the RTSP adapter puts a
             # plain-text reason in the body, e.g. "stream stale: newest frame
@@ -58,8 +59,14 @@ def get_snapshot_jpeg(base_url: str, snapshot_path: str = "/snapshot") -> tuple[
             detail = (r.text or "").strip()
             return None, detail or f"HTTP {r.status_code} from camera source"
         return r.content, None
+    except httpx.ConnectError:
+        return None, (f"Could not connect to the camera stream source at {base_url} "
+                      f"— the stream service may be down.")
+    except httpx.TimeoutException:
+        return None, (f"The camera stream source at {base_url} did not respond "
+                      f"within 5s.")
     except Exception as e:
-        return None, str(e)
+        return None, f"Error reading the camera stream source: {e}"
 
 
 def _run_camera_worker(
