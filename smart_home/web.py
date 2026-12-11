@@ -6892,16 +6892,26 @@ _CAMERA_VIEW_PAGE = """\
           <button onclick="loadVitals(7)" data-days="7" style="background:#fff;border:1px solid #d0dce8;border-radius:5px;padding:.2rem .6rem;cursor:pointer;font-size:.75rem;color:#4a6080">7d</button>
         </span>
       </div>
-      <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin-bottom:.3rem">Temperature (&deg;C)</div>
-      <canvas id="chart-temp" height="80"></canvas>
-      <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">WiFi Signal (dBm)</div>
-      <canvas id="chart-rssi" height="80"></canvas>
-      <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">Free Heap (KB)</div>
-      <canvas id="chart-heap" height="80"></canvas>
-      <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">Uptime (seconds)</div>
-      <canvas id="chart-uptime" height="80"></canvas>
-      <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">PSRAM Total (KB)</div>
-      <canvas id="chart-psram" height="80"></canvas>
+      <div id="vrow-temp">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin-bottom:.3rem">Temperature (&deg;C)</div>
+        <canvas id="chart-temp" height="80"></canvas>
+      </div>
+      <div id="vrow-rssi">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">WiFi Signal (dBm)</div>
+        <canvas id="chart-rssi" height="80"></canvas>
+      </div>
+      <div id="vrow-heap">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">Free Heap (KB)</div>
+        <canvas id="chart-heap" height="80"></canvas>
+      </div>
+      <div id="vrow-uptime">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">Uptime (seconds)</div>
+        <canvas id="chart-uptime" height="80"></canvas>
+      </div>
+      <div id="vrow-psram">
+        <div style="font-size:.72rem;color:#7a90a8;text-transform:uppercase;letter-spacing:.06em;font-weight:600;margin:.9rem 0 .3rem">PSRAM Total (KB)</div>
+        <canvas id="chart-psram" height="80"></canvas>
+      </div>
     </div>
   </div>
 
@@ -7051,6 +7061,19 @@ async function loadVitals(days) {
   const panel = document.getElementById("vitals-panel");
   if (!data.length) { panel.style.display = "none"; return; }
   panel.style.display = "";
+  // Only show charts for metrics this camera actually reports. ESP32 cams report
+  // all of them; the RTSP/ffmpeg adapter (e.g. the Amcrest 'window' cam) reports
+  // only uptime, so its temp/RSSI/heap/PSRAM graphs are hidden instead of blank.
+  const vfields = { temp: "temp_c", rssi: "wifi_rssi", heap: "free_heap_kb",
+                    uptime: "uptime_s", psram: "psram_total_kb" };
+  let anyVital = false;
+  for (const k in vfields) {
+    const has = data.some(r => r[vfields[k]] != null);
+    const row = document.getElementById("vrow-" + k);
+    if (row) row.style.display = has ? "" : "none";
+    if (has) anyVital = true;
+  }
+  if (!anyVital) { panel.style.display = "none"; return; }
   if (!vitalsCharts.temp) {
     vitalsCharts.temp   = makeVitalsChart("chart-temp",   "#e07820");
     vitalsCharts.rssi   = makeVitalsChart("chart-rssi",   "#2e7dd4");
