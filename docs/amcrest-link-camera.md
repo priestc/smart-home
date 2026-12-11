@@ -70,15 +70,67 @@ cloud, over the custom protocol on port 8000.** There is no supported local stre
   "invalid serial number".
 - Probing `vfhttpd` (7681) paths unauthenticated — all 401.
 
-## Options still open (not yet attempted)
+## Options still open
 
-### Option A — Waydroid + the real LINK app, headless frame capture
-Run the **Amcrest LINK** app (not Smart Home) in the Waydroid install that still exists
-on tank2, point it at a virtual display, and capture frames off that display into
-smart-home. Reuses existing Waydroid, but:
-- Must first fix the post-reboot networking issue documented in `waydroid-amcrest.md`
-  (dnsmasq not advertising a default gateway; needs `--dhcp-option=3,192.168.240.1`).
-- Fragile: an app update or forced re-login can break capture at any time.
+### Option A — Waydroid + the real LINK app (IN PROGRESS, as of 2026-12-10)
+
+Run the **Amcrest LINK** app (`com.amcrestlink.cloud`, not Smart Home) in Waydroid on
+tank2, drive it over RDP to log in and open the live view, then capture frames off the
+display into smart-home. Substantial progress was made 2026-12-10; the remaining blocker
+is Google Play Services. **State of play below so the next session resumes from the
+blocker, not from scratch.**
+
+**What works now (persistent):**
+- **Networking root cause fixed permanently.** Waydroid's `dnsmasq` never advertised a
+  gateway (DHCP opt 3) or DNS (opt 6), so Android got an IP but apps had no internet
+  (shell `ping` worked, apps couldn't resolve — Android marks the net un-validated).
+  Fix: patched `/usr/lib/waydroid/data/scripts/waydroid-net.sh` (the dnsmasq launch line)
+  to add `--dhcp-option=3,${LXC_ADDR} --dhcp-option=6,8.8.8.8,8.8.4.4`. Original backed up
+  as `waydroid-net.sh.bak-*`. This survives reboots and every session now self-configures.
+  (Waydroid handles NAT/forwarding itself via **iptables-legacy** — don't add nft rules.)
+- Also set (persist in /data): `settings put global captive_portal_mode 0` and
+  `captive_portal_detection_enabled 0`, so Android validates the ethernet net for apps.
+- **Display: Weston RDP backend on port 3390.** tank2 is headless, so Weston runs with the
+  RDP backend; connect from the Mac with **Microsoft Remote Desktop → 192.168.1.190:3390**.
+  TLS cert/key in `~/wd-rdp.crt` + `~/wd-rdp-trad.key` (key MUST be PKCS#1 "BEGIN RSA
+  PRIVATE KEY" — FreeRDP rejects PKCS#8; convert with `openssl rsa -in k -out k2 -traditional`).
+  Run via supervisor `~/wd-display.sh` as a user service so it auto-restarts:
+  `systemd-run --user --unit=weston-rdp --property=Restart=always --setenv=XDG_RUNTIME_DIR=/run/user/1000 bash ~/wd-display.sh`
+- Aurora Store (Anonymous) works; installed the LINK app from it.
+
+**Gotchas learned:**
+- Weston 13's RDP backend **segfaults on RDP clipboard redirection** — disable clipboard
+  sharing in the RDP client, or rely on the supervisor auto-restart. If Weston restarts,
+  the Android session must be **restarted** (not just `show-full-ui`) so SurfaceFlinger
+  rebinds to the new compositor.
+- Tiny fonts over RDP = low density at the wide RDP resolution. Fix: `waydroid shell -- wm density 320`.
+- `adb connect <waydroid-ip>:5555` hangs/stays offline here — don't rely on adb; use
+  `waydroid shell` (needs root) or the RDP display.
+- No passwordless sudo on tank2 except specific systemctl; every `waydroid shell`,
+  iptables, and the script patch needed the user to run `ssh -t tank2 'sudo ...'`.
+
+**THE BLOCKER (where we stopped):** the LINK app launches, then crashes after a few
+seconds: *"Something went wrong — Check that Google Play is enabled on your device."*
+The image is **vanilla** (no Google apps). LINK requires **Google Play Services**.
+
+**Next session — resume here:**
+1. Bring the display back up (session + Weston don't survive a tank2 reboot; the dnsmasq
+   patch + /data apps do): `ssh tank2`, then the `systemd-run ... bash ~/wd-display.sh`
+   line above. Confirm `waydroid status` = RUNNING and `ss -tln | grep 3390` listening.
+2. Switch to the GApps image: `sudo waydroid session stop; sudo waydroid init -s GAPPS -f`
+   (~1 GB re-download), then `sudo systemctl restart waydroid-container`, restart session.
+   /data (installed apps) should persist; reinstall LINK via Aurora if not.
+3. Certify the device: get the GSF ID (`sudo waydroid shell -- sqlite3 /data/data/com.google.android.gsf/databases/gservices.db "select * from main where name='android_id'"` or an app), register at <https://www.google.com/android/uncertified/> with the user's Google account, wait ~15-30 min, clear Play Services data / restart session.
+4. Open LINK, log into the user's Amcrest account, open the window camera's **live view**.
+5. **Moment of truth:** confirm live video actually renders in Waydroid (grab a frame with
+   `weston-screenshooter`, which works once an RDP client is connected and the output has a
+   mode). If it renders → build the capture loop (screenshot → crop to video region → feed
+   smart-home as a camera, like the ESP32-CAM snapshot path). If black/refused → Waydroid
+   is a dead end; go to Option C.
+
+**Fragility (unchanged):** needs root on each session rebuild, interactive Amcrest login,
+and survives neither tank2 reboots (frequent — see [[project_tank2_mce_crashes]]) nor LINK
+app updates/forced re-logins cleanly. Capture would need babysitting.
 
 ### Option B — reverse-engineer the port 8000 / cloud protocol
 Capture the LINK app's traffic (e.g. phone through a proxy / `tcpdump` on the AP) to
@@ -100,6 +152,16 @@ ssh router 'grep -i "dc:76:c3" /tmp/dhcp.leases /proc/net/arp'   # -> its curren
 # Re-confirm open ports (IP may have changed via DHCP)
 ssh tank2 'nmap -sT -p- -T4 -Pn <ip>'
 
-# Waydroid is still installed on tank2 (see waydroid-amcrest.md for the networking fix)
+# Waydroid is set up on tank2 — see "Option A" above for the full resume procedure.
+# dnsmasq gateway fix is permanent; display (Weston RDP + session) needs restarting:
+ssh tank2 'systemd-run --user --unit=weston-rdp --property=Restart=always \
+  --setenv=XDG_RUNTIME_DIR=/run/user/1000 bash ~/wd-display.sh'   # then RDP to :3390
 ssh tank2 'waydroid status'
 ```
+
+## Files left on tank2 (2026-12-10)
+- `~/wd-display.sh` — supervisor: runs Weston RDP (port 3390) + Android UI; auto-restarts.
+- `~/wd-rdp.crt`, `~/wd-rdp-trad.key` — RDP TLS cert + PKCS#1 key.
+- `~/wd-net.sh` — **obsolete** manual per-session net fix (superseded by the dnsmasq patch).
+- `~/bt-recover.sh` — unrelated: MT7922 Bluetooth USB reset attempt (see [[project_tank2_mt7922_bt]]).
+- `/usr/lib/waydroid/data/scripts/waydroid-net.sh` — patched (dhcp options); backup alongside.
