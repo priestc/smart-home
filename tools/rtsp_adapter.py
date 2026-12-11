@@ -223,16 +223,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not jpg:
                 raise RuntimeError("latest frame is empty")
         except Exception as e:
-            self.send_error(500, f"no frame yet: {e}; ffmpeg: {_last_stderr}")
+            # Plain-text body (not send_error's HTML) so callers can show the
+            # reason verbatim in the UI.
+            reason = f"No frame yet from the camera stream. ffmpeg: {_last_stderr or 'starting up'}"
+            self._send(500, reason.encode(), "text/plain")
             return
         age = frame_age()
         if age is not None and age > STALE_SERVE_S:
             # Never hand back a stale frame as if it were live -- surface it.
-            self.send_error(
-                503,
-                f"stream stale: newest frame is {age:.0f}s old "
-                f"(> {STALE_SERVE_S:.0f}s); ffmpeg: {_last_stderr}",
-            )
+            reason = (f"Camera stream is stale: the newest frame is {age:.0f}s old "
+                      f"(threshold {STALE_SERVE_S:.0f}s). The camera likely dropped "
+                      f"its RTSP connection; reconnecting. ffmpeg: {_last_stderr or 'n/a'}")
+            self._send(503, reason.encode(), "text/plain")
             return
         self._send(200, jpg, "image/jpeg")
 

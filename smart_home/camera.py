@@ -51,7 +51,12 @@ def get_snapshot_jpeg(base_url: str, snapshot_path: str = "/snapshot") -> tuple[
     import httpx
     try:
         r = httpx.get(f"{base_url.rstrip('/')}{snapshot_path}", timeout=5.0)
-        r.raise_for_status()
+        if r.status_code != 200:
+            # Surface the source's own explanation (the RTSP adapter puts a
+            # plain-text reason in the body, e.g. "stream stale: newest frame
+            # is 69s old"), not just the bare status line.
+            detail = (r.text or "").strip()
+            return None, detail or f"HTTP {r.status_code} from camera source"
         return r.content, None
     except Exception as e:
         return None, str(e)

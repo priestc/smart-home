@@ -6698,7 +6698,10 @@ def api_camera_snapshot(name):
         return ("Camera not found", 404)
     jpeg, err = _camera.get_snapshot_jpeg(cam["url"], cam.get("snapshot_path", "/snapshot"))
     if jpeg is None:
-        return (f"Could not grab frame: {err}", 502)
+        # Pass the source's reason through verbatim so the UI can show why the
+        # feed is unavailable (text/plain so the browser fetch reads it cleanly).
+        return Response(err or "The camera source returned no frame.",
+                        status=502, mimetype="text/plain")
     return Response(jpeg, mimetype="image/jpeg")
 
 
@@ -6813,6 +6816,15 @@ _CAMERA_VIEW_PAGE = """\
              box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); margin-bottom: 1.2rem; }
     .feed-wrap { position: relative; }
     .feed-wrap img { display: block; max-width: 100%; border-radius: 6px; }
+    #feed-error { display: none; min-height: 320px; border-radius: 6px;
+                  background: #0f141b; color: #cbd5e1; flex-direction: column;
+                  align-items: center; justify-content: center; text-align: center;
+                  padding: 1.6rem; gap: .55rem; }
+    #feed-error .fe-title { font-size: 1.02rem; font-weight: 600; color: #f0a84a; }
+    #feed-error .fe-detail { font-size: .82rem; color: #9fb0c3; max-width: 46rem;
+                  word-break: break-word; line-height: 1.4;
+                  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    #feed-error .fe-time { font-size: .72rem; color: #64788f; }
     .feed-actions { margin-top: .8rem; display: flex; gap: .8rem; align-items: center; }
     .btn { padding: .38rem 1.1rem; border-radius: 6px; border: 1px solid #d0dce8; background: #fff;
            color: #4a6080; font-size: .85rem; font-weight: 500; cursor: pointer; transition: all .15s;
@@ -6871,6 +6883,11 @@ _CAMERA_VIEW_PAGE = """\
     <div class="panel">
       <div class="feed-wrap">
         <img id="feed" src="" alt="Camera feed">
+        <div id="feed-error">
+          <div class="fe-title">No video from this camera</div>
+          <div class="fe-detail"></div>
+          <div class="fe-time"></div>
+        </div>
       </div>
       <div class="feed-actions">
         <span><span class="live-dot"></span>Live</span>
@@ -6968,10 +6985,39 @@ function startLive() {
   liveInterval = setInterval(refreshFrame, 2000);
 }
 
-function refreshFrame() {
+let feedObjectUrl = null;
+async function refreshFrame() {
   if (!activeCam) return;
-  document.getElementById("feed").src =
-    `/api/camera/snapshot/${encodeURIComponent(activeCam)}?t=${Date.now()}`;
+  const img = document.getElementById("feed");
+  try {
+    const resp = await fetch(
+      `/api/camera/snapshot/${encodeURIComponent(activeCam)}?t=${Date.now()}`,
+      { cache: "no-store" });
+    if (!resp.ok) {
+      let detail = "";
+      try { detail = (await resp.text()).trim(); } catch (e) {}
+      showFeedError(detail || `The camera source returned HTTP ${resp.status}.`);
+      return;
+    }
+    const blob = await resp.blob();
+    if (feedObjectUrl) URL.revokeObjectURL(feedObjectUrl);
+    feedObjectUrl = URL.createObjectURL(blob);
+    img.src = feedObjectUrl;
+    img.style.display = "";
+    document.getElementById("feed-error").style.display = "none";
+  } catch (e) {
+    showFeedError("Can't reach the smart-home server to load the feed: " + e.message);
+  }
+}
+
+function showFeedError(detail) {
+  document.getElementById("feed").style.display = "none";
+  const box = document.getElementById("feed-error");
+  // textContent, not innerHTML: the detail may include raw ffmpeg output.
+  box.querySelector(".fe-detail").textContent = detail;
+  box.querySelector(".fe-time").textContent =
+    "retrying every 2s · last checked " + new Date().toLocaleTimeString();
+  box.style.display = "flex";
 }
 
 async function flipCam() {
