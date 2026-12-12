@@ -103,6 +103,7 @@ def replay(label: dict, pre: float, post: float, fps: float,
         mask = None
         detected = []
         model_calls = 0
+        scene_log = []          # (epoch, scene) per frame, for event back-timing
 
         def gray_and_bytes(path: Path):
             data = path.read_bytes()
@@ -125,6 +126,7 @@ def replay(label: dict, pre: float, post: float, fps: float,
             motion = V._masked_diff(sig, st["prev"], mask)
             scene = V._masked_diff(sig, st["base"], mask)
             st["prev"] = sig
+            scene_log.append((now, scene))
 
             reason = V._gate_decide(st, sig, motion, scene, now, name, log)
             if not reason:
@@ -151,10 +153,12 @@ def replay(label: dict, pre: float, post: float, fps: float,
                     conf = (not e2) and r2 is not None and bool(r2["vehicle_present"]) == present
                 if conf:
                     ev = "returned" if present else "left"
-                    detected.append({"time": now, "event": ev,
+                    ev_now = V._backtrack_event_time(scene_log, scene, now)
+                    detected.append({"time": ev_now, "event": ev,
                                      "vehicle_type": res.get("vehicle_type")})
                     st["present"] = present
-                    log(f"[{_fmt(now)}] -> {ev.upper()} (confirmed)")
+                    log(f"[{_fmt(ev_now)}] -> {ev.upper()} (confirmed at "
+                        f"{_fmt(now)}, back-timed to the transition)")
                 else:
                     log(f"[{_fmt(now)}] flip not confirmed; ignored")
             st["base"] = sig

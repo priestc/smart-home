@@ -16,7 +16,7 @@
     "truth_local = null means the true moment is not recoverable (note says why) and the label is",
     "kept for context only, not scored."
   ],
-  "tolerance_s": 60,
+  "tolerance_s": 5,
   "labels": [
     {
       "camera": "window",

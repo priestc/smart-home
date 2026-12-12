@@ -39,6 +39,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+from collections import deque
 import re
 import shutil
 import subprocess
@@ -85,8 +86,13 @@ ADAPT_RATE       = 0.02    # how fast the quiescent baseline follows the light
 FALLBACK_SECONDS = 1800.0  # force a model re-sync at least this often (and once
                            # at startup, to establish the baseline)
 
-DEFAULT_PAD = 1.2          # expand the zone bbox by this * its size per side for
-                           # the model crop (so a re-parked vehicle stays in view)
+DEFAULT_PAD = 0.25         # expand the zone bbox by this * its size per side for
+                           # the model crop. Deliberately tight: a wide crop let a
+                           # truck *driving away up the road* sit inside the frame
+                           # and read as still-parked, so a departure was missed.
+                           # Measured 2026-12-12: at a departure the model said
+                           # present at pad 1.2 but (correctly) empty at 0.25, while
+                           # a re-parked truck still read present at 0.25.
 
 # --- Event-clip preservation ------------------------------------------------
 # Each detected leave/return is kept as a permanent clip (test data for tuning
@@ -370,7 +376,11 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         return
 
     event = "returned" if present else "left"
-    ts = _now()
+    # The model confirms seconds late; back-time the event to when the spot
+    # actually changed, so the logged ts marks the real departure/arrival moment.
+    ev_now = _backtrack_event_time(list(st.get("scene_log") or []),
+                                   st.get("cur_scene"), st.get("cur_now") or time.time())
+    ts = datetime.datetime.fromtimestamp(ev_now).strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
         "INSERT INTO vehicle_events (ts, camera, zone, vehicle, event, "
         "vehicle_type, notes, screenshot) VALUES (?,?,?,?,?,?,?,?)",
@@ -530,7 +540,8 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
         zones.append({"wv": wv, "cam": cam, "pts": pts, "mask": None,
                       "prev": None, "base": None, "active": False,
                       "quiet_since": None, "last_model": 0.0,
-                      "present": None})
+                      "present": None, "scene_log": deque(maxlen=160),
+                      "cur_scene": None, "cur_now": 0.0})
 
     if not zones:
         log("[vehicles] nothing to watch (no matching camera zones). Add a "
@@ -571,6 +582,32 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
             except Exception as e:        # clip saving must never stop the watcher
                 log(f"[vehicles] clip sweep failed: {e}")
         time.sleep(max(0.0, TRIGGER_INTERVAL - (time.time() - t0)))
+
+
+def _backtrack_event_time(samples: list, final_scene: float | None,
+                          fallback_now: float, frac: float = 0.5) -> float:
+    """Pinpoint *when* a confirmed state change actually happened.
+
+    The model only confirms a leave/return once the scene has settled -- seconds
+    after the truck began moving. But each cheap frame recorded how far the zone
+    had drifted from its parked baseline (`scene`), and that rises smoothly as the
+    truck clears (or fills) the spot. Given those (epoch, scene) samples leading up
+    to the confirmation and the settled `final_scene`, return the epoch at which
+    scene first crossed `frac` of that total change -- the midpoint of the
+    transition, i.e. the moment the truck was half in/out of the spot. This lets an
+    after-the-fact confirmation still report the true departure time to within a
+    frame or two. Falls back to `fallback_now` if there's no usable transition.
+
+    Scanning back from the newest sample anchors to the transition nearest the
+    confirmation, so an earlier unrelated flicker doesn't pull the time backward.
+    """
+    if not samples or final_scene is None or final_scene < SCENE_CHANGE:
+        return fallback_now
+    thr = frac * final_scene
+    for i in range(len(samples) - 1, -1, -1):
+        if samples[i][1] < thr:
+            return samples[i + 1][0] if i + 1 < len(samples) else samples[i][0]
+    return samples[0][0]            # whole buffer already past the threshold
 
 
 def _gate_decide(z: dict, sig, motion: float, scene: float, now: float,
@@ -629,6 +666,10 @@ def _tick(conn, z: dict, log) -> None:
     scene = _masked_diff(sig, z["base"], z["mask"])
     z["prev"] = sig
     now = time.time()
+    # Remember this frame's drift-from-baseline so a later confirmed flip can be
+    # back-timed to the moment the spot actually changed (see _backtrack_event_time).
+    z["cur_scene"], z["cur_now"] = scene, now
+    z["scene_log"].append((now, scene))
 
     reason = _gate_decide(z, sig, motion, scene, now, name, log)
     if reason:
