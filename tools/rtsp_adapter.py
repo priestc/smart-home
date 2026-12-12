@@ -15,8 +15,14 @@ ffmpeg connections put two continuous sessions on it and triggered periodic
 Endpoints (same contract as the emulator bridge, so the 'window' camera can be
 repointed here with no other change):
   GET /snapshot -> newest JPEG (image/jpeg); 500 if no frame yet
-  GET /vitals   -> JSON {uptime_s, frame_age_s, ffmpeg_restarts, ...}
+  GET /vitals   -> JSON {uptime_s, frame_age_s, ffmpeg_restarts, gaps_total, ...}
+  GET /gaps     -> JSON {count, missing_s, recent:[...]} of detected footage gaps
   GET /health   -> text status
+
+A gap watchdog watches frame freshness: whenever recorded frames skip ahead by
+more than RTSP_GAP_THRESHOLD_S (a stall or an ffmpeg restart), the missing
+stretch is appended to footage-gaps.jsonl in REC_DIR, so glitches in the footage
+are recorded rather than lost.
 
 Config via env:
   RTSP_URL            (required) e.g. rtsp://user:pass@192.168.1.223:554/live0
@@ -59,8 +65,20 @@ STARTUP_GRACE_S = float(os.environ.get("RTSP_STARTUP_GRACE_S", "35"))
 TERM_GRACE_S = float(os.environ.get("RTSP_TERM_GRACE_S", "8"))
 REC_DIR = os.environ.get("REC_DIR", "").strip()
 REC_SEGMENT_S = os.environ.get("REC_SEGMENT_S", "300")
+# A footage gap is logged when frames stop arriving for longer than this. At
+# 1 fps the normal frame-to-frame delta is ~1s; a jump beyond this means the
+# stream stalled or ffmpeg restarted and that stretch of footage was never
+# recorded.
+GAP_THRESHOLD_S = float(os.environ.get("RTSP_GAP_THRESHOLD_S", "3"))
 WORKDIR = tempfile.mkdtemp(prefix="rtsp_adapter_")
 LATEST = os.path.join(WORKDIR, "latest.jpg")
+# Name this camera for the gap log. Defaults to the recording folder's name
+# (e.g. .../camera-recordings/window -> "window"), matching the segment prefix.
+CAMERA_NAME = (os.environ.get("CAMERA_NAME", "").strip()
+               or (os.path.basename(REC_DIR.rstrip("/")) if REC_DIR else "camera"))
+# Append-only log of detected footage gaps. Kept alongside the recordings so it
+# survives adapter restarts; falls back to the workdir when not recording.
+GAP_LOG = os.path.join(REC_DIR or WORKDIR, "footage-gaps.jsonl")
 
 START_TS = time.time()
 _restarts = 0
@@ -183,6 +201,89 @@ def rec_segment_age():
     return None if newest is None else time.time() - newest
 
 
+def _iso(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def _append_gap(rec):
+    try:
+        with open(GAP_LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError as e:
+        # Surface it (never swallow): the detector keeps running, but say the
+        # log write failed so the gap isn't lost silently.
+        print(f"[rtsp-adapter] could not write gap log {GAP_LOG}: {e}", flush=True)
+
+
+def read_gaps():
+    """Every logged gap, oldest first, from the durable JSONL log."""
+    out = []
+    try:
+        with open(GAP_LOG) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def gap_summary(limit=50):
+    gaps = read_gaps()
+    total = round(sum(g.get("duration_s", 0) or 0 for g in gaps), 1)
+    recent = list(reversed(gaps))[:limit]  # newest first
+    return {"count": len(gaps), "missing_s": total,
+            "threshold_s": GAP_THRESHOLD_S, "camera": CAMERA_NAME,
+            "last": recent[0] if recent else None, "recent": recent}
+
+
+def gap_watchdog():
+    """Log a footage gap whenever recorded frames skip ahead by > threshold.
+
+    The snapshot JPEG (latest.jpg) is rewritten once per frame; its mtime is the
+    wall-clock time of the newest frame. When the stream stalls or ffmpeg is
+    restarted, that mtime stops advancing, then jumps forward when frames resume.
+    A forward jump larger than the normal cadence is exactly the stretch of
+    footage that was never captured -- we record [last good frame, first new
+    frame] with whatever ffmpeg last said, so the cause is visible too.
+    """
+    last = None
+    while last is None:  # wait for the very first frame before tracking
+        time.sleep(1)
+        try:
+            last = os.path.getmtime(LATEST)
+        except OSError:
+            last = None
+    while True:
+        time.sleep(1)
+        try:
+            m = os.path.getmtime(LATEST)
+        except OSError:
+            continue
+        if m <= last:
+            continue  # no new frame yet; an open gap isn't closed until one lands
+        delta = m - last
+        if delta > GAP_THRESHOLD_S:
+            rec = {
+                "camera": CAMERA_NAME,
+                "gap_start": _iso(last),
+                "gap_end": _iso(m),
+                "duration_s": round(delta, 1),
+                "restarts": _restarts,
+                "ffmpeg": _last_stderr or "",
+            }
+            _append_gap(rec)
+            print(f"[rtsp-adapter] footage gap: {delta:.1f}s missing "
+                  f"({rec['gap_start']} -> {rec['gap_end']}); "
+                  f"restarts={_restarts}", flush=True)
+        last = m
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def _send(self, code, body, ctype):
         self.send_response(code)
@@ -204,8 +305,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "ffmpeg_restarts": _restarts,
                 "recording": bool(REC_DIR),
                 "rec_segment_age_s": (round(seg, 1) if (seg := rec_segment_age()) is not None else None),
+                "gaps_total": (gs := gap_summary(limit=1))["count"],
+                "gaps_missing_s": gs["missing_s"],
             }).encode()
             self._send(200, body, "application/json")
+            return
+        if path == "/gaps":
+            self._send(200, json.dumps(gap_summary()).encode(), "application/json")
             return
         if path == "/health":
             age = frame_age()
@@ -215,7 +321,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, body, "text/plain")
             return
         if path != "/snapshot":
-            self.send_error(404, "only /snapshot, /vitals, /health are served")
+            self.send_error(404, "only /snapshot, /vitals, /health, /gaps are served")
             return
         try:
             with open(LATEST, "rb") as f:
@@ -255,6 +361,7 @@ if __name__ == "__main__":
         os.makedirs(REC_DIR, exist_ok=True)
     threading.Thread(target=run_ffmpeg, daemon=True).start()
     threading.Thread(target=stall_watchdog, daemon=True).start()
+    threading.Thread(target=gap_watchdog, daemon=True).start()
     with ThreadingHTTPServer(("0.0.0.0", PORT), Handler) as httpd:
         print(f"rtsp-adapter serving on 0.0.0.0:{PORT} (fps={FPS}, workdir={WORKDIR})", flush=True)
         httpd.serve_forever()

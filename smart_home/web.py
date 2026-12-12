@@ -6771,6 +6771,30 @@ def api_camera_model_runs(name):
     return jsonify([dict(r) for r in rows])
 
 
+@app.get("/api/camera/footage-gaps/<name>")
+def api_camera_footage_gaps(name):
+    """Detected gaps in this camera's recorded footage, from the RTSP adapter."""
+    import httpx
+    from smart_home import camera as _camera
+    cameras = _camera.load_config()
+    cam = next((c for c in cameras if c["name"] == name), None)
+    if cam is None:
+        return ("Camera not found", 404)
+    base = cam["url"].rstrip("/")
+    try:
+        r = httpx.get(f"{base}/gaps", timeout=4)
+    except Exception as e:
+        # Never swallow: tell the UI why the gap log couldn't be read.
+        return jsonify({"error": f"Could not reach the camera adapter at {base}: {e}"}), 502
+    if r.status_code == 404:
+        # This camera isn't served by the RTSP adapter (e.g. a native ESP32 cam),
+        # so it has no footage-gap log. Not an error -- just unsupported.
+        return jsonify({"supported": False, "recent": []})
+    if r.status_code != 200:
+        return jsonify({"error": f"Camera adapter returned HTTP {r.status_code} for the gap log."}), 502
+    return Response(r.content, mimetype="application/json")
+
+
 @app.get("/api/camera/vitals/<name>")
 def api_camera_vitals(name):
     days = request.args.get("days", 1, type=float)
@@ -6890,6 +6914,11 @@ _CAMERA_VIEW_PAGE = """\
     <div class="panel">
       <div class="section-title">Vehicle Model Runs</div>
       <div id="modelruns-wrap"><p class="empty">Loading&hellip;</p></div>
+    </div>
+    <div class="panel" id="gaps-panel" style="display:none">
+      <div class="section-title">Footage Gaps</div>
+      <div id="gaps-summary" style="margin-bottom:.8rem;font-size:.9rem"></div>
+      <div id="gaps-wrap"><p class="empty">Loading&hellip;</p></div>
     </div>
     <div class="panel" id="vitals-panel" style="display:none">
       <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.8rem">
@@ -7050,6 +7079,60 @@ async function loadModelRuns() {
   wrap.appendChild(table);
 }
 
+function fmtDur(s) {
+  if (s == null) return "";
+  if (s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + "s";
+  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  return m + "m" + (r ? " " + r + "s" : "");
+}
+
+async function loadFootageGaps() {
+  if (!activeCam) return;
+  let data;
+  try {
+    data = await fetchJSON(`/api/camera/footage-gaps/${encodeURIComponent(activeCam)}`);
+  } catch (e) { return; }  // fetchJSON already surfaced the error banner
+  const panel = document.getElementById("gaps-panel");
+  if (data && data.supported === false) { panel.style.display = "none"; return; }
+  panel.style.display = "";
+  const summary = document.getElementById("gaps-summary");
+  const wrap = document.getElementById("gaps-wrap");
+  const recent = (data && data.recent) || [];
+  const count = (data && data.count != null) ? data.count : recent.length;
+  const missing = (data && data.missing_s != null) ? data.missing_s : 0;
+  const thr = data && data.threshold_s;
+  if (!count) {
+    summary.innerHTML = '<span style="color:#1f9d55;font-weight:700">&#9679; Smooth</span>'
+      + ' &mdash; no footage gaps recorded' + (thr ? ' (over ' + thr + 's)' : '') + '.';
+  } else {
+    summary.innerHTML = '<span style="color:#c0392b;font-weight:700">&#9679; '
+      + count + ' gap' + (count === 1 ? '' : 's') + '</span> &mdash; '
+      + fmtDur(missing) + ' of footage missing in total'
+      + (thr ? ' (gaps over ' + thr + 's)' : '') + '.';
+  }
+  if (!recent.length) {
+    wrap.innerHTML = '<p class="empty">No gaps logged.</p>';
+    return;
+  }
+  const tbody = document.createElement("tbody");
+  recent.forEach(g => {
+    const tr = document.createElement("tr");
+    tr.title = g.ffmpeg || "";
+    tr.innerHTML = `
+      <td>${fmtDt((g.gap_start || "").replace(' ', 'T'))}</td>
+      <td style="color:#c0392b;font-weight:600">${fmtDur(g.duration_s)}</td>
+      <td style="color:#7a90a8;font-size:.8rem"></td>`;
+    // textContent, not innerHTML: the cause is raw ffmpeg output.
+    tr.children[2].textContent = g.ffmpeg || "stream stalled";
+    tbody.appendChild(tr);
+  });
+  wrap.innerHTML = "";
+  const table = document.createElement("table");
+  table.innerHTML = "<thead><tr><th>Gap start</th><th>Missing</th><th>Cause</th></tr></thead>";
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
 function closeModal(evt) {
   if (evt && evt.target !== document.getElementById("modal-overlay") &&
       evt.target !== document.getElementById("modal-close")) return;
@@ -7156,8 +7239,10 @@ function switchCam(name) {
   startLive();
   loadModelRuns();
   loadVitals();
+  loadFootageGaps();
   setInterval(loadModelRuns, 30000);
   setInterval(loadVitals, 60000);
+  setInterval(loadFootageGaps, 60000);
 }
 
 async function init() {
