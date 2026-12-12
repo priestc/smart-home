@@ -6780,6 +6780,7 @@ def api_camera_events(name):
     with _conn() as conn:
         rows = conn.execute(
             "SELECT id, ts, corrected_ts, zone, event, vehicle_type, notes, "
+            "COALESCE(inaccurate, 0) AS inaccurate, "
             "(clip_path IS NOT NULL) AS has_clip FROM vehicle_events "
             "WHERE camera=? ORDER BY ts DESC LIMIT 100",
             (name,),
@@ -7234,7 +7235,7 @@ async function loadVehicleEvents() {
     wrap.innerHTML = '<p class="empty">No vehicle events detected yet. Departures and arrivals will appear here, each with a saved ±2min clip.</p>';
     return;
   }
-  const colors = { left: "#c0392b", returned: "#1f9d55" };
+  const colors = { left: "#c0392b", returned: "#1f9d55", mail_delivery: "#2e7dd4" };
   const mkbtn = (label, extra) => {
     const b = document.createElement("button");
     b.className = "btn";
@@ -7257,6 +7258,14 @@ async function loadVehicleEvents() {
     const tdEv = document.createElement("td");
     tdEv.style.cssText = "color:" + (colors[ev.event] || "#4a6080") + ";font-weight:600";
     tdEv.textContent = ev.event;
+    if (ev.inaccurate) {
+      const badge = document.createElement("span");
+      badge.textContent = "estimated";
+      badge.title = "Imprecise time (e.g. across a footage gap) — never used as a test fixture";
+      badge.style.cssText = "margin-left:.4rem;font-size:.66rem;font-weight:600;color:#9a6a00;" +
+        "background:#fdf0d5;border:1px solid #f0d8a0;border-radius:4px;padding:.05rem .3rem;vertical-align:middle";
+      tdEv.appendChild(badge);
+    }
     tr.appendChild(tdEv);
     const tdType = document.createElement("td");
     tdType.style.cssText = "color:#7a90a8;font-size:.8rem";

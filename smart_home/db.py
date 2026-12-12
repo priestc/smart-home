@@ -100,13 +100,16 @@ def open_db(path: str) -> sqlite3.Connection:
             notes        TEXT,
             screenshot   BLOB,
             clip_path    TEXT,
-            corrected_ts TEXT
+            corrected_ts TEXT,
+            inaccurate   INTEGER DEFAULT 0
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS vehicle_events_cz_ts ON vehicle_events (camera, zone, ts DESC)")
     # Migrate older DBs: clip_path = permanent ±buffer event clip kept past the
-    # 7-day prune for test data; corrected_ts = user-edited true event time.
-    for _col in ("clip_path TEXT", "corrected_ts TEXT"):
+    # 7-day prune for test data; corrected_ts = user-edited true event time;
+    # inaccurate = 1 marks a known-imprecise time (e.g. an estimate across a
+    # footage gap) so it is never used as a test fixture.
+    for _col in ("clip_path TEXT", "corrected_ts TEXT", "inaccurate INTEGER DEFAULT 0"):
         try:
             conn.execute(f"ALTER TABLE vehicle_events ADD COLUMN {_col}")
             conn.commit()
