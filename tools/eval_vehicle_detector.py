@@ -67,6 +67,8 @@ def _zone_for(camera: str, zone: str):
                 mask_points = wv.get("mask_points")
     if mask_points is None and mask_zone:
         mask_points = V._zone_points(cam, mask_zone)
+    if mask_points is None:
+        mask_points = pts     # default: shape the model crop to the detection zone
     return pts, pad, hint, mask_points
 
 
@@ -149,6 +151,11 @@ def replay(label: dict, pre: float, post: float, fps: float,
             cur = st["present"]
             if cur is None:
                 st["present"] = present          # establish baseline, no event
+            elif present != cur and scene <= V.SCENE_CHANGE:
+                # pixel-veto: a flip needs the zone to actually look changed
+                log(f"[{_fmt(now)}] model flip to "
+                    f"{'present' if present else 'absent'} vetoed "
+                    f"(scene={scene:.3f} ≤ {V.SCENE_CHANGE})")
             elif present != cur:
                 # confirm with the next frame, mirroring vehicles._check
                 conf = True

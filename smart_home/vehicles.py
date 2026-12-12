@@ -376,7 +376,11 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         mask_points = _zone_points(cam, mz)
         if mask_points is None:
             log(f"[vehicle:{camera}/{zone}] mask_zone {mz!r} not a polygon zone "
-                f"in cameras.json; using the full rectangular crop")
+                f"in cameras.json; falling back to the detection zone polygon")
+    if mask_points is None:
+        mask_points = pts    # default: shape the model crop to the detection zone
+                             # polygon itself (everything outside blacked out), so
+                             # the model sees only where the vehicle actually parks
     res, err = _run_model(conn, camera, zone, pts, pad, hint, jpg, reason, mask_points)
     if err:
         log(f"[vehicle:{camera}/{zone}] model check failed ({reason}): {err}")
@@ -399,7 +403,23 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         _set_state(conn, camera, zone, present, vtype)
         return
 
-    # A flip: confirm with a second, fresh read before logging an event.
+    # A flip (present<->absent). Require pixel corroboration before trusting it:
+    # the zone must look materially different from its settled baseline. A truck
+    # physically leaving or arriving always moves the zone by ~0.2; a truck sitting
+    # still reads ~0.05. This vetoes a lone vision-model misread flipping the state
+    # -- e.g. the 2026-12-12 14:54 false "left", where a periodic re-sync's model
+    # call hallucinated "empty" on a plainly-parked truck while the pixels were
+    # unchanged (0.05). The cheap, reliable pixel signal is the source of truth for
+    # *whether anything changed*; the model only labels a change that really happened.
+    cur_scene = st.get("cur_scene")
+    if cur_scene is not None and cur_scene <= SCENE_CHANGE:
+        log(f"[vehicle:{camera}/{zone}] model says "
+            f"{'present' if present else 'absent'} (flip from "
+            f"{'present' if cur else 'absent'}) but the zone pixels are unchanged "
+            f"(scene={cur_scene:.3f} ≤ {SCENE_CHANGE}); ignoring as a likely misread")
+        return
+
+    # Confirm with a second, fresh read before logging an event.
     _, jpg2, ferr = _fetch_gray(cam)
     res2, err2 = (_run_model(conn, camera, zone, pts, pad, hint, jpg2,
                              reason + " (confirm)", mask_points)

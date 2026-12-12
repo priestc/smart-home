@@ -34,5 +34,15 @@
       "source": "unrecoverable",
       "notes": "Arrival time unknown: a ~35s footage gap (~10:27:35-10:28:10 on 2026-12-12) covered the pull-in. Truck was already parked by 10:28:15. Not scored until footage without the gap is captured."
     }
+  ],
+  "negative_fixtures": [
+    {
+      "camera": "window",
+      "zone": "truck",
+      "at_local": "2026-12-12 14:54:29",
+      "expect": "no_event",
+      "failure_mode": "false 'left'",
+      "notes": "Truck was plainly parked (visible in the crop), but a 30-min periodic re-sync's vision-model call hallucinated 'no vehicle' twice and the old code flipped state to absent. The zone pixels were unchanged from the parked baseline (scene 0.051 vs ~0.22 for a real departure). The pixel-veto guard (a flip requires scene > SCENE_CHANGE) must suppress this. Also: masking the model crop to the truck zone polygon alone fixed the model's read here (present=True)."
+    }
   ]
 }
