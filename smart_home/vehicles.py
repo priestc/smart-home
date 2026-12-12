@@ -123,6 +123,12 @@ DEFAULT_WATCH = [{
     "zone": "truck",
     "label": "truck",
     "pad": DEFAULT_PAD,
+    # Optional: the name of another polygon zone (drawn in the camera UI, stored in
+    # cameras.json) to shape the model crop to. Everything outside that polygon is
+    # blacked out before the model sees it, so a neighbor's car parked or driving
+    # just outside your driveway can't read as a vehicle in your spot. None -> use
+    # the rectangular pad-expanded bbox of `zone`.
+    "mask_zone": None,
     "scene_hint": "The setting is a desert dirt/gravel lot beside a stone wall "
                   "with an arch.",
 }]
@@ -227,12 +233,20 @@ def _fetch_gray(cam: dict):
 # --- Vision-model check -----------------------------------------------------
 
 def detect(frame_bytes: bytes, points: list, pad: float, scene_hint: str = "",
-           timeout: float = 120.0) -> tuple[dict | None, str | None]:
+           timeout: float = 120.0, mask_points: list | None = None
+           ) -> tuple[dict | None, str | None]:
     """Ask the vision model whether a vehicle is parked in the zone's region.
 
     Returns (result, None) where result has vehicle_present / vehicle_type /
     notes (and _model), or (None, error_message) on any failure. Never raises:
     a detection failure must not be mistaken for 'no vehicle'.
+
+    `mask_points` (optional, normalized full-frame polygon): when given, the crop
+    is shaped to that polygon -- it is cut to the polygon's bbox and everything
+    *outside* the polygon is blacked out -- so the model sees only the region you
+    drew (e.g. your driveway and the road you use) and a neighbor's car parked or
+    passing just outside it can't be mistaken for a vehicle in your spot. When
+    None, the rectangular pad-expanded bbox of `points` is used (the default).
     """
     import cv2
     import numpy as np
@@ -242,10 +256,22 @@ def detect(frame_bytes: bytes, points: list, pad: float, scene_hint: str = "",
     if img is None:
         return None, "could not decode camera frame"
     h, w = img.shape[:2]
-    x0, y0, x1, y1 = _region_bbox(points, w, h, pad)
-    crop = img[y0:y1, x0:x1]
-    if crop.size == 0:
-        return None, "empty crop region (check the zone geometry)"
+    if mask_points:
+        x0, y0, x1, y1 = _region_bbox(mask_points, w, h, 0.05)
+        crop = img[y0:y1, x0:x1]
+        if crop.size == 0:
+            return None, "empty crop region (check the mask geometry)"
+        poly = np.array([[int(px * w - x0), int(py * h - y0)] for px, py in mask_points],
+                        dtype=np.int32)
+        keep = np.zeros(crop.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(keep, [poly], 255)
+        crop = crop.copy()
+        crop[keep == 0] = 0          # hide everything outside the ROI polygon
+    else:
+        x0, y0, x1, y1 = _region_bbox(points, w, h, pad)
+        crop = img[y0:y1, x0:x1]
+        if crop.size == 0:
+            return None, "empty crop region (check the zone geometry)"
     ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         return None, "could not encode the cropped region"
@@ -287,10 +313,11 @@ def detect(frame_bytes: bytes, points: list, pad: float, scene_hint: str = "",
 
 
 def _run_model(conn, camera: str, zone: str, pts: list, pad: float, hint: str,
-               jpg: bytes, reason: str) -> tuple[dict | None, str | None]:
+               jpg: bytes, reason: str, mask_points: list | None = None
+               ) -> tuple[dict | None, str | None]:
     """detect() plus a row in vehicle_model_runs (shown in the camera UI), so
     every model call the watcher makes is logged whether it succeeds or not."""
-    res, err = detect(jpg, pts, pad, hint)
+    res, err = detect(jpg, pts, pad, hint, mask_points=mask_points)
     ts = _now()
     if err:
         conn.execute(
@@ -343,7 +370,14 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
     camera, zone = cam["name"], wv["zone"]
     pad = wv.get("pad", DEFAULT_PAD)
     hint = wv.get("scene_hint", "")
-    res, err = _run_model(conn, camera, zone, pts, pad, hint, jpg, reason)
+    mask_points = wv.get("mask_points")      # inline polygon takes precedence
+    mz = wv.get("mask_zone")
+    if mask_points is None and mz:
+        mask_points = _zone_points(cam, mz)
+        if mask_points is None:
+            log(f"[vehicle:{camera}/{zone}] mask_zone {mz!r} not a polygon zone "
+                f"in cameras.json; using the full rectangular crop")
+    res, err = _run_model(conn, camera, zone, pts, pad, hint, jpg, reason, mask_points)
     if err:
         log(f"[vehicle:{camera}/{zone}] model check failed ({reason}): {err}")
         return
@@ -367,7 +401,8 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
 
     # A flip: confirm with a second, fresh read before logging an event.
     _, jpg2, ferr = _fetch_gray(cam)
-    res2, err2 = (_run_model(conn, camera, zone, pts, pad, hint, jpg2, reason + " (confirm)")
+    res2, err2 = (_run_model(conn, camera, zone, pts, pad, hint, jpg2,
+                             reason + " (confirm)", mask_points)
                   if ferr is None else (None, ferr))
     if err2 or res2 is None or bool(res2["vehicle_present"]) != present:
         log(f"[vehicle:{camera}/{zone}] flip to "

@@ -45,23 +45,29 @@ def _fmt(epoch: float) -> str:
 
 
 def _zone_for(camera: str, zone: str):
-    """Return (points, pad, scene_hint) for a camera zone, matching the live
-    watcher's config, or (None, ...) if the zone polygon is missing."""
+    """Return (points, pad, scene_hint, mask_points) for a camera zone, matching
+    the live watcher's config, or (None, ...) if the zone polygon is missing."""
     cam = next((c for c in _camera.load_config() if c["name"] == camera), None)
     if cam is None:
-        return None, None, None
+        return None, None, None, None
     pts = V._zone_points(cam, zone)
-    pad, hint = V.DEFAULT_PAD, ""
+    pad, hint, mask_zone, mask_points = V.DEFAULT_PAD, "", None, None
     for wv in V.load_config():
         if wv.get("camera") == camera and wv.get("zone") == zone:
             pad = wv.get("pad", V.DEFAULT_PAD)
             hint = wv.get("scene_hint", "")
+            mask_zone = wv.get("mask_zone")
+            mask_points = wv.get("mask_points")
             break
     else:
         for wv in V.DEFAULT_WATCH:
             if wv["camera"] == camera and wv["zone"] == zone:
                 hint = wv.get("scene_hint", "")
-    return pts, pad, hint
+                mask_zone = wv.get("mask_zone")
+                mask_points = wv.get("mask_points")
+    if mask_points is None and mask_zone:
+        mask_points = V._zone_points(cam, mask_zone)
+    return pts, pad, hint, mask_points
 
 
 def _extract_frames(clip: Path, fps: float, out_dir: Path) -> list[Path]:
@@ -83,7 +89,7 @@ def replay(label: dict, pre: float, post: float, fps: float,
     name = f"{camera}/{zone}"
     log = (lambda m: print("   " + m)) if verbose else (lambda m: None)
 
-    pts, pad, hint = _zone_for(camera, zone)
+    pts, pad, hint, mask_points = _zone_for(camera, zone)
     if not pts:
         return {"label": label, "error": f"no polygon zone {name} in cameras.json"}
 
@@ -133,7 +139,7 @@ def replay(label: dict, pre: float, post: float, fps: float,
                 continue
             st["last_model"] = now
             model_calls += 1
-            res, derr = V.detect(jpg, pts, pad, hint)
+            res, derr = V.detect(jpg, pts, pad, hint, mask_points=mask_points)
             if derr:
                 log(f"[{_fmt(now)}] model error: {derr}")
                 st["base"] = sig
@@ -148,7 +154,7 @@ def replay(label: dict, pre: float, post: float, fps: float,
                 conf = True
                 if i + 1 < len(frames):
                     g2, j2 = gray_and_bytes(frames[i + 1])
-                    r2, e2 = V.detect(j2, pts, pad, hint)
+                    r2, e2 = V.detect(j2, pts, pad, hint, mask_points=mask_points)
                     model_calls += 1
                     conf = (not e2) and r2 is not None and bool(r2["vehicle_present"]) == present
                 if conf:
