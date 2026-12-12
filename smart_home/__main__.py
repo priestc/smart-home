@@ -2946,12 +2946,11 @@ def monitor(duration, verbose, db, no_db):
             await asyncio.sleep(15)
 
     cameras_cfg = _camera.load_config()
-    camera_watchers: list[_camera.CameraWatcher] = []
+    # In-zone motion detection was removed (too many false positives); presence
+    # of a vehicle is handled by the separate smart-home-vehicles service. The
+    # camera's zones remain (edited in the UI) and are used there. Here we only
+    # apply any saved image flip and poll vitals.
     for cam in cameras_cfg:
-        w = _camera.CameraWatcher(cam, db_path=db)
-        w.start()
-        camera_watchers.append(w)
-        click.echo(f"Camera watcher started: {cam['name']} ({len(cam.get('zones', []))} zone(s))")
         if cam.get("flipped"):
             import httpx as _httpx_cam
             base = cam["url"].rstrip("/")
@@ -2961,9 +2960,6 @@ def monitor(duration, verbose, db, no_db):
                 click.echo(f"  Applied flip to {cam['name']}")
             except Exception as e:
                 click.echo(f"  Could not apply flip to {cam['name']}: {e}")
-
-    _camera_notify_times: dict[tuple, datetime.datetime] = {}
-    CAMERA_COOLDOWN = datetime.timedelta(minutes=5)
 
     async def camera_vitals_loop():
         """Poll each camera's /vitals endpoint every 60s and store in camera_vitals."""
@@ -2998,37 +2994,6 @@ def monitor(duration, verbose, db, no_db):
                     log_ts = datetime.datetime.now().strftime("%H:%M:%S")
                     click.echo(f"[{log_ts}] Camera vitals {cam['name']} error: {e}")
             await asyncio.sleep(60)
-
-    async def camera_watch_loop():
-        while True:
-            await asyncio.sleep(1)
-            for w in camera_watchers:
-                while True:
-                    try:
-                        event = w.events.get_nowait()
-                    except Exception:
-                        break
-                    if event[0] == "error":
-                        click.echo(f"[camera:{w.name}] {event[1]}")
-                    elif event[0] == "motion":
-                        zone_name, pct = event[1], event[2]
-                        screenshot = event[3] if len(event) > 3 else None
-                        key = (w.name, zone_name)
-                        now = datetime.datetime.now()
-                        ts = now.strftime("%Y-%m-%d %H:%M:%S")
-                        if conn:
-                            conn.execute(
-                                "INSERT INTO camera_events (ts, camera, zone, pct, screenshot) VALUES (?,?,?,?,?)",
-                                (ts, w.name, zone_name, pct, screenshot),
-                            )
-                            conn.commit()
-                        if now - _camera_notify_times.get(key, datetime.datetime.min) >= CAMERA_COOLDOWN:
-                            _camera_notify_times[key] = now
-                            _push.send_notification(
-                                title=f"Motion: {w.name}",
-                                body=f"Movement detected in '{zone_name}' ({pct}% changed)",
-                            )
-                            click.echo(f"[{now.strftime('%H:%M:%S')}] Motion in {w.name}/{zone_name} ({pct}%)")
 
     plugs_cfg = _smart_plug.load_config()
 
@@ -3070,7 +3035,6 @@ def monitor(duration, verbose, db, no_db):
     try:
         extra = [snapshot_loop(), check_events_loop(), process_stats_loop(), garage_door_loop(), db_size_loop(), gas_price_loop(), gmail_bill_loop(), softener_salt_loop(), solar_loop(), email_archive_loop(), check_iphone_network(), check_iphone_bluetooth(), check_iphone_presence(), ble_watchdog_loop()]
         if cameras_cfg:
-            extra.append(camera_watch_loop())
             extra.append(camera_vitals_loop())
         if ecobee_cfg:
             extra.append(poll_ecobee_loop())

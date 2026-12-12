@@ -109,7 +109,7 @@ _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/events": ("Temperature Events", "/"),
     "/process-stats": ("Process Stats", "/"),
     "/camera": ("Cameras", "/"),
-    "/camera/zones": ("Motion Zones", "/camera"),
+    "/camera/zones": ("Zones", "/camera"),
     "/garage": ("Garage Door", "/"),
     "/gpu": ("GPU Temperatures", "/"),
     "/rssi": ("Bluetooth Signal", "/"),
@@ -6758,11 +6758,14 @@ def api_cameras():
     return jsonify([{"name": c["name"], "zones": c.get("zones", []), "flipped": c.get("flipped", False), "url": c.get("url", "")} for c in cameras])
 
 
-@app.get("/api/camera/events/<name>")
-def api_camera_events(name):
+@app.get("/api/camera/model-runs/<name>")
+def api_camera_model_runs(name):
+    """Recent vision-model runs for this camera, from the vehicle watcher."""
     with _conn() as conn:
         rows = conn.execute(
-            "SELECT id, ts, zone, pct, screenshot IS NOT NULL AS has_image FROM camera_events WHERE camera=? ORDER BY ts DESC LIMIT 10",
+            "SELECT ts, zone, reason, status, present, vehicle_type, model, "
+            "duration_ms, detail FROM vehicle_model_runs WHERE camera=? "
+            "ORDER BY ts DESC LIMIT 20",
             (name,),
         ).fetchall()
     return jsonify([dict(r) for r in rows])
@@ -6777,18 +6780,6 @@ def api_camera_vitals(name):
             (name, f"-{days} days"),
         ).fetchall()
     return jsonify([dict(r) for r in rows])
-
-
-@app.get("/api/camera/events/<name>/<int:event_id>/image")
-def api_camera_event_image(name, event_id):
-    with _conn() as conn:
-        row = conn.execute(
-            "SELECT screenshot FROM camera_events WHERE id=? AND camera=?",
-            (event_id, name),
-        ).fetchone()
-    if not row or not row["screenshot"]:
-        return Response("No image", status=404)
-    return Response(bytes(row["screenshot"]), mimetype="image/jpeg")
 
 
 _CAMERA_VIEW_PAGE = """\
@@ -6897,8 +6888,8 @@ _CAMERA_VIEW_PAGE = """\
       </div>
     </div>
     <div class="panel">
-      <div class="section-title">Recent Motion Events</div>
-      <div id="events-wrap"><p class="empty">Loading&hellip;</p></div>
+      <div class="section-title">Vehicle Model Runs</div>
+      <div id="modelruns-wrap"><p class="empty">Loading&hellip;</p></div>
     </div>
     <div class="panel" id="vitals-panel" style="display:none">
       <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.8rem">
@@ -7027,39 +7018,36 @@ async function flipCam() {
   refreshFrame();
 }
 
-async function loadEvents() {
+async function loadModelRuns() {
   if (!activeCam) return;
-  const data = await fetchJSON(`/api/camera/events/${encodeURIComponent(activeCam)}`);
-  const wrap = document.getElementById("events-wrap");
-  if (!data.length) {
-    wrap.innerHTML = '<p class="empty">No motion events recorded yet.</p>';
+  const data = await fetchJSON(`/api/camera/model-runs/${encodeURIComponent(activeCam)}`);
+  const wrap = document.getElementById("modelruns-wrap");
+  if (!data || !data.length) {
+    wrap.innerHTML = '<p class="empty">No model runs yet. The watcher calls the model only when the scene changes.</p>';
     return;
   }
+  const colors = { present: "#1f9d55", absent: "#7a90a8", error: "#c0392b" };
   const tbody = document.createElement("tbody");
-  data.forEach(e => {
+  data.forEach(r => {
+    let result, state;
+    if (r.status !== "ok") { state = "error"; result = "error"; }
+    else if (r.present) { state = "present"; result = "vehicle" + (r.vehicle_type ? " (" + r.vehicle_type + ")" : ""); }
+    else { state = "absent"; result = "empty"; }
+    const dur = r.duration_ms != null ? " · " + (r.duration_ms / 1000).toFixed(1) + "s" : "";
     const tr = document.createElement("tr");
-    if (e.has_image) {
-      tr.className = "has-image";
-      tr.onclick = () => openModal(e);
-    }
+    tr.title = r.detail || "";
     tr.innerHTML = `
-      <td>${fmtDt(e.ts)}</td>
-      <td>${e.zone}${e.has_image ? '<span class="img-icon">&#128247;</span>' : ''}</td>
-      <td>${e.pct != null ? e.pct.toFixed(1) + "%" : "—"}</td>`;
+      <td>${fmtDt(r.ts)}</td>
+      <td>${r.zone || ""} — ${r.reason || ""}</td>
+      <td style="color:${colors[state]};font-weight:600">${result}</td>
+      <td style="color:#7a90a8;font-size:.8rem">${r.model || ""}${dur}</td>`;
     tbody.appendChild(tr);
   });
   wrap.innerHTML = "";
   const table = document.createElement("table");
-  table.innerHTML = "<thead><tr><th>Time</th><th>Zone</th><th>Changed</th></tr></thead>";
+  table.innerHTML = "<thead><tr><th>Time</th><th>Trigger</th><th>Result</th><th>Model</th></tr></thead>";
   table.appendChild(tbody);
   wrap.appendChild(table);
-}
-
-function openModal(e) {
-  document.getElementById("modal-meta").textContent = `${fmtDt(e.ts)} — ${e.zone}`;
-  document.getElementById("modal-img").src =
-    `/api/camera/events/${encodeURIComponent(activeCam)}/${e.id}/image`;
-  document.getElementById("modal-overlay").classList.add("open");
 }
 
 function closeModal(evt) {
@@ -7166,9 +7154,9 @@ function switchCam(name) {
   document.getElementById("flip-btn").textContent = cam && cam.flipped ? "Unflip" : "Flip 180°";
   document.getElementById("settings-link").href = cam && cam.url ? cam.url + "/" : "#";
   startLive();
-  loadEvents();
+  loadModelRuns();
   loadVitals();
-  setInterval(loadEvents, 30000);
+  setInterval(loadModelRuns, 30000);
   setInterval(loadVitals, 60000);
 }
 
@@ -7244,7 +7232,7 @@ _CAMERA_PAGE = """\
   </style>
 </head>
 <body>
-  <h1>Camera Motion Zones</h1>
+  <h1>Camera Zones</h1>
   <div class="cam-tabs" id="cam-tabs"></div>
   <div id="no-cameras" style="display:none;color:#7a90a8;font-size:.9rem;">
     No cameras configured. Run <code>smart-home configure-camera</code> on the server.

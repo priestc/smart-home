@@ -114,6 +114,25 @@ def open_db(path: str) -> sqlite3.Connection:
             PRIMARY KEY (camera, zone)
         )
     """)
+    # Every vision-model call the vehicle watcher makes (the expensive stage,
+    # gated behind cheap pixel-change detection). Shown in the camera UI so the
+    # model's activity is visible. reason = what triggered it; status ok/error.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS vehicle_model_runs (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts           TEXT NOT NULL,
+            camera       TEXT NOT NULL,
+            zone         TEXT NOT NULL,
+            reason       TEXT,
+            status       TEXT,
+            present      INTEGER,
+            vehicle_type TEXT,
+            model        TEXT,
+            duration_ms  REAL,
+            detail       TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS vehicle_model_runs_cz_ts ON vehicle_model_runs (camera, zone, ts DESC)")
     # Migrate: add screenshot column to existing DBs
     try:
         conn.execute("ALTER TABLE camera_events ADD COLUMN screenshot BLOB")

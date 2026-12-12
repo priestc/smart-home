@@ -233,7 +233,32 @@ def detect(frame_bytes: bytes, points: list, pad: float, scene_hint: str = "",
     if "vehicle_present" not in data:
         return None, f"model response missing vehicle_present: {text[:200]}"
     data["_model"] = body.get("model")
+    data["_duration_ms"] = body.get("duration_ms")
     return data, None
+
+
+def _run_model(conn, camera: str, zone: str, pts: list, pad: float, hint: str,
+               jpg: bytes, reason: str) -> tuple[dict | None, str | None]:
+    """detect() plus a row in vehicle_model_runs (shown in the camera UI), so
+    every model call the watcher makes is logged whether it succeeds or not."""
+    res, err = detect(jpg, pts, pad, hint)
+    ts = _now()
+    if err:
+        conn.execute(
+            "INSERT INTO vehicle_model_runs (ts, camera, zone, reason, status, "
+            "present, vehicle_type, model, duration_ms, detail) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (ts, camera, zone, reason, "error", None, None, None, None, err),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO vehicle_model_runs (ts, camera, zone, reason, status, "
+            "present, vehicle_type, model, duration_ms, detail) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (ts, camera, zone, reason, "ok", int(bool(res["vehicle_present"])),
+             res.get("vehicle_type"), res.get("_model"), res.get("_duration_ms"),
+             res.get("notes")),
+        )
+    conn.commit()
+    return res, err
 
 
 # --- State ------------------------------------------------------------------
@@ -269,7 +294,7 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
     camera, zone = cam["name"], wv["zone"]
     pad = wv.get("pad", DEFAULT_PAD)
     hint = wv.get("scene_hint", "")
-    res, err = detect(jpg, pts, pad, hint)
+    res, err = _run_model(conn, camera, zone, pts, pad, hint, jpg, reason)
     if err:
         log(f"[vehicle:{camera}/{zone}] model check failed ({reason}): {err}")
         return
@@ -293,7 +318,8 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
 
     # A flip: confirm with a second, fresh read before logging an event.
     _, jpg2, ferr = _fetch_gray(cam)
-    res2, err2 = (detect(jpg2, pts, pad, hint) if ferr is None else (None, ferr))
+    res2, err2 = (_run_model(conn, camera, zone, pts, pad, hint, jpg2, reason + " (confirm)")
+                  if ferr is None else (None, ferr))
     if err2 or res2 is None or bool(res2["vehicle_present"]) != present:
         log(f"[vehicle:{camera}/{zone}] flip to "
             f"{'present' if present else 'absent'} not confirmed by second read; "
