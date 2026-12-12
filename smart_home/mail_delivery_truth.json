@@ -14,6 +14,7 @@
     "observed_local = the moment the truck is clearly visible in the saved clip."
   ],
   "status": "seed data; mail-delivery detector not yet built",
+  "key_signal": "The detector must distinguish an actual DELIVERY (truck stops and puts mail in the mailbox) from a DRIVE-BY (truck passes without leaving mail). On 2026-12-12 it delivered; the moment mail went in the box was 13:46:35.",
   "clips": [
     {
       "host": "tank2",
@@ -21,7 +22,15 @@
       "camera": "window",
       "span_local": ["2026-12-12 13:41:30", "2026-12-12 13:48:30"],
       "resolution": "2304x1296",
-      "note": "One 7-min clip covering both delivery passes plus the ~3-min gap between them."
+      "note": "Broad 7-min context clip: both delivery passes plus the ~3-min gap between them."
+    },
+    {
+      "host": "tank2",
+      "path": "~/camera-recordings/mail-events/mail-delivery-20261212-134635.mp4",
+      "camera": "window",
+      "span_local": ["2026-12-12 13:46:25", "2026-12-12 13:46:45"],
+      "resolution": "2304x1296",
+      "note": "Tight 20s clip (±10s) around the exact mailbox-delivery moment; this is the clip shown for vehicle_events id 4."
     }
   ],
   "events": [
@@ -38,10 +47,11 @@
       "camera": "window",
       "kind": "mail_delivery_pass",
       "pass": "my_side",
-      "truth_local": "2026-12-12 13:46:00",
+      "truth_local": "2026-12-12 13:46:35",
       "observed_local": "2026-12-12 13:46:26",
-      "source": "user-reported + confirmed in footage",
-      "notes": "~3 min later the same truck came back DOWN the street to deliver the user's mail — box truck visible mid-frame on the central road. This is the 'my delivery' event the detector should ultimately flag."
+      "delivered": true,
+      "source": "user-confirmed exact moment",
+      "notes": "~3 min after the first pass the same truck came back DOWN the street and STOPPED at the mailbox. 13:46:35 is the exact moment mail was placed in the user's mailbox (user-confirmed). This is the 'my delivery' event the detector should flag — and only when mail is actually left, not on a drive-by."
     }
   ]
 }
