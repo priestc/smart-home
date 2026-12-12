@@ -1,0 +1,16 @@
+[Unit]
+Description=Smart Home vehicle presence watcher (truck/car leave & return)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chris
+ExecStart=/home/chris/.local/bin/smart-home watch-vehicles
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

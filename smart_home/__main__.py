@@ -300,7 +300,7 @@ def install_services():
     Run with sudo:  sudo env PATH="$PATH" smart-home install-services
     """
     pkg_dir = Path(__file__).parent
-    services = ["smart-home.service", "smart-home-api.service"]
+    services = ["smart-home.service", "smart-home-api.service", "smart-home-vehicles.service"]
     dest_dir = Path("/etc/systemd/system")
     for name in services:
         src = pkg_dir / name
@@ -311,6 +311,7 @@ def install_services():
     click.echo("\nDone. To enable and start:")
     click.echo("  sudo systemctl enable --now smart-home.service")
     click.echo("  sudo systemctl enable --now smart-home-api.service")
+    click.echo("  sudo systemctl enable --now smart-home-vehicles.service")
 
 
 @main.command("list-devices")
@@ -435,6 +436,40 @@ def recent_readings(label, limit, db):
     click.echo("  " + "-" * 56)
     for ts, temp_f, humidity in rows:
         click.echo(f"  {ts:<22} {temp_f:<12.1f} {humidity:<12.1f} {ago(ts)}")
+
+
+@main.command("watch-vehicles")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--once", is_flag=True, help="Run one detection pass over each zone and exit (for testing).")
+def watch_vehicles(db, once):
+    """Watch camera zones for a vehicle leaving and returning.
+
+    Each poll crops a region around the zone and asks the local vision model
+    (through the service delegator's 'vehicle-detector' task) whether a vehicle
+    is parked there, logging 'left'/'returned' to vehicle_events. Runs as the
+    smart-home-vehicles.service.
+    """
+    from smart_home import vehicles as _vehicles
+    _vehicles.watch(db, once=once, log=click.echo)
+
+
+@main.command("vehicle-events")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--limit", "-n", default=20, show_default=True, help="Number of events to show.")
+def vehicle_events(db, limit):
+    """Show recent vehicle leave/return events."""
+    conn = open_db(db)
+    rows = conn.execute(
+        "SELECT ts, camera, zone, vehicle, event, vehicle_type FROM vehicle_events "
+        "ORDER BY ts DESC LIMIT ?", (limit,),
+    ).fetchall()
+    if not rows:
+        click.echo("No vehicle events yet.")
+        return
+    click.echo(f"\n  {'timestamp':<22} {'vehicle':<10} {'event':<9} {'camera/zone':<18} {'type'}")
+    click.echo("  " + "-" * 72)
+    for ts, camera, zone, vehicle, event, vtype in reversed(rows):
+        click.echo(f"  {ts:<22} {(vehicle or '-'):<10} {event:<9} {f'{camera}/{zone}':<18} {vtype or ''}")
 
 
 @main.command("sensor-history")
