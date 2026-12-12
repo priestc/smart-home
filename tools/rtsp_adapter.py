@@ -29,8 +29,8 @@ Config via env:
   RTSP_ADAPTER_PORT   default 8098
   RTSP_FPS            default 1
   RTSP_IO_TIMEOUT_S   ffmpeg socket I/O timeout, default 15
-  RTSP_STALE_KILL_S   kill+respawn ffmpeg if no fresh frame for this long, default 25
-  RTSP_STALE_SERVE_S  /snapshot returns 503 if newest frame is older, default 30
+  RTSP_STALE_KILL_S   kill+respawn ffmpeg if no fresh frame for this long, default 8
+  RTSP_STALE_SERVE_S  /snapshot returns 503 if newest frame is older, default 20
   REC_DIR             if set, also record segmented MP4s into this dir
   REC_SEGMENT_S       segment length in seconds, default 300
 
@@ -52,17 +52,28 @@ import socketserver
 RTSP_URL = os.environ.get("RTSP_URL", "")
 PORT = int(os.environ.get("RTSP_ADAPTER_PORT", "8098"))
 FPS = os.environ.get("RTSP_FPS", "1")
+# Socket I/O timeout. Kept as a backstop ABOVE STALE_KILL_S: it only fires for a
+# truly dead socket, and does so by aborting ffmpeg without an RTSP TEARDOWN. We
+# want the stall watchdog (graceful SIGTERM -> TEARDOWN) to win first on this
+# camera, whose RTSP server misbehaves if a session is left dangling, so this
+# stays comfortably higher than STALE_KILL_S.
 IO_TIMEOUT_S = float(os.environ.get("RTSP_IO_TIMEOUT_S", "15"))
-STALE_KILL_S = float(os.environ.get("RTSP_STALE_KILL_S", "25"))
-STALE_SERVE_S = float(os.environ.get("RTSP_STALE_SERVE_S", "30"))
+# Kill+respawn ffmpeg once frames have been frozen this long. This is the single
+# biggest lever on footage-gap length: a frozen stream loses footage for roughly
+# this long plus the reconnect, so it is kept short (a handful of missed 1-fps
+# frames is already a real stall, not jitter).
+STALE_KILL_S = float(os.environ.get("RTSP_STALE_KILL_S", "8"))
+STALE_SERVE_S = float(os.environ.get("RTSP_STALE_SERVE_S", "20"))
 # Grace after a (re)start before the watchdog may judge staleness. latest.jpg
 # keeps its old mtime across a restart, so frame_age is already large the moment
 # a new ffmpeg starts; without this grace the watchdog would kill every fresh
 # ffmpeg before it can connect and produce its first frame (a restart spiral).
-STARTUP_GRACE_S = float(os.environ.get("RTSP_STARTUP_GRACE_S", "35"))
+# Comfortably longer than a normal RTSP connect + first-keyframe (a few seconds).
+STARTUP_GRACE_S = float(os.environ.get("RTSP_STARTUP_GRACE_S", "18"))
 # How long to wait after SIGTERM (for ffmpeg to send RTSP TEARDOWN, so the
-# camera frees the session) before SIGKILL.
-TERM_GRACE_S = float(os.environ.get("RTSP_TERM_GRACE_S", "8"))
+# camera frees the session) before SIGKILL. TEARDOWN is near-instant when the
+# control channel is alive; this only stretches out for a wedged one.
+TERM_GRACE_S = float(os.environ.get("RTSP_TERM_GRACE_S", "5"))
 REC_DIR = os.environ.get("REC_DIR", "").strip()
 REC_SEGMENT_S = os.environ.get("REC_SEGMENT_S", "300")
 # A footage gap is logged when frames stop arriving for longer than this. At
@@ -138,8 +149,12 @@ def run_ffmpeg():
         _ffmpeg_alive = False
         _proc = None
         _restarts += 1
-        print(f"[rtsp-adapter] ffmpeg exited (restart #{_restarts}); retrying in 3s", flush=True)
-        time.sleep(3)
+        # Short backoff before reconnecting. The watchdog's kill path sends an
+        # RTSP TEARDOWN first, so the camera has already freed the session and a
+        # quick reconnect won't trip its concurrent-session flaw; a brief pause
+        # still avoids hammering when the camera is refusing connections.
+        print(f"[rtsp-adapter] ffmpeg exited (restart #{_restarts}); retrying in 1s", flush=True)
+        time.sleep(1)
 
 
 def stall_watchdog():
@@ -157,7 +172,7 @@ def stall_watchdog():
         session) before SIGKILL, so a kill can't leak a session on the camera.
     """
     while True:
-        time.sleep(5)
+        time.sleep(1)  # poll often so a stall is caught within ~1s of the threshold
         proc = _proc
         if proc is None or not _ffmpeg_alive:
             continue
