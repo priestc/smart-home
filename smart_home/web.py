@@ -7253,7 +7253,7 @@ _CAMERA_PAGE = """\
     <div class="canvas-wrap">
       <canvas id="canvas"></canvas>
     </div>
-    <p class="hint" id="hint">Click on the frame to place polygon points. Click near the first point to close. Escape to cancel. Select a zone, then drag its corner handles to reshape it. Remember to Save Zones.</p>
+    <p class="hint" id="hint">Click the frame to place polygon points; click near the first point to close. Select a zone, then: drag a corner handle to move it, double-click a corner to delete it, or click an edge to add one. Escape cancels drawing. Remember to Save Zones.</p>
     <div class="controls">
       <button class="btn" onclick="refreshFrame()">&#8635; Refresh Frame</button>
       <button class="btn" id="btn-cancel" onclick="cancelDraw()" style="display:none">Cancel</button>
@@ -7302,6 +7302,7 @@ const CLOSE_RADIUS = 0.02; // normalized distance to snap-close
 let draggingVertex = null;  // {zi, pi} while dragging an existing vertex
 let suppressClick = false;  // skip the click event that trails a vertex drag
 const VERTEX_GRAB = 0.02;   // normalized radius to grab a vertex handle
+const EDGE_HIT = 0.015;     // normalized distance to an edge to add a vertex
 
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
@@ -7356,6 +7357,30 @@ function findVertexAt(px, py) {
   return null;
 }
 
+// Distance from point (px,py) to segment (ax,ay)-(bx,by), normalized coords.
+function distToSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  if (l2 === 0) return dist(px, py, ax, ay);
+  let t = ((px - ax) * dx + (py - ay) * dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return dist(px, py, ax + t * dx, ay + t * dy);
+}
+
+// If (px,py) is near an edge of zone zi, return the index at which to insert a
+// new vertex (after the edge's start point), else null.
+function findEdgeAt(px, py, zi) {
+  const pts = (zones[zi] && zones[zi].points) || [];
+  if (pts.length < 2) return null;
+  let best = null, bestD = EDGE_HIT;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const d = distToSeg(px, py, a[0], a[1], b[0], b[1]);
+    if (d < bestD) { bestD = d; best = i + 1; }
+  }
+  return best;
+}
+
 // Grab a vertex (if any) on mousedown so it can be dragged. Selecting its zone
 // here, and suppressing the trailing click, keeps this from also starting or
 // re-selecting a polygon.
@@ -7368,6 +7393,24 @@ canvas.addEventListener("mousedown", e => {
     if (selectedIdx !== hit.zi) selectZone(hit.zi);
     e.preventDefault();
   }
+});
+
+// Double-click a vertex to delete it (a zone must keep at least 3 points).
+canvas.addEventListener("dblclick", e => {
+  if (drawing) return;
+  const [px, py] = clientToCanvas(e);
+  const hit = findVertexAt(px, py);
+  if (!hit) return;
+  e.preventDefault();
+  const z = zones[hit.zi];
+  if (z.points.length <= 3) {
+    setStatus("A zone needs at least 3 corners — can't delete this one.", true);
+    return;
+  }
+  z.points.splice(hit.pi, 1);
+  if (selectedIdx !== hit.zi) selectZone(hit.zi);
+  renderZoneList();
+  redraw();
 });
 
 canvas.addEventListener("mousemove", e => {
@@ -7413,6 +7456,19 @@ canvas.addEventListener("click", e => {
     return;
   }
 
+  // Edge-add: with a zone selected, click on one of its edges to insert a new
+  // vertex there. (A click exactly on a vertex is intercepted by mousedown for
+  // dragging and suppressed, so this only fires on an edge, not a corner.)
+  if (selectedIdx >= 0) {
+    const ins = findEdgeAt(px, py, selectedIdx);
+    if (ins !== null) {
+      zones[selectedIdx].points.splice(ins, 0, [px, py]);
+      renderZoneList();
+      redraw();
+      return;
+    }
+  }
+
   // Check if clicking an existing zone
   for (let i = zones.length - 1; i >= 0; i--) {
     if (pointInPolygon(px, py, zones[i].points)) {
@@ -7440,7 +7496,7 @@ function cancelDraw() {
   drawing = false;
   currentPoly = [];
   document.getElementById("btn-cancel").style.display = "none";
-  document.getElementById("hint").textContent = "Click on the frame to place polygon points. Click near the first point to close. Escape to cancel. Select a zone, then drag its corner handles to reshape it. Remember to Save Zones.";
+  document.getElementById("hint").textContent = "Click the frame to place polygon points; click near the first point to close. Select a zone, then: drag a corner handle to move it, double-click a corner to delete it, or click an edge to add one. Escape cancels drawing. Remember to Save Zones.";
   redraw();
 }
 
@@ -7454,7 +7510,7 @@ function finishPolygon() {
   drawing = false;
   currentPoly = [];
   document.getElementById("btn-cancel").style.display = "none";
-  document.getElementById("hint").textContent = "Click on the frame to place polygon points. Click near the first point to close. Escape to cancel. Select a zone, then drag its corner handles to reshape it. Remember to Save Zones.";
+  document.getElementById("hint").textContent = "Click the frame to place polygon points; click near the first point to close. Select a zone, then: drag a corner handle to move it, double-click a corner to delete it, or click an edge to add one. Escape cancels drawing. Remember to Save Zones.";
   renderZoneList();
   redraw();
 }
@@ -7567,6 +7623,14 @@ function deleteSelected() {
   document.getElementById("btn-delete").disabled = true;
   renderZoneList();
   redraw();
+}
+
+function setStatus(msg, isError) {
+  const st = document.getElementById("status");
+  st.style.color = isError ? "#c0392b" : "#2a9d6e";
+  st.textContent = msg;
+  clearTimeout(st._t);
+  st._t = setTimeout(() => { st.textContent = ""; }, 3000);
 }
 
 async function refreshFrame() {
