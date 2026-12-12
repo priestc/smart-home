@@ -1,0 +1,40 @@
+{
+  "_comment": [
+    "Ground-truth record of delivery-carrier vehicles (FedEx, UPS, Amazon, etc.) seen on the",
+    "window camera. Seed data for a FUTURE delivery/carrier-detection feature: tell which carrier",
+    "passed, and crucially whether it delivered to THIS property or just drove by / stopped at a",
+    "neighbor. Companion to mail_delivery_truth.json, which covers USPS mail in more detail.",
+    "",
+    "Times are local wall-clock (America/Denver, matching the burned-in recording timestamps),",
+    "format 'YYYY-MM-DD HH:MM:SS'. Times derived from ~1fps frame sampling are approximate",
+    "(±a second or two) and flagged as observed, not hand-confirmed to the frame.",
+    "",
+    "No detector consumes this yet; it is kept so the carrier detector has real labelled footage."
+  ],
+  "status": "seed data; delivery/carrier detector not yet built",
+  "sightings": [
+    {
+      "carrier": "FedEx",
+      "camera": "window",
+      "date": "2026-12-12",
+      "kind": "drive_by_then_stop_at_neighbor",
+      "delivered_to_me": false,
+      "vehicle": "FedEx box truck (white, FedEx logo)",
+      "path": "entered from the right and crossed right-to-left along the background road past this property",
+      "first_seen_local": "2026-12-12 15:18:10",
+      "most_visible_local": "2026-12-12 15:18:16",
+      "stopped_local": "2026-12-12 15:18:28",
+      "left_local": "2026-12-12 15:19:08",
+      "stop_location": "a neighbor's house up the road (left-center of frame), NOT this property",
+      "source": "user-reported in real time + confirmed in footage",
+      "clip": {
+        "host": "tank2",
+        "path": "~/camera-recordings/delivery-events/fedex-20261212-151808.mp4",
+        "span_local": ["2026-12-12 15:18:05", "2026-12-12 15:19:00"],
+        "resolution": "2304x1296",
+        "note": "~55s clip of the full pass: enters right, crosses the background road, stops up the road at a neighbor's."
+      },
+      "notes": "Key label for the future detector: this is a carrier that passed by and delivered ELSEWHERE, not to the user. The detector must tell 'delivered to me' from 'drove by / neighbor' (same distinction as the USPS deliver-vs-driveby case in mail_delivery_truth.json)."
+    }
+  ]
+}
