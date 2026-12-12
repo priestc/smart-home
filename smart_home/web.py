@@ -7223,8 +7223,16 @@ async function loadFootageGaps() {
   wrap.appendChild(table);
 }
 
-async function loadVehicleEvents() {
+async function loadVehicleEvents(opts) {
   if (!activeCam) return;
+  // The 30s auto-refresh re-renders this table, which would tear down a clip the
+  // user is watching (wrap.innerHTML below). Skip the auto-refresh while a clip is
+  // open and hasn't finished, so it plays to the end. Manual refreshes (after an
+  // edit/delete) pass no opts and always update.
+  if (opts && opts.auto) {
+    const openVid = document.querySelector('tr[data-cliprow] video');
+    if (openVid && !openVid.ended) return;
+  }
   let data;
   try { data = await fetchJSON(`/api/camera/events/${encodeURIComponent(activeCam)}`); }
   catch (e) { return; }
@@ -7458,7 +7466,7 @@ function switchCam(name) {
   loadVitals();
   loadFootageGaps();
   setInterval(loadModelRuns, 30000);
-  setInterval(loadVehicleEvents, 30000);
+  setInterval(() => loadVehicleEvents({ auto: true }), 30000);
   setInterval(loadVitals, 60000);
   setInterval(loadFootageGaps, 60000);
 }
