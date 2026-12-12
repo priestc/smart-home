@@ -39,6 +39,10 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import re
+import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -83,6 +87,14 @@ FALLBACK_SECONDS = 1800.0  # force a model re-sync at least this often (and once
 
 DEFAULT_PAD = 1.2          # expand the zone bbox by this * its size per side for
                            # the model crop (so a re-parked vehicle stays in view)
+
+# --- Event-clip preservation ------------------------------------------------
+# Each detected leave/return is kept as a permanent clip (test data for tuning
+# the detector) spanning CLIP_BUFFER_S before and after the event, cut from the
+# raw recordings into a sibling dir the 7-day pruner never touches.
+REC_BASE = Path.home() / "camera-recordings"
+CLIP_BUFFER_S = 120.0       # keep this many seconds before and after the event
+CLIP_SWEEP_INTERVAL = 300.0 # re-scan for events whose clip can now be cut
 
 # Watched by default when no vehicles.json exists: the truck zone of the window
 # camera, with a scene hint that helps the model ignore this view's distractors.
@@ -365,6 +377,123 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         log(f"[vehicle:{camera}/{zone}] push notification failed: {e}")
 
 
+def _segment_start(path: Path, camera: str) -> datetime.datetime | None:
+    """Parse a recording segment's start time from its name (strftime-encoded by
+    the adapter: e.g. window-20261212-091244.mp4 -> that wall-clock time)."""
+    m = re.match(rf"{re.escape(camera)}-(\d{{8}}-\d{{6}})\.mp4$", path.name)
+    if not m:
+        return None
+    try:
+        return datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S")
+    except ValueError:
+        return None
+
+
+def _ffprobe_duration(path: Path) -> float | None:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nk=1:nw=1", str(path)],
+            capture_output=True, text=True, timeout=30)
+        return float(out.stdout.strip())
+    except (subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _cut_event_clip(camera: str, start: datetime.datetime, end: datetime.datetime,
+                    out_path: Path, log) -> str | None:
+    """Cut wall-clock [start, end] from the camera's recording segments into
+    out_path (re-encoded H.264). Returns None on success or an error string.
+
+    Robust to recording gaps: each overlapping segment is cut by its own accurate
+    offset and the pieces are concatenated, so a gap simply drops out rather than
+    skewing the timing of everything after it."""
+    rec_dir = REC_BASE / camera
+    segs = []
+    for p in sorted(rec_dir.glob(f"{camera}-*.mp4")):
+        s = _segment_start(p, camera)
+        if s is None:
+            continue
+        d = _ffprobe_duration(p)
+        if d is None:
+            continue
+        segs.append((s, s + datetime.timedelta(seconds=d), p))
+    overlapping = [(s, e, p) for (s, e, p) in segs if e > start and s < end]
+    if not overlapping:
+        return (f"no recording segments cover {start:%Y-%m-%d %H:%M:%S}–{end:%H:%M:%S} "
+                f"in {rec_dir} (already pruned, or not recorded)")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        pieces = []
+        for i, (s, e, p) in enumerate(overlapping):
+            ss = max(0.0, (start - s).total_seconds())
+            to = min((e - s).total_seconds(), (end - s).total_seconds())
+            if to - ss <= 0:
+                continue
+            piece = Path(td) / f"p{i}.mp4"
+            r = subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                 "-i", str(p), "-ss", f"{ss:.3f}", "-t", f"{to - ss:.3f}",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-pix_fmt", "yuv420p", "-an", str(piece)],
+                capture_output=True, text=True)
+            if r.returncode != 0 or not piece.exists():
+                return f"ffmpeg cut failed on {p.name}: {r.stderr.strip()[:200]}"
+            pieces.append(piece)
+        if not pieces:
+            return "overlapping segments yielded no usable footage"
+        if len(pieces) == 1:
+            shutil.move(str(pieces[0]), str(out_path))
+            return None
+        listf = Path(td) / "list.txt"
+        listf.write_text("".join(f"file '{p}'\n" for p in pieces))
+        r = subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+             "-f", "concat", "-safe", "0", "-i", str(listf),
+             "-c", "copy", "-movflags", "+faststart", str(out_path)],
+            capture_output=True, text=True)
+        if r.returncode != 0 or not out_path.exists():
+            return f"ffmpeg concat failed: {r.stderr.strip()[:200]}"
+    return None
+
+
+def save_pending_event_clips(conn, log=print) -> int:
+    """Cut and store the permanent ±CLIP_BUFFER_S clip for every vehicle event
+    that lacks one and whose trailing buffer has fully elapsed. Returns the count
+    saved. Errors are logged (never swallowed) and leave clip_path NULL so the
+    event is retried on the next sweep."""
+    rows = conn.execute(
+        "SELECT id, ts, camera, zone, event FROM vehicle_events "
+        "WHERE clip_path IS NULL ORDER BY ts"
+    ).fetchall()
+    saved = 0
+    now = datetime.datetime.now()
+    for r in rows:
+        try:
+            ev_dt = datetime.datetime.strptime(r["ts"], "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            log(f"[vehicles] event {r['id']} has unparseable ts {r['ts']!r}; no clip")
+            continue
+        end = ev_dt + datetime.timedelta(seconds=CLIP_BUFFER_S)
+        if (now - end).total_seconds() < 15:
+            continue  # trailing buffer not fully recorded/flushed yet
+        start = ev_dt - datetime.timedelta(seconds=CLIP_BUFFER_S)
+        out_path = REC_BASE / f"{r['camera']}-events" / (
+            f"{r['camera']}-{r['zone']}-{r['event']}-{ev_dt:%Y%m%d-%H%M%S}.mp4")
+        err = _cut_event_clip(r["camera"], start, end, out_path, log)
+        if err:
+            log(f"[vehicles] clip for event {r['id']} "
+                f"({r['camera']}/{r['zone']} {r['event']} @ {r['ts']}): {err}")
+            continue
+        conn.execute("UPDATE vehicle_events SET clip_path=? WHERE id=?",
+                     (str(out_path), r["id"]))
+        conn.commit()
+        saved += 1
+        log(f"[vehicles] saved event clip {out_path} "
+            f"(±{CLIP_BUFFER_S:.0f}s around {r['ts']})")
+    return saved
+
+
 def watch(db_path: str, once: bool = False, log=print) -> None:
     """Watch each configured vehicle zone and log leave/return events.
 
@@ -410,34 +539,33 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
             _check(conn, z["wv"], z["cam"], z["pts"], jpg, z, "once", log)
         return
 
+    try:                                  # catch up any events still missing a clip
+        save_pending_event_clips(conn, log)
+    except Exception as e:
+        log(f"[vehicles] initial clip sweep failed: {e}")
+    last_sweep = time.time()
+
     while True:
         t0 = time.time()
         for z in zones:
             _tick(conn, z, log)
+        if t0 - last_sweep >= CLIP_SWEEP_INTERVAL:
+            last_sweep = t0
+            try:
+                save_pending_event_clips(conn, log)
+            except Exception as e:        # clip saving must never stop the watcher
+                log(f"[vehicles] clip sweep failed: {e}")
         time.sleep(max(0.0, TRIGGER_INTERVAL - (time.time() - t0)))
 
 
-def _tick(conn, z: dict, log) -> None:
-    """One cheap change check for one zone; fire the model only when warranted."""
-    cam, wv, pts = z["cam"], z["wv"], z["pts"]
-    name = f"{cam['name']}/{wv['zone']}"
-    gray, jpg, err = _fetch_gray(cam)
-    if err:
-        log(f"[vehicle:{name}] snapshot failed: {err}")
-        return
+def _gate_decide(z: dict, sig, motion: float, scene: float, now: float,
+                 name: str, log) -> str | None:
+    """Stage-1 change gate: update the zone's gate state from this frame's
+    metrics and return a reason to run stage 2 (the model), else None.
 
-    h, w = gray.shape[:2]
-    if z["mask"] is None:
-        z["mask"] = _zone_mask(pts, w, h)
-    sig = _signature(gray, z["mask"])
-    if z["base"] is None:                 # first frame: seed baseline
-        z["base"] = sig
-        z["prev"] = sig
-    motion = _masked_diff(sig, z["prev"], z["mask"])
-    scene = _masked_diff(sig, z["base"], z["mask"])
-    z["prev"] = sig
-    now = time.time()
-
+    Pure w.r.t. I/O (no fetch, no DB) so the live watcher (_tick) and the offline
+    evaluator (tools/eval_vehicle_detector.py) drive the *same* decision logic.
+    Mutates z's gate fields (active, quiet_since, base)."""
     reason = None
     if motion > MOTION_TRIGGER:
         if not z["active"]:
@@ -463,7 +591,31 @@ def _tick(conn, z: dict, log) -> None:
 
     if reason is None and now - z["last_model"] >= FALLBACK_SECONDS:
         reason = "periodic re-sync" if z["present"] is not None else "startup baseline"
+    return reason
 
+
+def _tick(conn, z: dict, log) -> None:
+    """One cheap change check for one zone; fire the model only when warranted."""
+    cam, wv, pts = z["cam"], z["wv"], z["pts"]
+    name = f"{cam['name']}/{wv['zone']}"
+    gray, jpg, err = _fetch_gray(cam)
+    if err:
+        log(f"[vehicle:{name}] snapshot failed: {err}")
+        return
+
+    h, w = gray.shape[:2]
+    if z["mask"] is None:
+        z["mask"] = _zone_mask(pts, w, h)
+    sig = _signature(gray, z["mask"])
+    if z["base"] is None:                 # first frame: seed baseline
+        z["base"] = sig
+        z["prev"] = sig
+    motion = _masked_diff(sig, z["prev"], z["mask"])
+    scene = _masked_diff(sig, z["base"], z["mask"])
+    z["prev"] = sig
+    now = time.time()
+
+    reason = _gate_decide(z, sig, motion, scene, now, name, log)
     if reason:
         z["last_model"] = now
         _check(conn, wv, cam, pts, jpg, z, reason, log)

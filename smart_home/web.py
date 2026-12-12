@@ -6771,6 +6771,88 @@ def api_camera_model_runs(name):
     return jsonify([dict(r) for r in rows])
 
 
+@app.get("/api/camera/events/<name>")
+def api_camera_events(name):
+    """Detected vehicle leave/return events for this camera — the curatable test
+    set. Each carries its detected time, any user-corrected true time, and
+    whether its ±2min clip has been saved."""
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, corrected_ts, zone, event, vehicle_type, notes, "
+            "(clip_path IS NOT NULL) AS has_clip FROM vehicle_events "
+            "WHERE camera=? ORDER BY ts DESC LIMIT 100",
+            (name,),
+        ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+_EVENT_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+_RECORDINGS_BASE = os.path.join(os.path.expanduser("~"), "camera-recordings")
+
+
+@app.post("/api/camera/events/<int:event_id>/correct")
+def api_camera_event_correct(event_id):
+    """Manually edit the true event time. Empty ts clears the correction."""
+    import datetime as _dt
+    body = request.get_json(silent=True) or {}
+    ts = (body.get("ts") or "").strip()
+    if ts:
+        if not _EVENT_TS_RE.match(ts):
+            return jsonify({"error": "ts must be 'YYYY-MM-DD HH:MM:SS' (local time)"}), 400
+        try:
+            _dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return jsonify({"error": "ts is not a valid date/time"}), 400
+    with _conn() as conn:
+        cur = conn.execute("UPDATE vehicle_events SET corrected_ts=? WHERE id=?",
+                           (ts or None, event_id))
+        conn.commit()
+    if cur.rowcount == 0:
+        return jsonify({"error": "no such event"}), 404
+    return jsonify({"ok": True, "corrected_ts": ts or None})
+
+
+@app.delete("/api/camera/events/<int:event_id>")
+def api_camera_event_delete(event_id):
+    """Delete a false detection: the event row and its saved clip."""
+    import os as _os
+    with _conn() as conn:
+        row = conn.execute("SELECT clip_path FROM vehicle_events WHERE id=?",
+                           (event_id,)).fetchone()
+        if row is None:
+            return jsonify({"error": "no such event"}), 404
+        conn.execute("DELETE FROM vehicle_events WHERE id=?", (event_id,))
+        conn.commit()
+    clip = row["clip_path"]
+    clip_removed = False
+    if clip and _os.path.abspath(clip).startswith(_RECORDINGS_BASE + _os.sep) \
+            and _os.path.isfile(clip):
+        try:
+            _os.remove(clip)
+            clip_removed = True
+        except OSError as e:
+            return jsonify({"ok": True, "clip_removed": False,
+                            "warning": f"event deleted but clip remove failed: {e}"})
+    return jsonify({"ok": True, "clip_removed": clip_removed})
+
+
+@app.get("/api/camera/events/<int:event_id>/clip")
+def api_camera_event_clip(event_id):
+    """Serve an event's saved ±2min clip (range requests supported)."""
+    import os as _os
+    from flask import send_file
+    with _conn() as conn:
+        row = conn.execute("SELECT clip_path FROM vehicle_events WHERE id=?",
+                           (event_id,)).fetchone()
+    if row is None or not row["clip_path"]:
+        return ("No clip saved for this event yet.", 404)
+    clip = row["clip_path"]
+    if not _os.path.abspath(clip).startswith(_RECORDINGS_BASE + _os.sep) \
+            or not _os.path.isfile(clip):
+        return ("Clip file is missing.", 404)
+    return send_file(clip, mimetype="video/mp4", conditional=True)
+
+
 @app.get("/api/camera/footage-gaps/<name>")
 def api_camera_footage_gaps(name):
     """Detected gaps in this camera's recorded footage, from the RTSP adapter."""
@@ -6914,6 +6996,12 @@ _CAMERA_VIEW_PAGE = """\
     <div class="panel">
       <div class="section-title">Vehicle Model Runs</div>
       <div id="modelruns-wrap"><p class="empty">Loading&hellip;</p></div>
+    </div>
+    <div class="panel" id="events-panel" style="display:none">
+      <div class="section-title">Vehicle Events
+        <span style="text-transform:none;letter-spacing:0;font-weight:400;color:#9fb0c3">&mdash; departures &amp; arrivals, kept as test footage (&plusmn;2&nbsp;min clips)</span>
+      </div>
+      <div id="vehicle-events-wrap"><p class="empty">Loading&hellip;</p></div>
     </div>
     <div class="panel" id="gaps-panel" style="display:none">
       <div class="section-title">Footage Gaps</div>
@@ -7133,6 +7221,124 @@ async function loadFootageGaps() {
   wrap.appendChild(table);
 }
 
+async function loadVehicleEvents() {
+  if (!activeCam) return;
+  let data;
+  try { data = await fetchJSON(`/api/camera/events/${encodeURIComponent(activeCam)}`); }
+  catch (e) { return; }
+  const panel = document.getElementById("events-panel");
+  const wrap = document.getElementById("vehicle-events-wrap");
+  panel.style.display = "";
+  if (!data || !data.length) {
+    wrap.innerHTML = '<p class="empty">No vehicle events detected yet. Departures and arrivals will appear here, each with a saved ±2min clip.</p>';
+    return;
+  }
+  const colors = { left: "#c0392b", returned: "#1f9d55" };
+  const mkbtn = (label, extra) => {
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.style.cssText = "padding:.22rem .6rem;font-size:.78rem;" + (extra || "");
+    b.textContent = label;
+    return b;
+  };
+  const tbody = document.createElement("tbody");
+  data.forEach(ev => {
+    const tr = document.createElement("tr");
+    const tdDet = document.createElement("td");
+    tdDet.appendChild(document.createTextNode(fmtDt(ev.ts.replace(' ', 'T'))));
+    if (ev.corrected_ts) {
+      const c = document.createElement("div");
+      c.style.cssText = "font-size:.72rem;color:#1f9d55;font-weight:600";
+      c.textContent = "✓ corrected: " + fmtDt(ev.corrected_ts.replace(' ', 'T'));
+      tdDet.appendChild(c);
+    }
+    tr.appendChild(tdDet);
+    const tdEv = document.createElement("td");
+    tdEv.style.cssText = "color:" + (colors[ev.event] || "#4a6080") + ";font-weight:600";
+    tdEv.textContent = ev.event;
+    tr.appendChild(tdEv);
+    const tdType = document.createElement("td");
+    tdType.style.cssText = "color:#7a90a8;font-size:.8rem";
+    tdType.textContent = ev.vehicle_type || "";
+    tr.appendChild(tdType);
+    const tdClip = document.createElement("td");
+    if (ev.has_clip) {
+      const b = mkbtn("▶ view");
+      b.onclick = () => toggleEventClip(ev.id, tr);
+      tdClip.appendChild(b);
+    } else {
+      tdClip.innerHTML = '<span style="color:#b0bcc9;font-size:.76rem">pending</span>';
+    }
+    tr.appendChild(tdClip);
+    const tdCorr = document.createElement("td");
+    const be = mkbtn("Edit time");
+    be.onclick = () => editEventTime(ev);
+    tdCorr.appendChild(be);
+    tr.appendChild(tdCorr);
+    const tdDel = document.createElement("td");
+    const bd = mkbtn("Delete", "color:#c0392b;border-color:#e3b0ab");
+    bd.title = "Delete this false detection and its clip";
+    bd.onclick = () => deleteEvent(ev);
+    tdDel.appendChild(bd);
+    tr.appendChild(tdDel);
+    tbody.appendChild(tr);
+  });
+  wrap.innerHTML = "";
+  const table = document.createElement("table");
+  table.innerHTML = "<thead><tr><th>Detected</th><th>Event</th><th>Type</th><th>Clip</th><th>True time</th><th></th></tr></thead>";
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+function toggleEventClip(id, tr) {
+  const existing = document.querySelector('tr[data-cliprow="' + id + '"]');
+  document.querySelectorAll('tr[data-cliprow]').forEach(r => r.remove());
+  if (existing) return;  // it was open; now closed
+  const vr = document.createElement("tr");
+  vr.dataset.cliprow = String(id);
+  const td = document.createElement("td");
+  td.colSpan = 6;
+  const v = document.createElement("video");
+  v.controls = true;
+  v.style.cssText = "max-width:100%;max-height:60vh;border-radius:6px;margin:.3rem 0";
+  v.src = `/api/camera/events/${id}/clip`;
+  v.onerror = () => { td.innerHTML = '<span class="empty">Could not load this clip.</span>'; };
+  td.appendChild(v);
+  vr.appendChild(td);
+  tr.after(vr);
+  v.play().catch(() => {});
+}
+
+async function editEventTime(ev) {
+  const cur = ev.corrected_ts || ev.ts;
+  const val = prompt(
+    "Correct the true " + ev.event + " time (YYYY-MM-DD HH:MM:SS, local). " +
+    "Leave blank to clear the correction:", cur);
+  if (val === null) return;
+  try {
+    const r = await fetch(`/api/camera/events/${ev.id}/correct`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ts: val.trim() }) });
+    if (!r.ok) {
+      const e = await r.json().catch(() => ({}));
+      showNetworkError(e.error || ("HTTP " + r.status)); return;
+    }
+    clearNetworkError();
+    loadVehicleEvents();
+  } catch (e) { showNetworkError(e.message); }
+}
+
+async function deleteEvent(ev) {
+  if (!confirm(`Delete this "${ev.event}" detection at ${ev.ts}?\nThis removes the event and its saved clip permanently.`)) return;
+  try {
+    const r = await fetch(`/api/camera/events/${ev.id}`, { method: "DELETE" });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok) { showNetworkError(res.error || ("HTTP " + r.status)); return; }
+    if (res.warning) showNetworkError(res.warning); else clearNetworkError();
+    loadVehicleEvents();
+  } catch (e) { showNetworkError(e.message); }
+}
+
 function closeModal(evt) {
   if (evt && evt.target !== document.getElementById("modal-overlay") &&
       evt.target !== document.getElementById("modal-close")) return;
@@ -7238,9 +7444,11 @@ function switchCam(name) {
   document.getElementById("settings-link").href = cam && cam.url ? cam.url + "/" : "#";
   startLive();
   loadModelRuns();
+  loadVehicleEvents();
   loadVitals();
   loadFootageGaps();
   setInterval(loadModelRuns, 30000);
+  setInterval(loadVehicleEvents, 30000);
   setInterval(loadVitals, 60000);
   setInterval(loadFootageGaps, 60000);
 }

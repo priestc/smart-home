@@ -98,10 +98,20 @@ def open_db(path: str) -> sqlite3.Connection:
             event        TEXT NOT NULL,
             vehicle_type TEXT,
             notes        TEXT,
-            screenshot   BLOB
+            screenshot   BLOB,
+            clip_path    TEXT,
+            corrected_ts TEXT
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS vehicle_events_cz_ts ON vehicle_events (camera, zone, ts DESC)")
+    # Migrate older DBs: clip_path = permanent ±buffer event clip kept past the
+    # 7-day prune for test data; corrected_ts = user-edited true event time.
+    for _col in ("clip_path TEXT", "corrected_ts TEXT"):
+        try:
+            conn.execute(f"ALTER TABLE vehicle_events ADD COLUMN {_col}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # column already exists
     # Last known presence per zone, so a watcher restart doesn't log a spurious
     # transition. present: 1 present, 0 absent, NULL not yet established.
     conn.execute("""
