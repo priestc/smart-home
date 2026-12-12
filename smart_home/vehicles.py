@@ -93,8 +93,22 @@ DEFAULT_PAD = 1.2          # expand the zone bbox by this * its size per side fo
 # the detector) spanning CLIP_BUFFER_S before and after the event, cut from the
 # raw recordings into a sibling dir the 7-day pruner never touches.
 REC_BASE = Path.home() / "camera-recordings"
-CLIP_BUFFER_S = 120.0       # keep this many seconds before and after the event
 CLIP_SWEEP_INTERVAL = 300.0 # re-scan for events whose clip can now be cut
+# Per-event-type clip window = (seconds before the event, seconds after). Interim
+# fixed ~30s windows until the detector can mark the exact frame-entry/exit:
+#   left (departure): start 3s before the truck pulls out, run forward ~30s;
+#   returned (arrival): end 3s after it parks, reaching ~27s back to catch the
+#     approach (ideally the moment it first enters frame).
+# Anything else falls back to a symmetric buffer.
+CLIP_BUFFER_S = 120.0
+CLIP_WINDOWS = {
+    "left":     (3.0, 27.0),
+    "returned": (27.0, 3.0),
+}
+
+
+def _clip_window(event: str) -> tuple[float, float]:
+    return CLIP_WINDOWS.get(event, (CLIP_BUFFER_S, CLIP_BUFFER_S))
 
 # Watched by default when no vehicles.json exists: the truck zone of the window
 # camera, with a scene hint that helps the model ignore this view's distractors.
@@ -474,10 +488,11 @@ def save_pending_event_clips(conn, log=print) -> int:
         except (ValueError, TypeError):
             log(f"[vehicles] event {r['id']} has unparseable ts {r['ts']!r}; no clip")
             continue
-        end = ev_dt + datetime.timedelta(seconds=CLIP_BUFFER_S)
+        pre, post = _clip_window(r["event"])
+        end = ev_dt + datetime.timedelta(seconds=post)
         if (now - end).total_seconds() < 15:
             continue  # trailing buffer not fully recorded/flushed yet
-        start = ev_dt - datetime.timedelta(seconds=CLIP_BUFFER_S)
+        start = ev_dt - datetime.timedelta(seconds=pre)
         out_path = REC_BASE / f"{r['camera']}-events" / (
             f"{r['camera']}-{r['zone']}-{r['event']}-{ev_dt:%Y%m%d-%H%M%S}.mp4")
         err = _cut_event_clip(r["camera"], start, end, out_path, log)
@@ -490,7 +505,7 @@ def save_pending_event_clips(conn, log=print) -> int:
         conn.commit()
         saved += 1
         log(f"[vehicles] saved event clip {out_path} "
-            f"(±{CLIP_BUFFER_S:.0f}s around {r['ts']})")
+            f"(-{pre:.0f}s/+{post:.0f}s around {r['ts']})")
     return saved
 
 
