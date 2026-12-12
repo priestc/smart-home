@@ -50,6 +50,23 @@ from smart_home.db import open_db
 _CONFIG_DIR = Path.home() / ".config" / "smart-home"
 _VEHICLES_FILE = _CONFIG_DIR / "vehicles.json"
 
+# Hand-confirmed moments a vehicle actually left/returned, shipped with the
+# package. Ground truth for scoring iterations of this detector -- see the file's
+# _comment for the evaluation rule. Detection may be offline (backtracking
+# through recordings) and lag the true moment by up to tolerance_s.
+_TRUTH_FILE = Path(__file__).with_name("vehicle_detection_truth.json")
+
+
+def load_ground_truth():
+    """The ground-truth label set for evaluating detection, or {} if missing."""
+    try:
+        with open(_TRUTH_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        # Surface it rather than silently returning nothing useful.
+        print(f"[vehicles] could not read ground-truth {_TRUTH_FILE}: {e}")
+        return {}
+
 # --- Change-gate tuning (calibrated against the window/truck zone 2026-12-12:
 # static frame-to-frame motion maxed at 0.037; a truck<->empty scene jump was
 # ~0.24). All are mean-abs differences of the mean-centered zone, scaled 0..1.

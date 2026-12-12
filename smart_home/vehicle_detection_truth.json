@@ -1,0 +1,38 @@
+{
+  "_comment": [
+    "Ground-truth labels for the vehicle presence-detection algorithm (smart_home/vehicles.py).",
+    "Hand-confirmed moments a vehicle actually left or returned to a camera zone, used to",
+    "score iterations of the detector. These are the target the detector should hit.",
+    "",
+    "Evaluation rule: for each label with a non-null truth_local, the detector is CORRECT when",
+    "the time it determines the event falls within [truth_local, truth_local + tolerance_s].",
+    "Detecting earlier than truth_local is a PREMATURE / false trigger (e.g. the first prototype",
+    "fired at 09:11:41 while the truck was still parked). Detection need NOT be real time: the",
+    "algorithm may backtrack through already-recorded footage and reach its determination after",
+    "the fact, as long as it lands inside the tolerance window.",
+    "",
+    "Times are local wall-clock (America/Denver, matching the burned-in recording timestamps and",
+    "how the service-delegator / readings DB store time), format 'YYYY-MM-DD HH:MM:SS'.",
+    "truth_local = null means the true moment is not recoverable (note says why) and the label is",
+    "kept for context only, not scored."
+  ],
+  "tolerance_s": 60,
+  "labels": [
+    {
+      "camera": "window",
+      "zone": "truck",
+      "event": "left",
+      "truth_local": "2026-12-12 09:12:21",
+      "source": "user-confirmed",
+      "notes": "Exact moment the truck pulls out of the parking spot. The detector should aim for this; anything before it (e.g. someone standing at the truck) is a premature trigger."
+    },
+    {
+      "camera": "window",
+      "zone": "truck",
+      "event": "returned",
+      "truth_local": null,
+      "source": "unrecoverable",
+      "notes": "Arrival time unknown: a ~35s footage gap (~10:27:35-10:28:10 on 2026-12-12) covered the pull-in. Truck was already parked by 10:28:15. Not scored until footage without the gap is captured."
+    }
+  ]
+}
