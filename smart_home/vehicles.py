@@ -165,6 +165,27 @@ def load_config() -> list[dict]:
     return [dict(w) for w in DEFAULT_WATCH]
 
 
+_DELIVERY_LOCATIONS_FILE = _CONFIG_DIR / "delivery_locations.json"
+
+
+def load_delivery_locations() -> list[dict]:
+    """In-frame spots where delivery trucks park, each mapped to the real address
+    they're delivering to -- so a future detector can attribute a dwelling delivery
+    truck to the right house ("a FedEx parked at this spot => delivering to 4875 …").
+
+    Each entry: {address, relation, camera, bbox:[x0,y0,x1,y1] normalized, center,
+    observed_carriers, notes}. Kept in LOCAL config only (never the repo): the repo
+    is public and these are neighbors' addresses. Returns [] if the file is absent.
+    """
+    try:
+        with open(_DELIVERY_LOCATIONS_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    locs = data.get("locations") if isinstance(data, dict) else data
+    return locs if isinstance(locs, list) else []
+
+
 def _zone_points(cam: dict, zone_name: str) -> list | None:
     for z in cam.get("zones", []):
         if z.get("name") == zone_name:

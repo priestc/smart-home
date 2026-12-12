@@ -25,7 +25,10 @@
       "most_visible_local": "2026-12-12 15:18:16",
       "stopped_local": "2026-12-12 15:18:28",
       "left_local": "2026-12-12 15:19:08",
-      "stop_location": "a neighbor's house up the road (left-center of frame), NOT this property",
+      "stop_location": "parked/delivered at a specific neighbor across the street (NOT this property)",
+      "dwell_bbox": [0.3160, 0.3657, 0.3876, 0.4352],
+      "dwell_center": [0.3518, 0.4005],
+      "delivered_to_address": "recorded locally in ~/.config/smart-home/delivery_locations.json (kept out of this public repo)",
       "source": "user-reported in real time + confirmed in footage",
       "clip": {
         "host": "tank2",
