@@ -195,6 +195,53 @@ def _zone_points(cam: dict, zone_name: str) -> list | None:
     return None
 
 
+def pii_points(cam: dict) -> list | None:
+    """Points of the camera's privacy zone -- the area holding personally
+    identifiable detail (neighbours' houses, plates, faces) that must be blurred
+    before any frame goes public. Matches a zone named 'personally identifiable'
+    (trailing punctuation ignored), 'pii', or 'private'. None if there is none."""
+    for z in cam.get("zones", []):
+        name = (z.get("name") or "").strip().lower().rstrip(".")
+        if name in ("personally identifiable", "pii", "private"):
+            pts = z.get("points")
+            if pts and len(pts) >= 3:
+                return pts
+    return None
+
+
+def scrub_pii_image(img, cam: dict, kernel: int = 0):
+    """Return a copy of a BGR frame with the camera's privacy zone heavily blurred.
+    Call this on ANY frame that may become public-facing (an export, a shared clip
+    frame, a published image). No-op (returns the input) if the camera has no
+    privacy zone. Internal review imagery is left untouched -- blur only at the
+    public boundary, since the privacy zone is also where delivery trucks appear."""
+    import cv2
+    pts = pii_points(cam)
+    if not pts:
+        return img
+    h, w = img.shape[:2]
+    k = kernel or ((max(w, h) // 18) | 1)        # ~5% of the frame, forced odd
+    blurred = cv2.GaussianBlur(img, (k, k), 0)
+    mask = _zone_mask(pts, w, h)
+    out = img.copy()
+    out[mask > 0] = blurred[mask > 0]
+    return out
+
+
+def scrub_pii_file(in_path: str, out_path: str, cam: dict) -> bool:
+    """Blur the privacy zone of an image file into out_path. Returns True if a zone
+    was blurred, False if the camera has no privacy zone (file copied unchanged)."""
+    import cv2
+    img = cv2.imread(in_path)
+    if img is None:
+        raise ValueError(f"could not read image {in_path}")
+    if pii_points(cam) is None:
+        cv2.imwrite(out_path, img)
+        return False
+    cv2.imwrite(out_path, scrub_pii_image(img, cam))
+    return True
+
+
 def _region_bbox(points: list, w: int, h: int, pad: float) -> tuple[int, int, int, int]:
     """Pixel bbox of the zone polygon, expanded by `pad` * its size on each
     side (clamped to the frame): a generous region so a vehicle that re-parks a
