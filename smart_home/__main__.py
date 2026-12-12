@@ -300,7 +300,7 @@ def install_services():
     Run with sudo:  sudo env PATH="$PATH" smart-home install-services
     """
     pkg_dir = Path(__file__).parent
-    services = ["smart-home.service", "smart-home-api.service", "smart-home-vehicles.service"]
+    services = ["smart-home.service", "smart-home-api.service"]
     dest_dir = Path("/etc/systemd/system")
     for name in services:
         src = pkg_dir / name
@@ -311,7 +311,31 @@ def install_services():
     click.echo("\nDone. To enable and start:")
     click.echo("  sudo systemctl enable --now smart-home.service")
     click.echo("  sudo systemctl enable --now smart-home-api.service")
-    click.echo("  sudo systemctl enable --now smart-home-vehicles.service")
+    click.echo("\nThe vehicle watcher runs as a systemd *user* service (like")
+    click.echo("rtsp-window), so it needs no root. Install it with:")
+    click.echo("  smart-home install-vehicles-service")
+
+
+@main.command("install-vehicles-service")
+def install_vehicles_service():
+    """Install and start the vehicle watcher as a systemd *user* service.
+
+    No root needed (like rtsp-window). Copies the unit to
+    ~/.config/systemd/user/, reloads, and enables it. For it to keep running
+    while logged out: sudo loginctl enable-linger $USER
+    """
+    src = Path(__file__).parent / "smart-home-vehicles.service"
+    dest_dir = Path.home() / ".config" / "systemd" / "user"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst = dest_dir / "smart-home-vehicles.service"
+    shutil.copy(src, dst)
+    click.echo(f"Installed {dst}")
+    os.system("systemctl --user daemon-reload")
+    if os.system("systemctl --user enable --now smart-home-vehicles.service") == 0:
+        click.echo("Enabled and started smart-home-vehicles.service (user).")
+        click.echo("Logs: journalctl --user -u smart-home-vehicles -f")
+    else:
+        click.echo("Could not enable it; check: systemctl --user status smart-home-vehicles")
 
 
 @main.command("list-devices")
