@@ -1,0 +1,47 @@
+{
+  "_comment": [
+    "SEED DATA for a future 'mail delivery detection' feature that does NOT exist yet.",
+    "Captured now so there is real, labelled footage to build and test against later.",
+    "The USPS truck passes the window camera's street; unlike the parked-pickup 'truck'",
+    "zone (see vehicle_detection_truth.json), this is a vehicle moving along / stopping on",
+    "the street, so the eventual detector will likely watch a street region, not the truck",
+    "zone. When that detector is built, convert these into scored labels like the vehicle",
+    "ground-truth file (evaluation rule: detection within [truth, truth + tolerance]).",
+    "",
+    "The raw footage is kept permanently on tank2 (a sibling of the pruned recordings dir,",
+    "so the 7-day prune never removes it). Times are local wall-clock, matching the burned-in",
+    "recording timestamps, format 'YYYY-MM-DD HH:MM:SS'. truth_local = the user's stated time;",
+    "observed_local = the moment the truck is clearly visible in the saved clip."
+  ],
+  "status": "seed data; mail-delivery detector not yet built",
+  "clips": [
+    {
+      "host": "tank2",
+      "path": "~/camera-recordings/mail-events/mail-delivery-20261212-1343.mp4",
+      "camera": "window",
+      "span_local": ["2026-12-12 13:41:30", "2026-12-12 13:48:30"],
+      "resolution": "2304x1296",
+      "note": "One 7-min clip covering both delivery passes plus the ~3-min gap between them."
+    }
+  ],
+  "events": [
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "other_side",
+      "truth_local": "2026-12-12 13:43:00",
+      "observed_local": "2026-12-12 13:42:56",
+      "source": "user-reported + confirmed in footage",
+      "notes": "USPS-style white box truck drove up to deliver mail on the OTHER side of the street — parked up by the adobe houses (center-left, top of the central dirt road). Gone from that spot by ~13:43:41."
+    },
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "my_side",
+      "truth_local": "2026-12-12 13:46:00",
+      "observed_local": "2026-12-12 13:46:26",
+      "source": "user-reported + confirmed in footage",
+      "notes": "~3 min later the same truck came back DOWN the street to deliver the user's mail — box truck visible mid-frame on the central road. This is the 'my delivery' event the detector should ultimately flag."
+    }
+  ]
+}
