@@ -31,6 +31,8 @@ Config via env:
   RTSP_IO_TIMEOUT_S   ffmpeg socket I/O timeout, default 15
   RTSP_STALE_KILL_S   kill+respawn ffmpeg if no fresh frame for this long, default 8
   RTSP_STALE_SERVE_S  /snapshot returns 503 if newest frame is older, default 20
+  RTSP_TERM_GRACE_S   wait for TEARDOWN before SIGKILL, default 1
+  RTSP_TRANSPORT      tcp (default) or udp
   REC_DIR             if set, also record segmented MP4s into this dir
   REC_SEGMENT_S       segment length in seconds, default 300
 
@@ -73,7 +75,21 @@ STARTUP_GRACE_S = float(os.environ.get("RTSP_STARTUP_GRACE_S", "18"))
 # How long to wait after SIGTERM (for ffmpeg to send RTSP TEARDOWN, so the
 # camera frees the session) before SIGKILL. TEARDOWN is near-instant when the
 # control channel is alive; this only stretches out for a wedged one.
-TERM_GRACE_S = float(os.environ.get("RTSP_TERM_GRACE_S", "5"))
+#
+# Measured 12/12-12/13: TEARDOWN timed out on 35 of 35 kills (the control
+# channel is already dead by the time frames stop), so a long grace only added
+# ~5s to every footage gap, and reconnecting right after the SIGKILL caused no
+# trouble. Kept short.
+TERM_GRACE_S = float(os.environ.get("RTSP_TERM_GRACE_S", "1"))
+# The camera's RTSP server sometimes answers ffmpeg's keepalive with CSeq 0
+# ("CSeq N expected, 0 received"). After that the session never recovers: frames
+# stop ~immediately. That was 22 of 35 stalls over 12/12-12/13. Rather than
+# wait out STALE_KILL_S, ffmpeg is killed the moment this line appears, and
+# without a TEARDOWN (the control channel it would travel on is the broken part).
+FATAL_STDERR = ("expected, 0 received",)
+# tcp (default) or udp. With udp the media no longer shares the TCP control
+# channel, which may sidestep the CSeq desync above; try it if stalls persist.
+RTSP_TRANSPORT = os.environ.get("RTSP_TRANSPORT", "tcp")
 REC_DIR = os.environ.get("REC_DIR", "").strip()
 REC_SEGMENT_S = os.environ.get("REC_SEGMENT_S", "300")
 # A footage gap is logged when frames stop arriving for longer than this. At
@@ -97,13 +113,27 @@ _last_stderr = ""
 _ffmpeg_alive = False
 _proc = None  # current ffmpeg Popen, for the stall watchdog to kill
 _ff_start_ts = 0.0  # when the current ffmpeg started (for the startup grace)
+# Why the last ffmpeg was killed, for the gap log's "cause". _last_stderr can't
+# serve: by the time frames resume it holds the new ffmpeg's startup chatter.
+_stall_reason = ""
+
+
+def _kill_now(proc, reason):
+    """SIGKILL ffmpeg straight away (no TEARDOWN) and note why."""
+    global _stall_reason
+    _stall_reason = reason
+    print(f"[rtsp-adapter] {reason}; killing ffmpeg now", flush=True)
+    try:
+        proc.kill()
+    except Exception as e:
+        print(f"[rtsp-adapter] kill failed: {e}", flush=True)
 
 
 def run_ffmpeg():
     global _restarts, _last_stderr, _ffmpeg_alive, _proc, _ff_start_ts
     while True:
         cmd = [
-            "ffmpeg", "-nostdin", "-rtsp_transport", "tcp",
+            "ffmpeg", "-nostdin", "-rtsp_transport", RTSP_TRANSPORT,
             # socket I/O timeout: without this a half-open RTSP stream makes
             # ffmpeg block forever instead of exiting, so it never restarts.
             "-timeout", str(int(IO_TIMEOUT_S * 1_000_000)),
@@ -142,6 +172,8 @@ def run_ffmpeg():
                 if line:
                     _last_stderr = line
                     print(f"[ffmpeg] {line}", flush=True)
+                    if any(s in line for s in FATAL_STDERR) and proc.poll() is None:
+                        _kill_now(proc, f"RTSP session desynced ({line})")
             proc.wait()
         except Exception as e:
             _last_stderr = f"spawn failed: {e}"
@@ -171,6 +203,7 @@ def stall_watchdog():
       * SIGTERM first (so ffmpeg sends RTSP TEARDOWN and the camera frees the
         session) before SIGKILL, so a kill can't leak a session on the camera.
     """
+    global _stall_reason
     while True:
         time.sleep(1)  # poll often so a stall is caught within ~1s of the threshold
         proc = _proc
@@ -182,6 +215,8 @@ def stall_watchdog():
         if age is not None and age > STALE_KILL_S:
             print(f"[rtsp-adapter] watchdog: frame_age={age:.0f}s > {STALE_KILL_S}s; "
                   f"terminating wedged ffmpeg (graceful TEARDOWN)", flush=True)
+            _stall_reason = (f"no frames for {STALE_KILL_S:.0f}s; "
+                             f"ffmpeg last said: {_last_stderr or 'nothing'}")
             try:
                 proc.terminate()  # SIGTERM -> ffmpeg tears the RTSP session down
                 try:
@@ -267,6 +302,7 @@ def gap_watchdog():
     footage that was never captured -- we record [last good frame, first new
     frame] with whatever ffmpeg last said, so the cause is visible too.
     """
+    global _stall_reason
     last = None
     while last is None:  # wait for the very first frame before tracking
         time.sleep(1)
@@ -290,8 +326,11 @@ def gap_watchdog():
                 "gap_end": _iso(m),
                 "duration_s": round(delta, 1),
                 "restarts": _restarts,
-                "ffmpeg": _last_stderr or "",
+                # A gap with no kill behind it is the camera pausing on its own
+                # (Wi-Fi), not a restart.
+                "ffmpeg": _stall_reason or f"stream paused, no restart ({_last_stderr})",
             }
+            _stall_reason = ""
             _append_gap(rec)
             print(f"[rtsp-adapter] footage gap: {delta:.1f}s missing "
                   f"({rec['gap_start']} -> {rec['gap_end']}); "
