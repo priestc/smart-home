@@ -175,7 +175,8 @@ def open_db(path: str) -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS driveway_alerts_ts ON driveway_alerts (ts DESC)")
     # focus_x/focus_y: the vehicle's normalized position in the photo, which
     # the iOS app centers on screen.
-    for _col in ("focus_x REAL", "focus_y REAL"):
+    # night: 1 if it happened in the dark (the push uses a wider zoom then).
+    for _col in ("focus_x REAL", "focus_y REAL", "night INTEGER DEFAULT 0"):
         try:
             conn.execute(f"ALTER TABLE driveway_alerts ADD COLUMN {_col}")
             conn.commit()

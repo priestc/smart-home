@@ -63,6 +63,21 @@ OWN_BEFORE_S     = 90.0   # own-vehicle 'left' this long before an episode
                           # means the crossing was the user leaving
 OWN_HOLD_SECONDS = 90.0   # wait this long for the own truck to park
 
+# --- Night (calibrated on the 2026-12-13 GV80 night departure/arrival) --------
+NIGHT_SKY_MAX    = 110    # mean brightness of the 'sky' zone below this = night
+                          # (night ~70, day ~157)
+SAT_PIX          = 245    # a pixel this bright is blown out by headlights
+SAT_BUSY         = 0.30   # alert zone this washed out is NOT 'quiet', even if
+                          # nothing moves: headlights pointed at the camera hold
+                          # a still glare over the zone (56-77% saturated) for
+                          # ~10s while the car is still coming. Counting that as
+                          # quiet closed the 19:38 episode before the car passed.
+NIGHT_DY         = 0.015  # at night, inbound travel this strong alerts even when
+                          # the model can't see a vehicle (only lights). Passing
+                          # cars' sweeping lights read |dy| < 0.01; the GV80
+                          # arriving +0.018 over its full (glare-extended) episode.
+NIGHT_MODEL_FRAMES = 3    # clearest night frames shown to the model
+
 DEFAULT_CONFIG = {
     "camera": "window",
     "zone": "alert",
@@ -80,6 +95,16 @@ _PROMPT = (
     "any company name, logo or markings (e.g. USPS, FedEx, UPS, Amazon, a "
     "utility company). Ignore buildings and vehicles far in the background. "
     "Answer in JSON."
+)
+
+_NIGHT_PROMPT = (
+    "This is a NIGHT security-camera view of a home's gravel driveway and "
+    "parking area. A vehicle at night may show mostly as headlights, tail "
+    "lights, or a lit-up shape. Is there a motor vehicle in the driveway or "
+    "parking area -- counting one you can only make out by its lights? If so, "
+    "identify what you can (type, color, make and model -- 'unknown' if you "
+    "can't tell) and describe what you see. Ignore lights from distant houses "
+    "and the road in the background. Answer in JSON."
 )
 
 _SCHEMA = {
@@ -120,6 +145,23 @@ def _zone(cam: dict, name: str) -> list | None:
     return None
 
 
+def is_night(cam: dict, gray) -> bool:
+    """True if the frame is a night frame: its 'sky' zone (or, without one, the
+    top fifth of the frame) is dark. Pass a frame from *before* any headlights
+    arrive -- glare can briefly brighten the whole picture."""
+    import cv2
+    import numpy as np
+    h, w = gray.shape[:2]
+    pts = _zone(cam, "sky")
+    if pts:
+        m = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(m, [np.array([[int(x * w), int(y * h)] for x, y in pts], np.int32)], 255)
+        sky = float(gray[m > 0].mean())
+    else:
+        sky = float(gray[: h // 5].mean())
+    return sky < NIGHT_SKY_MAX
+
+
 def _bbox(points: list, padx: float, pady: float) -> tuple[float, float, float, float]:
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
@@ -138,6 +180,7 @@ class Episode:
         self.samples: list[dict] = []   # {t, motion, cy, jpg, scene, focus}
         self.base_sig = None             # alert zone just before the episode
         self.base_gray = None
+        self.night = False               # judged from the frame before it
         self.direction = "unknown"
         self.dy = 0.0
         self.peak_motion = 0.0
@@ -220,14 +263,16 @@ class AlertTracker:
             # difference from it says how much of the zone the vehicle covers
             # (-> the photo frame) and where it is (-> the photo's focus).
             self.ep.base_sig, self.ep.base_gray = before_sig, before_gray
+            self.ep.night = is_night(self.cam, before_gray)
             self.quiet_since = None
         ep = self.ep
         scene = float(np.abs(sig - ep.base_sig)[self.mask > 0].mean()) / 255.0
         focus = self._focus(gray, ep.base_gray, w, h) if scene > ALERT_MOTION else None
+        sat = float((gray[self.mask > 0] > SAT_PIX).mean())
         ep.samples.append({"t": now, "motion": motion, "cy": cy, "jpg": jpg,
-                           "scene": scene, "focus": focus})
+                           "scene": scene, "focus": focus, "sat": sat})
         ep.end = now
-        if motion >= QUIET_MOTION:
+        if motion >= QUIET_MOTION or sat >= SAT_BUSY:
             self.quiet_since = None
         elif self.quiet_since is None:
             self.quiet_since = now
@@ -292,7 +337,8 @@ def photo_crop(jpg: bytes, cam: dict, zones: list[str], hide: str | None = None)
     return buf.tobytes()
 
 
-def identify(photo: bytes, timeout: float = 120.0) -> tuple[dict | None, str | None]:
+def identify(photo: bytes, timeout: float = 120.0,
+             night: bool = False) -> tuple[dict | None, str | None]:
     """Ask the vision model what vehicle (if any) is in the photo. Returns
     (result, None) or (None, error). Never raises."""
     import httpx
@@ -300,7 +346,7 @@ def identify(photo: bytes, timeout: float = 120.0) -> tuple[dict | None, str | N
         resp = httpx.post(
             f"{delegated.SERVICE_DELEGATOR_URL}/api/ask",
             json={"task": "vehicle-detector", "project": "smart-home",
-                  "prompt": _PROMPT,
+                  "prompt": _NIGHT_PROMPT if night else _PROMPT,
                   "images": [base64.standard_b64encode(photo).decode("ascii")],
                   "json_schema": _SCHEMA},
             timeout=timeout)
@@ -330,6 +376,8 @@ NOTIFY_ZOOM  = 3.75  # the push attachment is cut this much tighter around the
                      # vehicle: notifications show the image fit-to-width, and on
                      # the Apple Watch the junction-sized vehicle was too small
                      # (user, 12/13). The app background uses the stored photo.
+NIGHT_NOTIFY_ZOOM = 1.5  # at night a tight crop is only blown-out headlights;
+                         # wider keeps the car's outline and the lot in view
 
 
 def _peak_sample(ep: Episode) -> dict:
@@ -377,6 +425,37 @@ def vehicle_photo(jpg: bytes, focus: tuple[float, float] | None, cam: dict,
     return buf.tobytes(), (cx - x0) / cw, (cy - y0) / ch
 
 
+def _night_focus(jpg: bytes, base_gray, cam: dict, zones: list[str]) -> tuple[float, float] | None:
+    """At night, where the car is = its headlights: pixels in the parking area
+    that are bright now but weren't before the car arrived. (The plain
+    changed-pixel focus drifts toward long tail-light streaks.)"""
+    import cv2
+    import numpy as np
+    gray = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if gray is None or base_gray is None or gray.shape != base_gray.shape:
+        return None
+    h, w = gray.shape
+    pts = [p for z in zones for p in (_zone(cam, z) or [])]
+    if not pts:
+        return None
+    x0, y0, x1, y1 = _bbox(pts, 0.1, 0.25)
+    X0, Y0, X1, Y1 = int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)
+    g, b = gray[Y0:Y1, X0:X1], base_gray[Y0:Y1, X0:X1]
+    ys, xs = np.nonzero((g > 220) & (cv2.absdiff(g, b) > 60))
+    if len(xs) < 50:
+        return None
+    return (float(np.median(xs)) + X0) / w, (float(np.median(ys)) + Y0) / h
+
+
+def _night_samples(ep: Episode) -> list[dict]:
+    """At night: the frames where the car itself is most visible -- the most
+    motion in the zone, skipping ones blown out by headlights pointed at the
+    camera (the 12/13 arrival shows only a white glow in those)."""
+    clear = [s for s in ep.samples if s.get("sat", 0) < SAT_BUSY]
+    return sorted(clear or ep.samples, key=lambda s: s["motion"],
+                  reverse=True)[:NIGHT_MODEL_FRAMES]
+
+
 def _candidate_frames(ep: Episode) -> list[bytes]:
     """Frames to show the model, best first: the peak frame (the vehicle filling
     the alert zone -- closer and bigger than at the road junction, so it's
@@ -390,16 +469,20 @@ def _candidate_frames(ep: Episode) -> list[bytes]:
 
 def summarize(res: dict) -> str:
     """'White Ford F-150 pickup truck (FedEx)' from a model result."""
-    def ok(v):
-        return v and str(v).strip().lower() not in ("unknown", "none", "n/a", "")
+    def ok(v, maxlen=40):
+        # Short, informative values only: at night the model sometimes stuffs
+        # a whole description into a field, or answers 'Unknown'.
+        s = str(v or "").strip()
+        return bool(s) and len(s) <= maxlen and s.lower() not in (
+            "unknown", "none", "n/a", "not visible", "no markings")
     parts = [str(res[k]).strip() for k in ("color", "make_model") if ok(res.get(k))]
     vtype = (res.get("vehicle_type") or "").strip()
-    if vtype and not any(vtype.lower() in p.lower() for p in parts):
+    if ok(vtype) and not any(vtype.lower() in p.lower() for p in parts):
         parts.append(vtype)
     s = " ".join(parts) or "Unidentified vehicle"
     s = s[0].upper() + s[1:]
     m = res.get("markings")
-    if ok(m) and "license plate" not in str(m).lower():
+    if ok(m) and not any(w in str(m).lower() for w in ("license plate", "unknown", "none")):
         s += f" ({m})"
     return s
 
@@ -446,7 +529,7 @@ def send_alert(conn, alert_id: int, log=print) -> bool:
     try:
         ok = _push.send_notification(title, body,
                                      image_path=f"/api/driveway-alerts/{alert_id}/image.jpg"
-                                                f"?zoom={NOTIFY_ZOOM}",
+                                                f"?zoom={NIGHT_NOTIFY_ZOOM if row['night'] else NOTIFY_ZOOM}",
                                      thread_id="driveway")
     except Exception as e:                 # never let a push failure stop the watcher
         log(f"[driveway] push for alert {alert_id} failed: {e}")
@@ -463,19 +546,41 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
     Returns the driveway_alerts row id. Does not send the push."""
     zones = cfg.get("photo_zones") or [cfg["zone"]]
     res, err = None, None
-    ps = photo_sample(ep)
-    photo, fx, fy = vehicle_photo(ps["jpg"], ps.get("focus"), cam, cfg["zone"])
+    # At night the photo is the clearest frame of the car (the first-detection
+    # frame is just headlight glare); by day it's the road/driveway junction.
+    ps = _night_samples(ep)[0] if ep.night else photo_sample(ep)
+    night_note = ""
     if ep.direction == "outbound":
         status = "outbound"
     else:
-        for jpg in _candidate_frames(ep):
-            res, err = identify(photo_crop(jpg, cam, zones, hide=cfg.get("own_vehicle_zone")))
+        cands = ([s["jpg"] for s in _night_samples(ep)] if ep.night
+                 else _candidate_frames(ep))
+        for jpg in cands:
+            res, err = identify(photo_crop(jpg, cam, zones, hide=cfg.get("own_vehicle_zone")),
+                                night=ep.night)
             if err or res["vehicle_present"]:
+                if ep.night and not err:
+                    ps = next(s for s in ep.samples if s["jpg"] is jpg)
                 break
         # A model failure still alerts (saying it couldn't identify): something
         # crossed in, and the error must be visible rather than swallowed.
         status = "no_vehicle" if not err and not res["vehicle_present"] else "alerted"
+        if status == "no_vehicle" and ep.night and ep.dy >= NIGHT_DY:
+            # Dark enough that the model sees only light, but the lights clearly
+            # travelled in toward the house -- that's a car pulling in.
+            status = "alerted"
+            night_note = (f"night: model saw no vehicle, alerted on inbound lights "
+                          f"(dy {ep.dy:+.3f} >= {NIGHT_DY})")
+            res = {"vehicle_present": True, "_model": res.get("_model"),
+                   "vehicle_type": "vehicle (only its lights visible)",
+                   "description": "Headlights turned into the driveway; too dark "
+                                  "to identify the vehicle."}
+    focus = ps.get("focus")
+    if ep.night:
+        focus = _night_focus(ps["jpg"], ep.base_gray, cam, zones) or focus
+    photo, fx, fy = vehicle_photo(ps["jpg"], focus, cam, cfg["zone"])
     detail = "; ".join(x for x in (detail_prefix.strip("; "),
+                                   "night" if ep.night and not night_note else night_note,
                                    f"model error: {err}" if err else "") if x)
     if status == "alerted" and own_check:
         verdict, why = own_vehicle_verdict(conn, cam["name"], cfg.get("own_vehicle_zone"),
@@ -486,13 +591,13 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
     cur = conn.execute(
         "INSERT INTO driveway_alerts (ts, decided_at, camera, zone, direction, dy, "
         "peak_motion, status, vehicle_type, color, make_model, markings, description, "
-        "model, detail, image, focus_x, focus_y) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "model, detail, image, focus_x, focus_y, night) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (_now_str(ep.start), _now_str(), cam["name"], cfg["zone"], ep.direction,
          round(ep.dy, 4), round(ep.peak_motion, 4), status,
          r.get("vehicle_type"), r.get("color"), r.get("make_model"), r.get("markings"),
          r.get("description"), r.get("_model"), detail or None, photo,
-         round(fx, 4), round(fy, 4)))
+         round(fx, 4), round(fy, 4), int(ep.night)))
     conn.commit()
     log(f"[driveway] episode {_now_str(ep.start)}-{_now_str(ep.end)[11:]} "
         f"dir={ep.direction} dy={ep.dy:+.3f} peak={ep.peak_motion:.3f} -> {status}"
@@ -622,31 +727,23 @@ def replay(clip: str, db_path: str | None = None, reverse: bool = False,
     # Pad with copies of the last frame so a crossing at the very end still settles.
     frames += [frames[-1]] * int(SETTLE_SECONDS + 2)
     tracker = AlertTracker(cam, pts)
-    conn = open_db(db_path) if db_path else None
+    # Without a db, decide against a throwaway in-memory one: a dry run goes
+    # through exactly the same decision code as the live watcher.
+    conn = open_db(db_path or ":memory:")
     ids = []
     for k, (gray, jpg) in enumerate(frames):
         ep = tracker.feed(t_base + k * SAMPLE_INTERVAL, gray, jpg)
         if ep is None:
             continue
-        if conn is None:
-            log(f"[driveway] episode +{ep.start - t_base:.0f}s..+{ep.end - t_base:.0f}s "
-                f"dir={ep.direction} dy={ep.dy:+.3f} peak={ep.peak_motion:.3f}")
-            if ep.direction != "outbound":
-                res, err = identify(photo_crop(_candidate_frames(ep)[0], cam,
-                                               cfg.get("photo_zones") or [cfg["zone"]],
-                                               hide=cfg.get("own_vehicle_zone")))
-                if err:
-                    log(f"[driveway]   model error: {err}")
-                elif not res["vehicle_present"]:
-                    log("[driveway]   model: no vehicle")
-                else:
-                    log(f"[driveway]   model: {summarize(res)} -- {res.get('description')}")
-            continue
         aid = process_episode(conn, ep, cfg, cam, log, own_check=False,
                               detail_prefix=f"replay of {Path(clip).name}"
                                             f"{' reversed' if reverse else ''}; ")
+        row = conn.execute("SELECT * FROM driveway_alerts WHERE id=?", (aid,)).fetchone()
+        if row["description"]:
+            log(f"[driveway]   model said: {row['description']}")
+        if not db_path:
+            continue
         ids.append(aid)
-        row = conn.execute("SELECT status FROM driveway_alerts WHERE id=?", (aid,)).fetchone()
         if notify and row["status"] == "alerted":
             send_alert(conn, aid, log)
     return ids

@@ -456,9 +456,23 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
     present = bool(res["vehicle_present"])
     vtype = res.get("vehicle_type")
     cur = st["present"]
+    night = _frame_is_night(cam, jpg)
     log(f"[vehicle:{camera}/{zone}] model check ({reason}): present={present} "
         f"type={vtype!r} state={'?' if cur is None else ('present' if cur else 'absent')} "
-        f"model={res.get('_model')}")
+        f"model={res.get('_model')}{' [night]' if night else ''}")
+
+    # At night the model can't see a parked truck (it said 'no vehicle' at every
+    # night re-sync on 2026-12-13), and headlights/brake lights change the zone's
+    # pixels enough to pass the pixel veto -- together they faked a 'left' at
+    # 19:38. So in the dark the model never establishes or flips state. A real
+    # change seen at night is remembered and settled by the first daylight check.
+    if night and (cur is None or present != cur):
+        if cur is not None and (st.get("cur_scene") or 0) > SCENE_CHANGE:
+            st["night_change"] = True
+        log(f"[vehicle:{camera}/{zone}] night: not trusting the model's "
+            f"{'present' if present else 'absent'} in the dark"
+            + ("; will re-check in daylight" if st.get("night_change") else ""))
+        return
 
     if cur is None:                       # establish baseline silently, no event
         st["present"] = present
@@ -468,8 +482,14 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         return
 
     if present == cur:                    # no change; refresh type/updated_at
+        if not night:
+            st["night_change"] = False    # daylight agrees nothing changed overnight
         _set_state(conn, camera, zone, present, vtype)
         return
+
+    # First daylight check after a change seen at night: the pixel baseline has
+    # adapted to the new scene by now, so the veto below would wrongly block it.
+    overnight = bool(st.get("night_change"))
 
     # A flip (present<->absent). Require pixel corroboration before trusting it:
     # the zone must look materially different from its settled baseline. A truck
@@ -480,7 +500,7 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
     # unchanged (0.05). The cheap, reliable pixel signal is the source of truth for
     # *whether anything changed*; the model only labels a change that really happened.
     cur_scene = st.get("cur_scene")
-    if cur_scene is not None and cur_scene <= SCENE_CHANGE:
+    if cur_scene is not None and cur_scene <= SCENE_CHANGE and not overnight:
         log(f"[vehicle:{camera}/{zone}] model says "
             f"{'present' if present else 'absent'} (flip from "
             f"{'present' if cur else 'absent'}) but the zone pixels are unchanged "
@@ -499,15 +519,23 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         return
 
     event = "returned" if present else "left"
-    # The model confirms seconds late; back-time the event to when the spot
-    # actually changed, so the logged ts marks the real departure/arrival moment.
-    ev_now = _backtrack_event_time(list(st.get("scene_log") or []),
-                                   st.get("cur_scene"), st.get("cur_now") or time.time())
+    notes = res.get("notes")
+    if overnight:
+        # Happened in the dark; the true time isn't known. Log it now, flagged
+        # inaccurate so it's never used as a timing test fixture.
+        st["night_change"] = False
+        ev_now = time.time()
+        notes = "Changed overnight; time is when daylight confirmed it. " + (notes or "")
+    else:
+        # The model confirms seconds late; back-time the event to when the spot
+        # actually changed, so the logged ts marks the real departure/arrival moment.
+        ev_now = _backtrack_event_time(list(st.get("scene_log") or []),
+                                       st.get("cur_scene"), st.get("cur_now") or time.time())
     ts = datetime.datetime.fromtimestamp(ev_now).strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
         "INSERT INTO vehicle_events (ts, camera, zone, vehicle, event, "
-        "vehicle_type, notes, screenshot) VALUES (?,?,?,?,?,?,?,?)",
-        (ts, camera, zone, wv.get("label"), event, vtype, res.get("notes"), jpg2 or jpg),
+        "vehicle_type, notes, screenshot, inaccurate) VALUES (?,?,?,?,?,?,?,?,?)",
+        (ts, camera, zone, wv.get("label"), event, vtype, notes, jpg2 or jpg, int(overnight)),
     )
     st["present"] = present
     _set_state(conn, camera, zone, present, vtype)
@@ -522,6 +550,16 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         )
     except Exception as e:                # a push failure must not stop the watcher
         log(f"[vehicle:{camera}/{zone}] push notification failed: {e}")
+
+
+def _frame_is_night(cam: dict, jpg: bytes) -> bool:
+    """Is this frame from the dark (by the camera's sky zone)? False if the frame
+    can't be decoded, so a bad frame never suspends detection."""
+    import cv2
+    import numpy as np
+    from smart_home.driveway_alert import is_night
+    gray = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
+    return gray is not None and is_night(cam, gray)
 
 
 def _segment_start(path: Path, camera: str) -> datetime.datetime | None:

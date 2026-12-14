@@ -53,7 +53,17 @@
       "vehicle": "GV80 (user's own, not the truck)",
       "truth_local": "2026-12-13 19:11:00",
       "expect": "one outbound episode ~19:11:00, no alert",
-      "measured": "PASS: episode 19:11:00-19:11:23 outbound dy -0.015 (weak vs daytime -0.070). Also a spurious outbound episode 19:09:07 with no vehicle in frame (lighting change at the road) -- harmless only because it read outbound."
+      "measured": "PASS: episode 19:11:00-19:11:23 outbound dy -0.015 (weak vs daytime -0.070)."
+    },
+    {
+      "_comment": "NIGHT negative: the user's NEIGHBOR leaving ~2 min before the GV80 (user-identified). Their lights sweep the lot (19:08:50) then travel along the road at the top of the driveway. A false-positive filter case: must never alert.",
+      "camera": "window",
+      "clip": "night-events/neighbor-left-night-20261213-1909.mp4",
+      "clip_window_local": ["2026-12-13 19:08:30", "2026-12-13 19:10:00"],
+      "vehicle": "neighbor's car (not ours)",
+      "truth_local": "2026-12-13 19:09:07",
+      "expect": "no alert (any episode must be outbound/unknown/no_vehicle)",
+      "measured": "PASS: episode 19:09:07 outbound dy -0.021 (live) / -0.025 (replay) -> no alert. Note |dy| is as large as the GV80's own departure, so direction alone (not magnitude) is what keeps this from alerting."
     },
     {
       "_comment": "NIGHT arrival: user returned in the GV80 (user-confirmed). Sequence: headlight glare crosses the top of the driveway 19:38:29-39, camera exposure blows out 19:38:41-43, re-exposes 19:38:45-47 with the car's two headlights clearly visible coming toward the camera, turns left toward the garage 19:38:49-53 (red tail-light streak), brake-light glow floods the lot after.",
