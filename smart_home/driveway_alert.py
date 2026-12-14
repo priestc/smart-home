@@ -376,6 +376,7 @@ NOTIFY_ZOOM  = 3.75  # the push attachment is cut this much tighter around the
                      # vehicle: notifications show the image fit-to-width, and on
                      # the Apple Watch the junction-sized vehicle was too small
                      # (user, 12/13). The app background uses the stored photo.
+NIGHT_TEXT = "Vehicle pulled into driveway"   # all a night alert says
 NIGHT_NOTIFY_ZOOM = 1.5  # at night a tight crop is only blown-out headlights;
                          # wider keeps the car's outline and the lot in view
 
@@ -519,7 +520,11 @@ def send_alert(conn, alert_id: int, log=print) -> bool:
     if row is None:
         return False
     title = "Vehicle pulled in"
-    if row["make_model"] or row["vehicle_type"]:
+    if row["night"]:
+        body = NIGHT_TEXT
+        if row["detail"] and "model error" in row["detail"]:
+            body += f" (model check failed: {row['detail']})"
+    elif row["make_model"] or row["vehicle_type"]:
         body = summarize(dict(row))
         if row["description"]:
             body += f"\n{row['description']}"
@@ -571,10 +576,14 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
             status = "alerted"
             night_note = (f"night: model saw no vehicle, alerted on inbound lights "
                           f"(dy {ep.dy:+.3f} >= {NIGHT_DY})")
-            res = {"vehicle_present": True, "_model": res.get("_model"),
-                   "vehicle_type": "vehicle (only its lights visible)",
-                   "description": "Headlights turned into the driveway; too dark "
-                                  "to identify the vehicle."}
+        if status == "alerted" and ep.night:
+            # Headlights wash out the night image, so the model's identification
+            # isn't trustworthy (user, 12/14): keep it only as a debugging note
+            # and alert generically.
+            if res and res.get("vehicle_present") and not night_note:
+                night_note = "night: model saw: " + (res.get("description") or summarize(res))
+            res = {"vehicle_present": True, "_model": (res or {}).get("_model"),
+                   "description": NIGHT_TEXT}
     focus = ps.get("focus")
     if ep.night:
         focus = _night_focus(ps["jpg"], ep.base_gray, cam, zones) or focus
