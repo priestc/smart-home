@@ -46,6 +46,26 @@
                    "measured": "dy +0.070; qwen3-vl:4b -> 'White Ford F-150 pickup truck'"}
     },
     {
+      "_comment": "NIGHT departure: user left in the GV80 from the garage (off-frame left). Clip on tank2 ~/camera-recordings/night-events/.",
+      "camera": "window",
+      "clip": "night-events/gv80-departure-20261213-1909.mp4",
+      "clip_window_local": ["2026-12-13 19:08:30", "2026-12-13 19:12:00"],
+      "vehicle": "GV80 (user's own, not the truck)",
+      "truth_local": "2026-12-13 19:11:00",
+      "expect": "one outbound episode ~19:11:00, no alert",
+      "measured": "PASS: episode 19:11:00-19:11:23 outbound dy -0.015 (weak vs daytime -0.070). Also a spurious outbound episode 19:09:07 with no vehicle in frame (lighting change at the road) -- harmless only because it read outbound."
+    },
+    {
+      "_comment": "NIGHT arrival: user returned in the GV80 (user-confirmed). Sequence: headlight glare crosses the top of the driveway 19:38:29-39, camera exposure blows out 19:38:41-43, re-exposes 19:38:45-47 with the car's two headlights clearly visible coming toward the camera, turns left toward the garage 19:38:49-53 (red tail-light streak), brake-light glow floods the lot after.",
+      "camera": "window",
+      "clip": "night-events/gv80-arrival-20261213-1938.mp4",
+      "clip_window_local": ["2026-12-13 19:37:45", "2026-12-13 19:40:00"],
+      "vehicle": "GV80 (user's own, not the truck; truck stayed parked)",
+      "truth_local": "2026-12-13 19:38:37",
+      "expect": "inbound episode + alert (night fix)",
+      "measured": "MISS: episode 19:38:37-19:38:43 inbound dy +0.047, model saw only glare ('a bright flash or explosion') -> no_vehicle, no alert. The episode closed during the exposure blow-out, before the clear two-headlight frames at 19:38:45-47."
+    },
+    {
       "camera": "window",
       "clip": "mail-events/mail-delivery-20261212-1343.mp4",
       "expect": "no episode (USPS truck stays on the street, never crosses the alert zone)"
@@ -57,6 +77,14 @@
     }
   ],
   "negative_fixtures": [
+    {
+      "camera": "window",
+      "zone": "truck",
+      "at_local": "2026-12-13 19:38:50",
+      "expect": "no_event",
+      "failure_mode": "false 'left' at NIGHT",
+      "notes": "Truck parked all evening. The GV80 arriving flooded the lot with red brake light; the zone scene changed 0.185 so the pixel veto passed, and the vision model (which reads the parked truck as 'no vehicle' at every night re-sync: 18:59, 19:29) confirmed absent twice -> false 'left' + push. Frame kept on tank2: ~/camera-recordings/night-events/false-truck-left-20261213-193850.jpg. Event deleted and vehicle_state reset to present."
+    },
     {
       "camera": "window",
       "zone": "truck",
