@@ -86,6 +86,9 @@ DEFAULT_CONFIG = {
     # The vehicles.py zone where the user's own vehicle parks. None disables
     # own-vehicle suppression (every arrival alerts).
     "own_vehicle_zone": "truck",
+    # Testing: push even when an arrival is judged to be the user's own vehicle
+    # (normally recorded as 'own_vehicle' and muted). The push is marked as such.
+    "alert_own_vehicles": False,
 }
 
 _PROMPT = (
@@ -520,6 +523,8 @@ def send_alert(conn, alert_id: int, log=print) -> bool:
     if row is None:
         return False
     title = "Vehicle pulled in"
+    if row["status"] == "own_vehicle":     # only sent with alert_own_vehicles on
+        title += " (own vehicle, test alert)"
     if row["night"]:
         body = NIGHT_TEXT
         if row["detail"] and "model error" in row["detail"]:
@@ -631,7 +636,7 @@ def _resolve_pending(conn, cfg: dict, cam: dict, log) -> None:
                       r["id"]))
         conn.commit()
         log(f"[driveway] alert {r['id']} resolved -> {new} ({why})")
-        if verdict == "foreign":
+        if verdict == "foreign" or cfg.get("alert_own_vehicles"):
             send_alert(conn, r["id"], log)
 
 
@@ -655,7 +660,8 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
     conn = open_db(db_path)
     tracker = AlertTracker(cam, pts)
     log(f"[driveway] watching {cam['name']}/{cfg['zone']} for vehicles pulling in "
-        f"(own vehicle zone: {cfg.get('own_vehicle_zone')})")
+        f"(own vehicle zone: {cfg.get('own_vehicle_zone')}"
+        + ("; TEST: alerting own vehicles too" if cfg.get("alert_own_vehicles") else "") + ")")
     last_err = None
     while stop is None or not stop.is_set():
         t0 = time.time()
@@ -678,7 +684,8 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
                         aid = process_episode(conn, ep, cfg, cam, log)
                         row = conn.execute("SELECT status FROM driveway_alerts WHERE id=?",
                                            (aid,)).fetchone()
-                        if row["status"] == "alerted":
+                        if row["status"] == "alerted" or (
+                                row["status"] == "own_vehicle" and cfg.get("alert_own_vehicles")):
                             send_alert(conn, aid, log)
             _resolve_pending(conn, cfg, cam, log)
         except Exception as e:             # keep watching; surface it in the log
