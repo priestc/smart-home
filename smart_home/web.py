@@ -6864,7 +6864,7 @@ def api_driveway_alerts():
         rows = conn.execute(
             "SELECT id, ts, decided_at, camera, zone, direction, dy, peak_motion, status, "
             "vehicle_type, color, make_model, markings, description, model, notified, "
-            "detail, (image IS NOT NULL) AS has_image FROM driveway_alerts "
+            "detail, focus_x, focus_y, (image IS NOT NULL) AS has_image FROM driveway_alerts "
             "ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
     return jsonify([dict(r) for r in rows])
 

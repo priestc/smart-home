@@ -173,6 +173,14 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS driveway_alerts_ts ON driveway_alerts (ts DESC)")
+    # focus_x/focus_y: the vehicle's normalized position in the photo, which
+    # the iOS app centers on screen.
+    for _col in ("focus_x REAL", "focus_y REAL"):
+        try:
+            conn.execute(f"ALTER TABLE driveway_alerts ADD COLUMN {_col}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # column already exists
     # Migrate: add screenshot column to existing DBs
     try:
         conn.execute("ALTER TABLE camera_events ADD COLUMN screenshot BLOB")

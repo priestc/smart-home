@@ -135,7 +135,9 @@ class Episode:
     def __init__(self, start: float):
         self.start = start
         self.end = start
-        self.samples: list[dict] = []   # {t, motion, cy, jpg}
+        self.samples: list[dict] = []   # {t, motion, cy, jpg, scene, focus}
+        self.base_sig = None             # alert zone just before the episode
+        self.base_gray = None
         self.direction = "unknown"
         self.dy = 0.0
         self.peak_motion = 0.0
@@ -184,6 +186,18 @@ class AlertTracker:
             return None
         return (float(ys.mean()) + y0) / h
 
+    def _focus(self, gray, base_gray, w: int, h: int) -> tuple[float, float] | None:
+        """Normalized (x, y) center of what differs from the empty driveway
+        around the alert zone -- i.e. where the vehicle is in the frame."""
+        import cv2
+        import numpy as np
+        x0, y0, x1, y1 = self.rect
+        d = cv2.absdiff(gray[y0:y1, x0:x1], base_gray[y0:y1, x0:x1])
+        ys, xs = np.nonzero(d > CENTROID_PIX)
+        if len(xs) < CENTROID_MIN_N:
+            return None
+        return (float(np.median(xs)) + x0) / w, (float(np.median(ys)) + y0) / h
+
     def feed(self, now: float, gray, jpg: bytes) -> Episode | None:
         import numpy as np
         h, w = gray.shape[:2]
@@ -195,15 +209,23 @@ class AlertTracker:
             return None
         motion = float(np.abs(sig - self.prev_sig)[self.mask > 0].mean()) / 255.0
         cy = self._centroid_y(gray, h) if motion > ALERT_MOTION else None
+        before_sig, before_gray = self.prev_sig, self.prev_gray
         self.prev_sig, self.prev_gray = sig, gray
 
         if self.ep is None:
             if motion <= ALERT_MOTION:
                 return None
             self.ep = Episode(now)
+            # The empty driveway just before the vehicle arrived: each frame's
+            # difference from it says how much of the zone the vehicle covers
+            # (-> the photo frame) and where it is (-> the photo's focus).
+            self.ep.base_sig, self.ep.base_gray = before_sig, before_gray
             self.quiet_since = None
         ep = self.ep
-        ep.samples.append({"t": now, "motion": motion, "cy": cy, "jpg": jpg})
+        scene = float(np.abs(sig - ep.base_sig)[self.mask > 0].mean()) / 255.0
+        focus = self._focus(gray, ep.base_gray, w, h) if scene > ALERT_MOTION else None
+        ep.samples.append({"t": now, "motion": motion, "cy": cy, "jpg": jpg,
+                           "scene": scene, "focus": focus})
         ep.end = now
         if motion >= QUIET_MOTION:
             self.quiet_since = None
@@ -301,14 +323,50 @@ def identify(photo: bytes, timeout: float = 120.0) -> tuple[dict | None, str | N
     return data, None
 
 
+PHOTO_HEIGHT = 0.6   # alert photo height, as a fraction of the frame
+PHOTO_ASPECT = 0.9   # width / height: near-square, so it fills a portrait phone
+                     # screen without zooming in so far it turns to mush
+
+
+def photo_sample(ep: Episode) -> dict:
+    """The frame for the alert photo: the vehicle at the top of the driveway,
+    i.e. when it covers the most of the alert zone versus the empty driveway."""
+    return max(ep.samples, key=lambda s: s.get("scene") or 0.0)
+
+
+def vehicle_photo(jpg: bytes, focus: tuple[float, float] | None, cam: dict,
+                  zone: str) -> tuple[bytes, float, float]:
+    """Crop the frame around the vehicle. Returns (jpeg, fx, fy) where (fx, fy)
+    is the vehicle's normalized position inside the crop -- the point the app
+    centers on screen (it can't always be the crop's center near a frame edge)."""
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("could not decode camera frame")
+    h, w = img.shape[:2]
+    if focus is None:                      # fall back to the alert zone's center
+        pts = _zone(cam, zone) or [[0.5, 0.5]]
+        focus = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+    ch = int(h * PHOTO_HEIGHT)
+    cw = min(w, int(ch * PHOTO_ASPECT))
+    cx, cy = focus[0] * w, focus[1] * h
+    x0 = int(min(max(0, cx - cw / 2), w - cw))
+    y0 = int(min(max(0, cy - ch / 2), h - ch))
+    crop = img[y0:y0 + ch, x0:x0 + cw]
+    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if not ok:
+        raise ValueError("could not encode the alert photo")
+    return buf.tobytes(), (cx - x0) / cw, (cy - y0) / ch
+
+
 def _candidate_frames(ep: Episode) -> list[bytes]:
-    """Frames to show the model, best first: the settled end of the episode (an
-    arriving vehicle is in the lot by then, near the camera), then the frame of
-    peak motion (it was in the alert zone)."""
-    out = [ep.samples[-1]["jpg"]]
-    peak = max(ep.samples, key=lambda s: s["motion"])["jpg"]
-    if peak is not out[0]:
-        out.append(peak)
+    """Frames to show the model, best first: the photo frame (the vehicle at
+    the top of the driveway), then the settled end of the episode (an arriving
+    vehicle is in the lot by then, near the camera)."""
+    out = [photo_sample(ep)["jpg"]]
+    if ep.samples[-1]["jpg"] is not out[0]:
+        out.append(ep.samples[-1]["jpg"])
     return out
 
 
@@ -385,13 +443,13 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
     """Record an episode, identify the vehicle, and decide its status.
     Returns the driveway_alerts row id. Does not send the push."""
     zones = cfg.get("photo_zones") or [cfg["zone"]]
-    res, err, photo = None, None, None
+    res, err = None, None
+    ps = photo_sample(ep)
+    photo, fx, fy = vehicle_photo(ps["jpg"], ps.get("focus"), cam, cfg["zone"])
     if ep.direction == "outbound":
         status = "outbound"
-        photo = photo_crop(max(ep.samples, key=lambda s: s["motion"])["jpg"], cam, zones)
     else:
         for jpg in _candidate_frames(ep):
-            photo = photo_crop(jpg, cam, zones)
             res, err = identify(photo_crop(jpg, cam, zones, hide=cfg.get("own_vehicle_zone")))
             if err or res["vehicle_present"]:
                 break
@@ -409,11 +467,13 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
     cur = conn.execute(
         "INSERT INTO driveway_alerts (ts, decided_at, camera, zone, direction, dy, "
         "peak_motion, status, vehicle_type, color, make_model, markings, description, "
-        "model, detail, image) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "model, detail, image, focus_x, focus_y) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (_now_str(ep.start), _now_str(), cam["name"], cfg["zone"], ep.direction,
          round(ep.dy, 4), round(ep.peak_motion, 4), status,
          r.get("vehicle_type"), r.get("color"), r.get("make_model"), r.get("markings"),
-         r.get("description"), r.get("_model"), detail or None, photo))
+         r.get("description"), r.get("_model"), detail or None, photo,
+         round(fx, 4), round(fy, 4)))
     conn.commit()
     log(f"[driveway] episode {_now_str(ep.start)}-{_now_str(ep.end)[11:]} "
         f"dir={ep.direction} dy={ep.dy:+.3f} peak={ep.peak_motion:.3f} -> {status}"

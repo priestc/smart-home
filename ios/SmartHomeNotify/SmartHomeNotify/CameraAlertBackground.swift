@@ -19,6 +19,8 @@ struct DrivewayAlert: Codable, Identifiable {
     let markings: String?
     let description: String?
     let has_image: Int
+    let focus_x: Double?
+    let focus_y: Double?
 }
 
 /// The newest camera alert (a vehicle that pulled into the driveway) and its
@@ -125,13 +127,24 @@ struct CameraAlertBackdrop: View {
 
     var body: some View {
         GeometryReader { geo in
-            if let image = store.image {
+            if let image = store.image, image.size.width > 0, image.size.height > 0 {
+                // Aspect-fill the screen, but position the photo so the vehicle
+                // (focus_x/focus_y from the server) sits in the middle of the
+                // screen, as far as the photo's edges allow.
+                let gw = geo.size.width, gh = geo.size.height
+                let scale = max(gw / image.size.width, gh / image.size.height)
+                let dw = image.size.width * scale, dh = image.size.height * scale
+                let fx = CGFloat(store.alert?.focus_x ?? 0.5)
+                let fy = CGFloat(store.alert?.focus_y ?? 0.5)
+                let ox = min(0, max(gw - dw, gw / 2 - fx * dw))
+                let oy = min(0, max(gh - dh, gh / 2 - fy * dh))
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .frame(width: dw, height: dh)
+                    .offset(x: ox, y: oy)
+                    .frame(width: gw, height: gh, alignment: .topLeading)
                     .clipped()
-                    .overlay(Color.black.opacity(0.25))
+                    .overlay(Color.black.opacity(0.2))
             } else {
                 Color(.systemGroupedBackground)
             }
