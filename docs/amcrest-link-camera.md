@@ -224,3 +224,20 @@ ssh tank2 'waydroid status'
 - `~/wd-net.sh` — **obsolete** manual per-session net fix (superseded by the dnsmasq patch).
 - `~/bt-recover.sh` — unrelated: MT7922 Bluetooth USB reset attempt (see [[project_tank2_mt7922_bt]]).
 - `/usr/lib/waydroid/data/scripts/waydroid-net.sh` — patched (dhcp options); backup alongside.
+
+## SD card playback (tested 12/14)
+
+A microSD card was added on 12/14 (formatted in AMLINK Pro, continuous recording).
+It does **not** open any new ports (still 554, 7680, 7681). With valid credentials
+the RTSP server has exactly two streams, `/live0` (main) and `/live1` (sub);
+every playback form returns `404 Stream Not Found` -- Dahua
+`/cam/playback?channel=1&starttime=YYYY_MM_DD_HH_MM_SS`, `?starttime=` on
+live0/record0/playback0/sd0/replay, and bare /playback, /record, /vod, /sdcard,
+/tf, /media, /file, /stream0, /ch0, /main, /sub. (Unauthenticated DESCRIBE
+returns 200 for any path, so only authenticated tests mean anything.) The card
+is a manual backup: export the missing period from AMLINK Pro.
+
+Testing needs the recorder stopped (`systemctl --user stop rtsp-window`): a
+second concurrent stream froze the camera for 4.5 h on 12/11.
+Note: the adapter only logs gaps while it runs, so time while it is stopped
+(including tank2 reboots) is not in footage-gaps.jsonl.
