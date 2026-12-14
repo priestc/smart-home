@@ -328,10 +328,23 @@ PHOTO_ASPECT = 0.9   # width / height: near-square, so it fills a portrait phone
                      # screen without zooming in so far it turns to mush
 
 
-def photo_sample(ep: Episode) -> dict:
-    """The frame for the alert photo: the vehicle at the top of the driveway,
-    i.e. when it covers the most of the alert zone versus the empty driveway."""
+def _peak_sample(ep: Episode) -> dict:
+    """The frame where the vehicle covers the most of the alert zone (versus
+    the empty driveway) -- its biggest, clearest view there; shown to the model."""
     return max(ep.samples, key=lambda s: s.get("scene") or 0.0)
+
+
+def photo_sample(ep: Episode) -> dict:
+    """The frame for the alert photo. For an arrival: the first frame the
+    vehicle is detected in -- the moment it turns off the road onto the top of
+    the driveway, the earliest point it's known to be pulling in rather than
+    driving by (user's choice, 12/13, accepting the vehicle is small there).
+    Otherwise the peak frame."""
+    if ep.direction == "inbound":
+        for s in ep.samples:
+            if s.get("focus") is not None:
+                return s
+    return _peak_sample(ep)
 
 
 def vehicle_photo(jpg: bytes, focus: tuple[float, float] | None, cam: dict,
@@ -361,10 +374,11 @@ def vehicle_photo(jpg: bytes, focus: tuple[float, float] | None, cam: dict,
 
 
 def _candidate_frames(ep: Episode) -> list[bytes]:
-    """Frames to show the model, best first: the photo frame (the vehicle at
-    the top of the driveway), then the settled end of the episode (an arriving
-    vehicle is in the lot by then, near the camera)."""
-    out = [photo_sample(ep)["jpg"]]
+    """Frames to show the model, best first: the peak frame (the vehicle filling
+    the alert zone -- closer and bigger than at the road junction, so it's
+    identified more reliably), then the settled end of the episode (an
+    arriving vehicle is in the lot by then, near the camera)."""
+    out = [_peak_sample(ep)["jpg"]]
     if ep.samples[-1]["jpg"] is not out[0]:
         out.append(ep.samples[-1]["jpg"])
     return out
