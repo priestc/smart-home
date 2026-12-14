@@ -79,6 +79,14 @@ ARRIVE_MIN_X    = 0.30
 # (x~0.39, y~0.73) and must count as neither.
 DEPART_MAX_X    = 0.25
 DEPART_LINK_S   = 60     # the garage-side motion must be this recent at the outbound episode
+# Night (no front-of-car check possible): headlights past the arch AND an
+# iPhone that left with the car just came home, within NIGHT_LINK_S of each
+# other. The phone must have been away PHONE_MIN_AWAY_S (Wi-Fi blips at home
+# last ~15 s) and come home within PHONE_BACK_WITHIN_S.
+NIGHT_LINK_S        = 180
+PHONE_MIN_AWAY_S    = 300
+PHONE_BACK_WITHIN_S = 300
+PHONE_LEFT_SLACK_S  = 300   # phone went away no earlier than this before the car was marked away
 ARRIVE_MAX_Y    = 0.635
 
 
@@ -308,6 +316,12 @@ class GarageAuto:
         self.decisions: list[dict] = []   # replay/test record
         self.pending = None
         self.last_departing = 0.0
+        self.night_motion_at = 0.0
+        self.night_why = None
+        self.presence = None
+        if act:
+            from smart_home.phone_presence import PhonePresence
+            self.presence = PhonePresence(log)
         from smart_home.driveway_alert import _zone
         self.zone = _zone(cam, self.cfg["zone"])
         if self.zone is None:
@@ -351,6 +365,7 @@ class GarageAuto:
             if now - self.last_manual_check > 15:
                 self.last_manual_check = now
                 self._mark_manual_returns()
+                self._presence_tick(now)
             return
         if cx < DEPART_MAX_X:
             # Came out of the garage side: a garage car leaving. Remembered so
@@ -372,10 +387,13 @@ class GarageAuto:
         if not away:
             return                       # both cars home: nothing can open
         if self.night:
-            self.last_attempt_end = now
-            self.log(f"[garage-auto] {_now_str(now)} motion past the arch with "
-                     f"{', '.join(c['car'] for c in away)} away, but it's night: auto-open disabled")
+            # Can't see the car's front in headlight glare: needs the iPhone.
+            self.last_attempt_end = self.night_motion_at = now
+            self.night_why = None
+            self.log(f"[garage-auto] {_now_str(now)} headlights past the arch with "
+                     f"{', '.join(c['car'] for c in away)} away (night) -- checking iPhone presence")
             self.decisions.append({"t": now, "result": "night"})
+            self._night_try(now)
             return
         self.log(f"[garage-auto] {_now_str(now)} motion past the arch ({motion:.3f}); "
                  f"{', '.join(c['car'] for c in away)} away -- checking the car's front")
@@ -463,12 +481,63 @@ class GarageAuto:
         try:
             set_car(conn, car["car"], door, "home", f"auto-opened {door} at {_now_str()}", self.log)
             _event(conn, car["car"], "returned", _now_str(t),
-                   f"garage-auto: front matched ({res.get('_model')}): {res['reason'][:200]}; "
+                   f"garage-auto ({res.get('_model')}): {res['reason'][:200]}; "
                    f"opened {door}")
         finally:
             conn.close()
         self.log(f"[garage-auto] opened '{door}' -- {car['car']} arriving")
         _push.send_notification("Garage opening", f"Opening '{door}' -- {car['car']} arriving")
+
+    def _presence_tick(self, now: float) -> None:
+        """Track the iPhone only while a garage car is away; and if headlights
+        came past the arch recently, see whether the phone has now arrived."""
+        if self.presence is None:
+            return
+        from smart_home.db import open_db
+        conn = open_db(self.db_path)
+        try:
+            any_away = any(st["status"] == "away" for st in car_states(conn, self.cfg).values())
+        finally:
+            conn.close()
+        self.presence.set_active(any_away)
+        if now - self.night_motion_at <= NIGHT_LINK_S:
+            self._night_try(now)
+
+    def _night_try(self, now: float) -> None:
+        if not self.act or now - self.night_motion_at > NIGHT_LINK_S:
+            return
+        from smart_home.db import open_db
+        from smart_home.phone_presence import left_and_back
+        conn = open_db(self.db_path)
+        try:
+            states = car_states(conn, self.cfg)
+        finally:
+            conn.close()
+        cands, why_not = [], []
+        for c in self.cfg["cars"]:
+            st = states[c["car"]]
+            if st["status"] != "away" or not st.get("since"):
+                continue
+            since = datetime.datetime.strptime(st["since"], "%Y-%m-%d %H:%M:%S").timestamp()
+            phone, why = left_and_back(_now_str(since - PHONE_LEFT_SLACK_S), PHONE_MIN_AWAY_S,
+                                       PHONE_BACK_WITHIN_S, now)
+            (cands.append((c, why)) if phone else why_not.append(f"{c['car']}: {why}"))
+        if len(cands) == 1:
+            car, why = cands[0]
+            self.night_motion_at = 0.0
+            self._open(car, now, {"reason": f"night: headlights past the arch and {why}",
+                                  "_model": "iPhone presence"})
+        elif len(cands) > 1:
+            self.night_motion_at = 0.0
+            msg = (f"Headlights past the arch and your iPhone is home, but "
+                   f"{' and '.join(c['car'] for c, _ in cands)} are both away -- open the right door yourself")
+            self.log(f"[garage-auto] {msg}")
+            _push.send_notification("Garage: which car?", msg)
+        else:
+            why = "; ".join(why_not) or "no car away"
+            if why != self.night_why:      # log each new reason once, not every 15 s
+                self.night_why = why
+                self.log(f"[garage-auto] night arrival not confirmed yet: {why}")
 
     def _mark_manual_returns(self) -> None:
         """An away car whose door opened by hand came home without us."""

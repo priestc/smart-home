@@ -112,6 +112,7 @@ _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/camera": ("Cameras", "/"),
     "/camera/zones": ("Zones", "/camera"),
     "/garage": ("Garage Door", "/"),
+    "/vehicles": ("Vehicles", "/"),
     "/gpu": ("GPU Temperatures", "/"),
     "/rssi": ("Bluetooth Signal", "/"),
     "/water-chemistry": ("Water Chemistry", "/"),
@@ -5381,6 +5382,7 @@ for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-wid
     <a href="/chart/db-sizes"   class="chart-link"><span class="cl-title">Database Growth</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/camera"            class="chart-link"><span class="cl-title">Cameras</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/garage"            class="chart-link"><span class="cl-title">Garage Door</span><span class="cl-arrow">&#8594;</span></a>
+    <a href="/vehicles"          class="chart-link"><span class="cl-title">Vehicles</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/cost-of-living"    class="chart-link"><span class="cl-title">Cost of Living</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/email-archive"     class="chart-link"><span class="cl-title">Email Archive</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/solar"             class="chart-link"><span class="cl-title">Solar</span><span class="cl-arrow">&#8594;</span></a>
@@ -8844,6 +8846,220 @@ setInterval(() => fetchJSON("/api/garage").then(gs => gs.forEach(g => refreshSta
 @app.get("/garage")
 def garage_page():
     return Response(_GARAGE_PAGE, mimetype="text/html")
+
+
+# Vehicles: each vehicle's comings and goings (vehicle_events left/returned)
+# ---------------------------------------------------------------------------
+
+_VEHICLE_LABELS = {"truck": "F-150 Truck", "DB11": "Aston Martin DB11", "GV80": "Genesis GV80"}
+
+
+def _fmt_span(seconds: float) -> str:
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = [f"{d}d"] if d else []
+    if h: parts.append(f"{h}h")
+    if m: parts.append(f"{m}m")
+    if not d and not h: parts.append(f"{s}s")
+    return " ".join(parts)
+
+
+@app.get("/api/vehicles")
+def api_vehicles():
+    """Each vehicle with its current home/away state and its left/returned
+    history, newest first. A 'returned' row says how long it was gone; a
+    'left' row says how long it had been sitting at home."""
+    import datetime
+    from smart_home import garage_auto as _ga
+    garage_cars = {c["car"]: c for c in _ga.load_config().get("cars", [])}
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, COALESCE(corrected_ts, ts) AS t, vehicle, event, inaccurate, "
+            "clip_path IS NOT NULL AS has_clip, notes FROM vehicle_events "
+            "WHERE event IN ('left','returned') AND vehicle IS NOT NULL ORDER BY t").fetchall()
+        gstate = {r["car"]: dict(r) for r in conn.execute("SELECT * FROM garage_cars")}
+    names = list(dict.fromkeys(["truck", *garage_cars, *(r["vehicle"] for r in rows)]))
+    now = datetime.datetime.now()
+    out = []
+    for name in names:
+        evs = [dict(r) for r in rows if r["vehicle"] == name]
+        hist = []
+        for i, e in enumerate(evs):
+            prev = evs[i - 1] if i else None
+            dur = ""
+            if prev and prev["event"] != e["event"]:
+                span = (datetime.datetime.fromisoformat(e["t"])
+                        - datetime.datetime.fromisoformat(prev["t"])).total_seconds()
+                dur = ("gone for " if e["event"] == "returned" else "sat for ") + _fmt_span(span)
+            hist.append({"id": e["id"], "ts": e["t"], "event": e["event"], "duration": dur,
+                         "estimated": bool(e["inaccurate"] or (prev and prev["inaccurate"] and dur)),
+                         "clip": bool(e["has_clip"])})
+        status, since, detail = "unknown", None, None
+        if evs:
+            last = evs[-1]
+            status = "away" if last["event"] == "left" else "home"
+            since = last["t"]
+        g = gstate.get(name)
+        if g and g.get("since") and (since is None or g["since"] > since):
+            status, since, detail = g["status"], g["since"], g.get("detail")
+        out.append({
+            "vehicle": name,
+            "label": _VEHICLE_LABELS.get(name, name),
+            "door": garage_cars.get(name, {}).get("door"),
+            "status": status,
+            "since": since,
+            "for": _fmt_span((now - datetime.datetime.fromisoformat(since)).total_seconds()) if since else None,
+            "detail": detail,
+            "events": hist[::-1],
+        })
+    return jsonify(out)
+
+
+_VEHICLES_PAGE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vehicles &mdash; Smart Home</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #f0f4f8; color: #1a2535; padding: 1.5rem; }
+    h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: 1rem; color: #1a2535; letter-spacing: -.02em; }
+    .cards { display: flex; gap: 1.2rem; flex-wrap: wrap; }
+    .card { background: #fff; border-radius: 16px; padding: 1.5rem 1.8rem;
+            box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05);
+            display: flex; flex-direction: column; align-items: center; gap: .7rem; min-width: 220px; }
+    .name { font-size: 1rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+    .door { font-size: .75rem; color: #7a90a8; margin-top: -.4rem; }
+    .state { font-size: 1.4rem; font-weight: 800; letter-spacing: .04em; padding: .3rem .9rem; border-radius: 8px; }
+    .state.home { color: #1a7a4a; background: #e8fdf0; }
+    .state.away { color: #c0392b; background: #fde8e8; }
+    .state.unknown { color: #7a90a8; background: #f0f4f8; }
+    .timer { font-size: .85rem; font-weight: 600; min-height: 1.2em; color: #4a6080; }
+    .detail { font-size: .72rem; color: #aabbc8; max-width: 240px; text-align: center; }
+    .history { margin-top: 2rem; }
+    .history h2 { font-size: 1rem; font-weight: 700; margin-bottom: .8rem; letter-spacing: -.01em; }
+    .filters { display: flex; gap: .4rem; margin-bottom: .8rem; flex-wrap: wrap; }
+    .filters button { border: 1px solid #d0dce8; background: #fff; border-radius: 999px; padding: .25rem .8rem;
+                      font-size: .8rem; color: #4a6080; cursor: pointer; }
+    .filters button.on { background: #2e7dd4; border-color: #2e7dd4; color: #fff; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: .85rem; white-space: nowrap; }
+    th { text-align: left; color: #7a90a8; font-weight: 600; padding: .3rem .6rem; border-bottom: 1px solid #e0e8f0; }
+    td { padding: .35rem .6rem; border-bottom: 1px solid #f0f4f8; }
+    tr:last-child td { border-bottom: none; }
+    .ev-left { color: #c0392b; font-weight: 700; }
+    .ev-returned { color: #1a7a4a; font-weight: 700; }
+    .dur { color: #7a90a8; }
+    .est { font-size: .7rem; color: #b07a00; background: #fff6dc; border-radius: 4px; padding: 0 .3rem; margin-left: .3rem; }
+    a.clip { font-size: .8rem; color: #2e7dd4; text-decoration: none; }
+    a.clip:hover { text-decoration: underline; }
+    #empty { color: #7a90a8; font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <h1>Vehicles</h1>
+  <div class="cards" id="cards"></div>
+  <div class="history" id="history" style="display:none">
+    <h2>History</h2>
+    <div class="filters" id="filters"></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Vehicle</th><th>Event</th><th>Time</th><th>Duration</th><th></th></tr></thead>
+      <tbody id="history-body"></tbody>
+    </table></div>
+  </div>
+  <p id="empty" style="display:none">No vehicle comings or goings recorded yet.</p>
+<script>
+function showNetworkError(msg) {
+  let el = document.getElementById('_net_err');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = '_net_err';
+    el.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#b00;color:#fff;padding:8px 16px;z-index:9999;font-size:14px;text-align:center';
+    document.body.prepend(el);
+  }
+  el.textContent = '\\u26a0 Could not load vehicles: ' + msg;
+}
+function clearNetworkError() { const el = document.getElementById('_net_err'); if (el) el.remove(); }
+async function fetchJSON(url) {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText}`);
+    const d = await r.json(); clearNetworkError(); return d;
+  } catch (e) { showNetworkError(e.message); throw e; }
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtTs(ts) {  // server sends ISO 8601 with offset
+  return new Date(ts).toLocaleString([], {weekday: 'short', month: 'short', day: 'numeric',
+                                          hour: 'numeric', minute: '2-digit', second: '2-digit'});
+}
+function fmt(ms) {
+  const s = Math.floor(ms / 1000), d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600),
+        m = Math.floor(s % 3600 / 60), sc = s % 60;
+  if (d) return `${d}d ${h}h ${m}m`;
+  if (h) return `${h}h ${m}m ${sc}s`;
+  if (m) return `${m}m ${sc}s`;
+  return `${sc}s`;
+}
+let vehicles = [], filter = null;
+function tick() {
+  for (const v of vehicles) {
+    const el = document.getElementById(`timer-${v.vehicle}`);
+    if (!el || !v.since) continue;
+    const ms = Date.now() - new Date(v.since).getTime();
+    el.textContent = (v.status === 'away' ? 'Gone for ' : 'Home for ') + fmt(ms);
+  }
+}
+function renderHistory() {
+  const rows = [];
+  for (const v of vehicles) if (!filter || filter === v.vehicle)
+    for (const e of v.events) rows.push({...e, label: v.label});
+  rows.sort((a, b) => new Date(b.ts) - new Date(a.ts));
+  document.getElementById('history-body').innerHTML = rows.map(e => `
+    <tr>
+      <td>${esc(e.label)}</td>
+      <td class="ev-${e.event}">${e.event === 'left' ? 'LEFT' : 'RETURNED'}</td>
+      <td>${esc(fmtTs(e.ts))}${e.estimated ? '<span class="est" title="time estimated: footage gap">estimated</span>' : ''}</td>
+      <td class="dur">${esc(e.duration)}</td>
+      <td>${e.clip ? `<a class="clip" href="/api/camera/events/${e.id}/clip" target="_blank">clip</a>` : ''}</td>
+    </tr>`).join('');
+  document.getElementById('filters').innerHTML =
+    [`<button class="${filter ? '' : 'on'}" onclick="setFilter(null)">All</button>`,
+     ...vehicles.filter(v => v.events.length).map(v =>
+       `<button class="${filter === v.vehicle ? 'on' : ''}" onclick="setFilter('${esc(v.vehicle)}')">${esc(v.label)}</button>`)].join('');
+}
+function setFilter(v) { filter = v; renderHistory(); }
+async function load() {
+  vehicles = await fetchJSON('/api/vehicles');
+  if (!vehicles.some(v => v.events.length)) document.getElementById('empty').style.display = '';
+  document.getElementById('cards').innerHTML = vehicles.map(v => `
+    <div class="card">
+      <div class="name">${esc(v.label)}</div>
+      ${v.door ? `<div class="door">${esc(v.door)}</div>` : ''}
+      <div class="state ${esc(v.status)}">${esc(v.status.toUpperCase())}</div>
+      <div class="timer" id="timer-${esc(v.vehicle)}"></div>
+      ${v.detail ? `<div class="detail">${esc(v.detail)}</div>` : ''}
+    </div>`).join('');
+  if (vehicles.some(v => v.events.length)) {
+    document.getElementById('history').style.display = '';
+    renderHistory();
+  }
+  tick();
+}
+load();
+setInterval(tick, 1000);
+setInterval(() => load().catch(() => {}), 30000);
+</script>
+</body>
+</html>"""
+
+
+@app.get("/vehicles")
+def vehicles_page():
+    return Response(_VEHICLES_PAGE, mimetype="text/html")
 
 
 # Water chemistry
