@@ -326,6 +326,10 @@ def identify(photo: bytes, timeout: float = 120.0) -> tuple[dict | None, str | N
 PHOTO_HEIGHT = 0.6   # alert photo height, as a fraction of the frame
 PHOTO_ASPECT = 0.9   # width / height: near-square, so it fills a portrait phone
                      # screen without zooming in so far it turns to mush
+NOTIFY_ZOOM  = 3     # the push attachment is cut this much tighter around the
+                     # vehicle: notifications show the image fit-to-width, and on
+                     # the Apple Watch the junction-sized vehicle was too small
+                     # (user, 12/13). The app background uses the stored photo.
 
 
 def _peak_sample(ep: Episode) -> dict:
@@ -441,7 +445,8 @@ def send_alert(conn, alert_id: int, log=print) -> bool:
             f" (couldn't identify it: {row['detail']})" if row["detail"] else "")
     try:
         ok = _push.send_notification(title, body,
-                                     image_path=f"/api/driveway-alerts/{alert_id}/image.jpg",
+                                     image_path=f"/api/driveway-alerts/{alert_id}/image.jpg"
+                                                f"?zoom={NOTIFY_ZOOM}",
                                      thread_id="driveway")
     except Exception as e:                 # never let a push failure stop the watcher
         log(f"[driveway] push for alert {alert_id} failed: {e}")

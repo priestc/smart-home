@@ -6871,14 +6871,40 @@ def api_driveway_alerts():
 
 @app.get("/api/driveway-alerts/<int:alert_id>/image.jpg")
 def api_driveway_alert_image(alert_id):
-    """The photo for an alert -- also fetched by the iOS notification extension
-    to show it in the push banner."""
+    """The photo for an alert (the app's background uses it as-is).
+
+    ?zoom=N (1-6) returns a crop N times tighter, centered on the vehicle
+    (focus_x/focus_y) -- the notification attachment uses this so the vehicle
+    fills a small screen like the Apple Watch."""
     with _conn() as conn:
-        row = conn.execute("SELECT image FROM driveway_alerts WHERE id=?",
+        row = conn.execute("SELECT image, focus_x, focus_y FROM driveway_alerts WHERE id=?",
                            (alert_id,)).fetchone()
     if row is None or row["image"] is None:
         return ("No image for this alert.", 404)
-    return Response(row["image"], mimetype="image/jpeg",
+    data = row["image"]
+    try:
+        zoom = float(request.args.get("zoom", 1))
+    except ValueError:
+        return ("zoom must be a number", 400)
+    zoom = max(1.0, min(6.0, zoom))
+    if zoom > 1:
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return ("Stored alert image could not be decoded.", 500)
+        h, w = img.shape[:2]
+        cw, ch = int(w / zoom), int(h / zoom)
+        cx = (row["focus_x"] if row["focus_x"] is not None else 0.5) * w
+        cy = (row["focus_y"] if row["focus_y"] is not None else 0.5) * h
+        x0 = int(min(max(0, cx - cw / 2), w - cw))
+        y0 = int(min(max(0, cy - ch / 2), h - ch))
+        ok, buf = cv2.imencode(".jpg", img[y0:y0 + ch, x0:x0 + cw],
+                               [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            return ("Could not encode the zoomed image.", 500)
+        data = buf.tobytes()
+    return Response(data, mimetype="image/jpeg",
                     headers={"Cache-Control": "max-age=86400"})
 
 
