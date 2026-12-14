@@ -173,6 +173,17 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS driveway_alerts_ts ON driveway_alerts (ts DESC)")
+    # Garage cars (smart_home/garage_auto.py): whether each garage car is home
+    # or away. Only an away car's door can be auto-opened, and only for that car.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS garage_cars (
+            car     TEXT PRIMARY KEY,
+            door    TEXT NOT NULL,
+            status  TEXT NOT NULL,
+            since   TEXT,
+            detail  TEXT
+        )
+    """)
     # focus_x/focus_y: the vehicle's normalized position in the photo, which
     # the iOS app centers on screen.
     # night: 1 if it happened in the dark (the push uses a wider zoom then).

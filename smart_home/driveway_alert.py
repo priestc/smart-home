@@ -659,6 +659,8 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
         return
     conn = open_db(db_path)
     tracker = AlertTracker(cam, pts)
+    from smart_home.garage_auto import GarageAuto
+    garage = GarageAuto(db_path, cam, log)
     log(f"[driveway] watching {cam['name']}/{cfg['zone']} for vehicles pulling in "
         f"(own vehicle zone: {cfg.get('own_vehicle_zone')}"
         + ("; TEST: alerting own vehicles too" if cfg.get("alert_own_vehicles") else "") + ")")
@@ -679,8 +681,13 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
                 if img is None:
                     log("[driveway] could not decode camera frame")
                 else:
+                    try:
+                        garage.feed(t0, img, jpg)
+                    except Exception as e:     # never stop the alerter; surface it
+                        log(f"[garage-auto] error: {type(e).__name__}: {e}")
                     ep = tracker.feed(t0, img, jpg)
                     if ep is not None:
+                        garage.on_episode(ep.direction, ep.start, ep.end)
                         aid = process_episode(conn, ep, cfg, cam, log)
                         row = conn.execute("SELECT status FROM driveway_alerts WHERE id=?",
                                            (aid,)).fetchone()

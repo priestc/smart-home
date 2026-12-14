@@ -497,6 +497,41 @@ def driveway_alert_replay(clip, db, reverse, start, save, notify):
         click.echo(f"Saved driveway_alerts rows: {ids}")
 
 
+@main.command("garage-cars")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--set", "set_", default=None, metavar="CAR=home|away",
+              help="Correct a car's state by hand, e.g. --set GV80=home.")
+def garage_cars(db, set_):
+    """Show (or correct) whether each garage car is home or away.
+
+    Only an away car's door can be auto-opened by the camera."""
+    from smart_home import garage_auto as _ga
+    cfg = _ga.load_config()
+    conn = open_db(db)
+    if set_:
+        car, _, status = set_.partition("=")
+        door = next((c["door"] for c in cfg["cars"] if c["car"] == car), None)
+        if door is None or status not in ("home", "away"):
+            raise click.UsageError(f"expected CAR=home|away with CAR one of "
+                                   f"{', '.join(c['car'] for c in cfg['cars'])}")
+        _ga.set_car(conn, car, door, status, "set by hand (smart-home garage-cars)", log=click.echo)
+    for car, st in _ga.car_states(conn, cfg).items():
+        click.echo(f"  {car:6} {st['status']:5} since {st.get('since') or '-':19}  {st.get('detail') or ''}")
+
+
+@main.command("garage-auto-replay")
+@click.argument("clip", type=click.Path(exists=True, dir_okay=False))
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--start", required=True, help="Clip's first wall-clock time, 'YYYY-MM-DD HH:MM:SS'.")
+@click.option("--away", default="DB11,GV80", show_default=True,
+              help="Cars to treat as away during the replay.")
+def garage_auto_replay(clip, db, start, away):
+    """Run a recorded clip through the camera garage-opener (never touches a door)."""
+    from smart_home import garage_auto as _ga
+    out = _ga.replay(clip, db, start, [a for a in away.split(",") if a], log=click.echo)
+    click.echo(f"Decisions: {out or 'none (no motion past the arch, or no car away)'}")
+
+
 @main.command("driveway-alerts")
 @click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
 @click.option("--limit", "-n", default=20, show_default=True, help="Number to show.")
@@ -1673,111 +1708,10 @@ def monitor(duration, verbose, db, no_db):
 
     scanner_ref: list = []
 
-    # Tracks which presence devices have already had their auto-open fired this
-    # "home" episode. Reset to empty when the device goes "away" again.
-    _auto_open_done: set[str] = set()
-
-    # Tracks which garage door names were auto-closed on departure so that only
-    # those doors are re-opened on arrival (not doors the user left open manually).
-    # Persisted to disk so service restarts don't lose the state mid-trip.
-    _saved_status = _presence.load_state()
-    _anyone_away = any(
-        v.get("status") == "away" for v in _saved_status.values()
-    )
-    _auto_closed_doors: set[str] = (
-        _garage.load_auto_closed() if _anyone_away else set()
-    )
-
-    # Doors currently in an active presence-tracking window: opened (likely a
-    # departure) and not yet reopened (a return). Active iPhone pinging
-    # (check_iphone_network / check_iphone_bluetooth) only runs while this set
-    # is non-empty — that's the only time we actually need to know where the
-    # phone is — so the phone isn't pinged 24/7 just to sit idle at home.
-    # Seeded from _auto_closed_doors: those doors are, by definition, closed
-    # and waiting for a return, so tracking should resume for them too.
-    _ping_active_doors: set[str] = set(_auto_closed_doors)
-
-    # Timestamp of when each door was last auto-opened on arrival.
-    # Auto-close is suppressed for 10 minutes after an auto-open so that a brief
-    # connectivity drop while pulling into the garage doesn't immediately close it.
-    _auto_opened_at: dict[str, datetime.datetime] = {}
-    AUTO_OPEN_LOCKOUT = datetime.timedelta(minutes=10)
-
-    # iPhone presence signal timeouts.
-    # Device is "home" if either BLE or network has been seen within its timeout.
-    # Device is "away" only when both signals are absent.
-    IPHONE_BLE_TIMEOUT = datetime.timedelta(seconds=45)
-    IPHONE_NET_TIMEOUT = datetime.timedelta(seconds=30)
-
-    # In-memory last-seen timestamps; keyed by device name.
-    # Seeded from saved state so a service restart doesn't falsely mark devices away.
-    iphone_ble_last_seen: dict[str, datetime.datetime] = {}
-    iphone_net_last_seen: dict[str, datetime.datetime] = {}
-    for _sname, _sentry in _saved_status.items():
-        for _key, _dest in (("ble_last_seen", iphone_ble_last_seen), ("net_last_seen", iphone_net_last_seen)):
-            _ts = _sentry.get(_key)
-            if _ts:
-                try:
-                    _dest[_sname] = datetime.datetime.fromisoformat(_ts)
-                except ValueError:
-                    pass
-
-    # {bluetooth_name: device_name} — rebuilt whenever devices are reloaded.
-    # Allows on_device() to match BLE advertisements to registered iPhones.
-    _iphone_devices_cache: dict[str, dict] = _presence.load_iphone_devices()
-    _bt_name_map: dict[str, str] = {
-        info.get("bluetooth_name", ""): name
-        for name, info in _iphone_devices_cache.items()
-        if info.get("bluetooth_name")
-    }
-
-    async def _auto_open_on_arrival(name: str) -> None:
-        loop = asyncio.get_running_loop()
-        log_ts = datetime.datetime.now().strftime("%H:%M:%S")
-        click.echo(f"[{log_ts}] Presence: {name} arrived — checking auto-open garages")
-        for g in _garage.load_config():
-            if not g.get("auto"):
-                continue
-            configured = g.get("presence_device")
-            if configured and configured != name:
-                continue
-            gname, ip, pulse = g["name"], g["ip"], g.get("pulse_seconds", 0.5)
-            if gname not in _auto_closed_doors:
-                click.echo(f"[{log_ts}] Skipping '{gname}' — not auto-closed on departure")
-                continue
-            try:
-                status = await loop.run_in_executor(None, _garage.get_status, ip)
-                if status.get("door_closed") is True:
-                    await loop.run_in_executor(None, _garage.trigger, ip, pulse)
-                    _auto_closed_doors.discard(gname)
-                    _garage.save_auto_closed(_auto_closed_doors)
-                    _auto_opened_at[gname] = datetime.datetime.now()
-                    log_ts = datetime.datetime.now().strftime("%H:%M:%S")
-                    click.echo(f"[{log_ts}] Auto-opened garage '{gname}' ({name} arrived)")
-                    _push.send_notification(
-                        title="Garage opening",
-                        body=f"Auto-opening '{gname}' — {name} arrived",
-                    )
-            except Exception as e:
-                click.echo(f"[{log_ts}] Auto-open failed for '{gname}': {e}")
-
-    def _fire_auto_open(name: str) -> None:
-        if name in _auto_open_done:
-            return
-        _auto_open_done.add(name)
-        try:
-            asyncio.get_running_loop().create_task(_auto_open_on_arrival(name))
-        except RuntimeError:
-            _auto_open_done.discard(name)
-
     def on_device(device, adv):
         now = datetime.datetime.now()
         last_ble_activity["ts"] = now
         ble_name = device.name or adv.local_name or ""
-
-        # Match BLE advertisement against registered iPhone bluetooth names.
-        if ble_name and ble_name in _bt_name_map:
-            iphone_ble_last_seen[_bt_name_map[ble_name]] = now
 
         if is_ble_yc01(device, adv):
             curr_upper = device.address.upper()
@@ -1796,230 +1730,10 @@ def monitor(duration, verbose, db, no_db):
                     for uuid, svc_data in adv.service_data.items():
                         click.echo(f"  service_data[{uuid}] = {svc_data.hex()}")
 
-    async def _verify_and_retry_close(door_name: str, ip: str, pulse: float, device_name: str) -> None:
-        """Poll every 30s after auto-close; re-trigger if still open. Gives up after 3 retries."""
-        loop = asyncio.get_running_loop()
-        max_retries = 3
-        for attempt in range(max_retries + 1):
-            await asyncio.sleep(30)
-            now = datetime.datetime.now()
-            is_home = _presence.load_state().get(device_name, {}).get("status") == "home"
-            if is_home:
-                ts = now.strftime("%H:%M:%S")
-                click.echo(f"[{ts}] Verify-close aborted for '{door_name}' — device returned home")
-                return
-            try:
-                status = await loop.run_in_executor(None, _garage.get_status, ip)
-                ts = datetime.datetime.now().strftime("%H:%M:%S")
-                if status.get("door_closed") is True:
-                    click.echo(f"[{ts}] Verified closed: garage '{door_name}'")
-                    _push.send_notification(
-                        title="Garage door closed",
-                        body=f"'{door_name}' is now closed",
-                    )
-                    return
-                elif attempt < max_retries:
-                    click.echo(f"[{ts}] Garage '{door_name}' still open — retrying close ({attempt + 1}/{max_retries})")
-                    await loop.run_in_executor(None, _garage.trigger, ip, pulse)
-                else:
-                    click.echo(f"[{ts}] Gave up closing '{door_name}' after {max_retries} retries")
-                    _push.send_notification(
-                        title="Garage door left open",
-                        body=f"Could not confirm '{door_name}' closed — please check manually",
-                    )
-            except Exception as e:
-                ts = datetime.datetime.now().strftime("%H:%M:%S")
-                click.echo(f"[{ts}] Verify-close check failed for '{door_name}': {e}")
-
-    def _seed_presence_tracking(presence_device: str | None) -> None:
-        """Mark relevant device(s) as 'seen now' when a tracking window opens.
-
-        Without this, resuming pinging after a long idle period would see a
-        stale last-seen timestamp, time out immediately, and misreport the
-        person as 'away' the instant they open the door to leave.
-        """
-        now = datetime.datetime.now()
-        names = [presence_device] if presence_device else list(_iphone_devices_cache.keys())
-        for n in names:
-            iphone_ble_last_seen[n] = now
-            iphone_net_last_seen[n] = now
-
-    async def check_iphone_network():
-        """Ping each registered iPhone's local IP every 10s, but only while a
-        garage door is open and we're waiting to detect departure/return
-        (see _ping_active_doors); idle otherwise to avoid draining battery."""
-        import subprocess as _sp
-        loop = asyncio.get_running_loop()
-        while True:
-            if not _ping_active_doors:
-                await asyncio.sleep(5)
-                continue
-            # Reload and refresh the BLE name map in case devices changed.
-            _iphone_devices_cache.clear()
-            _iphone_devices_cache.update(_presence.load_iphone_devices())
-            _bt_name_map.clear()
-            _bt_name_map.update({
-                info.get("bluetooth_name", ""): name
-                for name, info in _iphone_devices_cache.items()
-                if info.get("bluetooth_name")
-            })
-            for name, info in list(_iphone_devices_cache.items()):
-                ip = info.get("local_ip", "")
-                if not ip:
-                    continue
-                try:
-                    result = await loop.run_in_executor(
-                        None,
-                        lambda _ip=ip: _sp.run(
-                            ["ping", "-c", "1", "-W", "1", _ip],
-                            capture_output=True,
-                        ),
-                    )
-                    if result.returncode == 0:
-                        iphone_net_last_seen[name] = datetime.datetime.now()
-                except Exception:
-                    pass
-            await asyncio.sleep(10)
-
-    async def check_iphone_bluetooth():
-        """Detect iPhones in BT Classic range via hcitool name (no root needed)."""
-        import subprocess as _sp
-        import re as _re
-        loop = asyncio.get_running_loop()
-
-        def _normalize(s: str) -> str:
-            return _re.sub(r"[^a-z0-9]", "", s.lower())
-
-        def _get_paired_macs() -> dict[str, str]:
-            r = _sp.run(["bluetoothctl", "devices"], capture_output=True, text=True, timeout=5)
-            result = {}
-            for line in r.stdout.splitlines():
-                parts = line.strip().split(" ", 2)
-                if len(parts) == 3 and parts[0] == "Device":
-                    result[parts[2]] = parts[1]
-            return result
-
-        def _find_mac(bt_name: str, paired: dict[str, str]) -> str | None:
-            if not bt_name:
-                return None
-            if bt_name in paired:
-                return paired[bt_name]
-            norm = _normalize(bt_name)
-            # normalized exact (handles apostrophes, hyphens: "Chriss-iPhone" == "chris's iPhone")
-            for name, mac in paired.items():
-                if _normalize(name) == norm:
-                    return mac
-            # normalized substring fallback ("iPhone" inside "chris's iPhone")
-            for name, mac in paired.items():
-                if norm and norm in _normalize(name):
-                    return mac
-            return None
-
-        while True:
-            if not _ping_active_doors:
-                await asyncio.sleep(5)
-                continue
-            try:
-                paired = await loop.run_in_executor(None, _get_paired_macs)
-                for dev_name, info in list(_iphone_devices_cache.items()):
-                    mac = _find_mac(info.get("bluetooth_name", ""), paired)
-                    if not mac:
-                        continue
-                    r = await loop.run_in_executor(
-                        None,
-                        lambda _m=mac: _sp.run(
-                            ["timeout", "3", "hcitool", "name", _m],
-                            capture_output=True, text=True,
-                        ),
-                    )
-                    if r.returncode == 0 and r.stdout.strip():
-                        iphone_ble_last_seen[dev_name] = datetime.datetime.now()
-            except Exception as e:
-                click.echo(f"[BT] check_iphone_bluetooth error: {e}")
-            await asyncio.sleep(15)
-
-    async def check_iphone_presence():
-        """Mark devices home/away based on BLE + network signals; away only when both absent."""
-        while True:
-            await asyncio.sleep(15)
-            if not _ping_active_doors:
-                continue
-            now = datetime.datetime.now()
-            if not _iphone_devices_cache:
-                continue
-            state = _presence.load_state()
-            changed = False
-            for name in list(_iphone_devices_cache.keys()):
-                entry = state.get(name, {})
-                old_status = entry.get("status", "unknown")
-
-                ble_last = iphone_ble_last_seen.get(name)
-                net_last = iphone_net_last_seen.get(name)
-                ble_present = ble_last is not None and (now - ble_last) < IPHONE_BLE_TIMEOUT
-                net_present = net_last is not None and (now - net_last) < IPHONE_NET_TIMEOUT
-                new_status = "home" if (ble_present or net_present) else "away"
-
-                if new_status != old_status:
-                    ts = now.strftime("%H:%M:%S")
-                    signals = f"ble={'✓' if ble_present else '✗'} net={'✓' if net_present else '✗'}"
-                    click.echo(f"[{ts}] Presence: {name} is {new_status} ({signals})")
-                    if new_status == "away":
-                        _auto_open_done.discard(name)
-                        _auto_closed_doors.clear()
-                        for g in _garage.load_config():
-                            configured = g.get("presence_device")
-                            if g.get("auto") and (not configured or configured == name):
-                                gname = g["name"]
-                                opened_at = _auto_opened_at.get(gname)
-                                if opened_at and (now - opened_at) < AUTO_OPEN_LOCKOUT:
-                                    remaining = int((AUTO_OPEN_LOCKOUT - (now - opened_at)).total_seconds() / 60)
-                                    click.echo(f"[{ts}] Skipping auto-close for '{gname}' — within {AUTO_OPEN_LOCKOUT.seconds // 60}min lockout after auto-open ({remaining}min remaining)")
-                                    continue
-                                try:
-                                    door_status = _garage.get_status(g["ip"])
-                                    if door_status.get("door_closed") is False:
-                                        _garage.trigger(g["ip"], g.get("pulse_seconds", 0.5))
-                                        _auto_closed_doors.add(gname)
-                                        _garage.save_auto_closed(_auto_closed_doors)
-                                        click.echo(f"[{ts}] Auto-closing garage '{gname}' ({name} left)")
-                                        asyncio.get_running_loop().create_task(
-                                            _verify_and_retry_close(gname, g["ip"], g.get("pulse_seconds", 0.5), name)
-                                        )
-                                except Exception as e:
-                                    click.echo(f"[{ts}] Auto-close failed for '{gname}': {e}")
-                    else:
-                        _fire_auto_open(name)
-                    _presence.append_history({
-                        "ts": now.strftime("%Y-%m-%d %H:%M:%S"),
-                        "ble_name": name,
-                        "label": name,
-                        "status": new_status,
-                    })
-
-                # Always persist signal timestamps so the web UI can show them.
-                candidates = [t for t in [ble_last, net_last] if t is not None]
-                new_ble_last = ble_last.isoformat() if ble_last else None
-                new_net_last = net_last.isoformat() if net_last else None
-                if (new_status != old_status
-                        or entry.get("ble_last_seen") != new_ble_last
-                        or entry.get("net_last_seen") != new_net_last):
-                    entry = dict(entry)
-                    entry["name"] = name
-                    entry["status"] = new_status
-                    entry["last_seen"] = max(candidates).isoformat() if candidates else entry.get("last_seen")
-                    entry["ble_last_seen"] = new_ble_last
-                    entry["net_last_seen"] = new_net_last
-                    state[name] = entry
-                    changed = True
-            if changed:
-                _presence.save_state(state)
-
     conn = None if no_db else open_db(db)
     if conn:
         click.echo(f"Logging to {db}")
     _reboot.check_for_reboot(None if no_db else db)
-    if _iphone_devices_cache:
-        click.echo(f"Tracking iPhone presence for: {', '.join(_iphone_devices_cache.keys())}")
 
     # Load hourly records from DB:
     # {label_key: {hour_of_day: {temp_max, temp_min, humi_max, humi_min}}}
@@ -2951,18 +2665,6 @@ def monitor(duration, verbose, db, no_db):
                         if door_closed is False:
                             _door_opened_at[name] = now
                             _door_open_alerted_at.pop(name, None)
-                            # Toggle the presence-tracking window for auto doors:
-                            # first open after idle = likely departure, start
-                            # tracking; the next open (after an auto-close) =
-                            # the return, stop tracking.
-                            if g.get("auto"):
-                                if name in _ping_active_doors:
-                                    _ping_active_doors.discard(name)
-                                    click.echo(f"[{log_ts}] Presence tracking stopped — '{name}' reopened")
-                                else:
-                                    _ping_active_doors.add(name)
-                                    _seed_presence_tracking(g.get("presence_device"))
-                                    click.echo(f"[{log_ts}] Presence tracking started — '{name}' opened")
                         else:
                             _door_opened_at.pop(name, None)
                             _door_open_alerted_at.pop(name, None)
@@ -3072,7 +2774,7 @@ def monitor(duration, verbose, db, no_db):
 
     click.echo("Monitoring BLE devices... (Ctrl+C to stop)")
     try:
-        extra = [snapshot_loop(), check_events_loop(), process_stats_loop(), garage_door_loop(), db_size_loop(), gas_price_loop(), gmail_bill_loop(), softener_salt_loop(), solar_loop(), email_archive_loop(), check_iphone_network(), check_iphone_bluetooth(), check_iphone_presence(), ble_watchdog_loop()]
+        extra = [snapshot_loop(), check_events_loop(), process_stats_loop(), garage_door_loop(), db_size_loop(), gas_price_loop(), gmail_bill_loop(), softener_salt_loop(), solar_loop(), email_archive_loop(), ble_watchdog_loop()]
         if cameras_cfg:
             extra.append(camera_vitals_loop())
         if ecobee_cfg:
