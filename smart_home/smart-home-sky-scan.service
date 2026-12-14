@@ -1,0 +1,8 @@
+[Unit]
+Description=Smart Home night-sky scan: find meteors in last night's window-camera footage
+
+[Service]
+Type=oneshot
+Nice=15
+TimeoutStartSec=7200
+ExecStart=%h/.local/bin/smart-home sky-scan

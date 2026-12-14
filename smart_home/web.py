@@ -113,6 +113,7 @@ _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/camera/zones": ("Zones", "/camera"),
     "/garage": ("Garage Door", "/"),
     "/vehicles": ("Vehicles", "/"),
+    "/night-sky": ("Night Sky", "/"),
     "/gpu": ("GPU Temperatures", "/"),
     "/rssi": ("Bluetooth Signal", "/"),
     "/water-chemistry": ("Water Chemistry", "/"),
@@ -5383,6 +5384,7 @@ for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-wid
     <a href="/camera"            class="chart-link"><span class="cl-title">Cameras</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/garage"            class="chart-link"><span class="cl-title">Garage Door</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/vehicles"          class="chart-link"><span class="cl-title">Vehicles</span><span class="cl-arrow">&#8594;</span></a>
+    <a href="/night-sky"         class="chart-link"><span class="cl-title">Night Sky</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/cost-of-living"    class="chart-link"><span class="cl-title">Cost of Living</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/email-archive"     class="chart-link"><span class="cl-title">Email Archive</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/solar"             class="chart-link"><span class="cl-title">Solar</span><span class="cl-arrow">&#8594;</span></a>
@@ -9060,6 +9062,205 @@ setInterval(() => load().catch(() => {}), 30000);
 @app.get("/vehicles")
 def vehicles_page():
     return Response(_VEHICLES_PAGE, mimetype="text/html")
+
+
+# Night sky: meteors (etc.) found in the window camera's overnight footage
+# ---------------------------------------------------------------------------
+
+@app.get("/api/night-sky/nights")
+def api_night_sky_nights():
+    with _conn() as conn:
+        rows = conn.execute("SELECT * FROM sky_scans ORDER BY night DESC").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["errors"] = json.loads(d["errors"]) if d.get("errors") else []
+        out.append(d)
+    return jsonify(out)
+
+
+@app.get("/api/night-sky/events")
+def api_night_sky_events():
+    night = request.args.get("night")
+    q = ("SELECT id, night, ts, kind, duration_s, x, y, length_px, peak, frames, notes, "
+         "clip_path IS NOT NULL AS has_clip, image_path IS NOT NULL AS has_image FROM sky_events")
+    with _conn() as conn:
+        rows = (conn.execute(q + " WHERE night=? ORDER BY ts DESC", (night,)) if night
+                else conn.execute(q + " ORDER BY ts DESC")).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+def _sky_file(event_id: int, col: str, mimetype: str):
+    import os as _os
+    from flask import send_file
+    with _conn() as conn:
+        row = conn.execute(f"SELECT {col} AS p FROM sky_events WHERE id=?", (event_id,)).fetchone()
+    if row is None or not row["p"]:
+        return ("Nothing saved for this sky event.", 404)
+    p = row["p"]
+    if not _os.path.abspath(p).startswith(_RECORDINGS_BASE + _os.sep) or not _os.path.isfile(p):
+        return ("File is missing.", 404)
+    return send_file(p, mimetype=mimetype, conditional=True)
+
+
+@app.get("/api/night-sky/events/<int:event_id>/image.jpg")
+def api_night_sky_image(event_id):
+    return _sky_file(event_id, "image_path", "image/jpeg")
+
+
+@app.get("/api/night-sky/events/<int:event_id>/clip")
+def api_night_sky_clip(event_id):
+    return _sky_file(event_id, "clip_path", "video/mp4")
+
+
+_NIGHT_SKY_PAGE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Night Sky &mdash; Smart Home</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #0d1424; color: #dbe4f3; padding: 1.5rem; }
+    ._bc { background: #16203a !important; border-color: #24304d !important; }
+    ._bc a { color: #7fb2ff !important; } ._bc span { color: #dbe4f3 !important; }
+    h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: .3rem; letter-spacing: -.02em; }
+    .sub { font-size: .85rem; color: #8597b5; margin-bottom: 1.2rem; }
+    .stats { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.6rem; }
+    .stat { background: #16203a; border: 1px solid #24304d; border-radius: 14px; padding: 1rem 1.3rem; min-width: 150px; }
+    .stat .v { font-size: 1.7rem; font-weight: 800; color: #fff; font-variant-numeric: tabular-nums; }
+    .stat .l { font-size: .75rem; color: #8597b5; text-transform: uppercase; letter-spacing: .06em; margin-top: .2rem; }
+    h2 { font-size: 1rem; font-weight: 700; margin: 1.4rem 0 .7rem; }
+    table { width: 100%; border-collapse: collapse; font-size: .85rem; white-space: nowrap; }
+    th { text-align: left; color: #8597b5; font-weight: 600; padding: .35rem .6rem; border-bottom: 1px solid #24304d; }
+    td { padding: .4rem .6rem; border-bottom: 1px solid #1a2542; font-variant-numeric: tabular-nums; }
+    tr.night-row { cursor: pointer; }
+    tr.night-row:hover td, tr.night-row.on td { background: #1a2746; }
+    .bar { display: inline-block; height: 8px; background: #7fb2ff; border-radius: 4px; vertical-align: middle; }
+    .err { color: #ff9a7a; font-size: .75rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .9rem; }
+    .met { background: #16203a; border: 1px solid #24304d; border-radius: 12px; overflow: hidden; }
+    .met img { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; background: #000; cursor: zoom-in; }
+    .met .noimg { width: 100%; aspect-ratio: 16/9; display: flex; align-items: center; justify-content: center;
+                  color: #8597b5; font-size: .8rem; background: #000; }
+    .met .info { padding: .55rem .7rem; font-size: .8rem; display: flex; justify-content: space-between; gap: .5rem; }
+    .met .t { font-weight: 700; color: #fff; }
+    .met .m { color: #8597b5; }
+    .met a { color: #7fb2ff; text-decoration: none; }
+    .met a:hover { text-decoration: underline; }
+    .kind { font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; color: #ffd27f; }
+    .filter { font-size: .8rem; color: #8597b5; margin-bottom: .6rem; }
+    .filter button { background: none; border: 1px solid #24304d; color: #7fb2ff; border-radius: 999px;
+                     padding: .15rem .7rem; margin-left: .4rem; cursor: pointer; }
+    #empty { color: #8597b5; }
+    #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.9); display: none; align-items: center;
+                justify-content: center; z-index: 50; cursor: zoom-out; }
+    #lightbox img, #lightbox video { max-width: 95vw; max-height: 90vh; }
+  </style>
+</head>
+<body>
+  <h1>Night Sky</h1>
+  <p class="sub">Meteors the window camera caught, found each morning by scanning the night's footage.</p>
+  <div class="stats" id="stats"></div>
+  <p id="empty" style="display:none">No nights scanned yet. Run <code>smart-home sky-scan --night all</code> on the server.</p>
+  <div id="nights-wrap" style="display:none">
+    <h2>Nights</h2>
+    <table>
+      <thead><tr><th>Night of</th><th>Dark footage</th><th>Meteors</th><th></th><th>Scanned</th></tr></thead>
+      <tbody id="nights"></tbody>
+    </table>
+  </div>
+  <h2 id="events-h" style="display:none">Log</h2>
+  <div class="filter" id="filter"></div>
+  <div class="grid" id="events"></div>
+  <div id="lightbox" onclick="this.style.display='none'; this.innerHTML=''"></div>
+<script>
+function showNetworkError(msg) {
+  let el = document.getElementById('_net_err');
+  if (!el) {
+    el = document.createElement('div'); el.id = '_net_err';
+    el.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#b00;color:#fff;padding:8px 16px;z-index:9999;font-size:14px;text-align:center';
+    document.body.prepend(el);
+  }
+  el.textContent = '\\u26a0 Could not load the night sky log: ' + msg;
+}
+async function fetchJSON(url) {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText}`);
+    return await r.json();
+  } catch (e) { showNetworkError(e.message); throw e; }
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const fmtNight = d => new Date(d + 'T12:00:00').toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'});
+const fmtTime = ts => new Date(ts).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'});
+const fmtDateTime = ts => new Date(ts).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+let nights = [], selected = null;
+
+function hours(a, b) {
+  if (!a || !b) return '';
+  const h = (new Date(b) - new Date(a)) / 3600000 + 5 / 60;
+  return `${h.toFixed(1)} h (${fmtTime(a)} – ${fmtTime(b)})`;
+}
+function renderNights() {
+  const max = Math.max(1, ...nights.map(n => n.meteors || 0));
+  document.getElementById('nights').innerHTML = nights.map(n => `
+    <tr class="night-row ${selected === n.night ? 'on' : ''}" onclick="selectNight('${n.night}')">
+      <td>${esc(fmtNight(n.night))}</td>
+      <td>${esc(hours(n.dark_from, n.dark_to))}${n.errors.length ? `<div class="err">${n.errors.length} damaged segment(s)</div>` : ''}</td>
+      <td><b>${n.meteors}</b></td>
+      <td style="width:35%"><span class="bar" style="width:${(100 * (n.meteors || 0) / max).toFixed(1)}%"></span></td>
+      <td style="color:#8597b5">${esc(fmtDateTime(n.scanned_at))}</td>
+    </tr>`).join('');
+}
+async function selectNight(n) {
+  selected = selected === n ? null : n;
+  renderNights();
+  await loadEvents();
+}
+function open_(html) { const lb = document.getElementById('lightbox'); lb.innerHTML = html; lb.style.display = 'flex'; }
+async function loadEvents() {
+  const evs = await fetchJSON('/api/night-sky/events' + (selected ? `?night=${selected}` : ''));
+  document.getElementById('events-h').style.display = evs.length || selected ? '' : 'none';
+  document.getElementById('filter').innerHTML = selected
+    ? `Showing the night of ${esc(fmtNight(selected))} (${evs.length})<button onclick="selectNight('${selected}')">Show all</button>`
+    : (evs.length ? `All nights (${evs.length})` : '');
+  document.getElementById('events').innerHTML = evs.map(e => `
+    <div class="met">
+      ${e.has_image ? `<img loading="lazy" src="/api/night-sky/events/${e.id}/image.jpg" alt="meteor at ${esc(e.ts)}"
+            onclick="open_('<img src=&quot;/api/night-sky/events/${e.id}/image.jpg&quot;>')">`
+                    : `<div class="noimg">${esc(e.notes || 'no image')}</div>`}
+      <div class="info">
+        <div><div class="kind">${esc(e.kind)}</div><div class="t">${esc(fmtDateTime(e.ts))}:${String(new Date(e.ts).getSeconds()).padStart(2, '0')}</div>
+          <div class="m">${e.duration_s.toFixed(1)} s · ${e.length_px} px long</div></div>
+        <div>${e.has_clip ? `<a href="#" onclick="event.preventDefault(); open_('<video src=&quot;/api/night-sky/events/${e.id}/clip&quot; controls autoplay muted onclick=&quot;event.stopPropagation()&quot;></video>')">play clip</a>` : ''}</div>
+      </div>
+    </div>`).join('');
+}
+async function load() {
+  nights = await fetchJSON('/api/night-sky/nights');
+  if (!nights.length) { document.getElementById('empty').style.display = ''; return; }
+  const total = nights.reduce((s, n) => s + (n.meteors || 0), 0);
+  const best = nights.reduce((a, b) => (b.meteors || 0) > (a.meteors || 0) ? b : a);
+  document.getElementById('stats').innerHTML = `
+    <div class="stat"><div class="v">${total}</div><div class="l">Meteors logged</div></div>
+    <div class="stat"><div class="v">${nights.length}</div><div class="l">Nights scanned</div></div>
+    <div class="stat"><div class="v">${best.meteors}</div><div class="l">Best night: ${esc(fmtNight(best.night))}</div></div>
+    <div class="stat"><div class="v">${nights[0].meteors}</div><div class="l">Latest: ${esc(fmtNight(nights[0].night))}</div></div>`;
+  document.getElementById('nights-wrap').style.display = '';
+  renderNights();
+  await loadEvents();
+}
+load();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/night-sky")
+def night_sky_page():
+    return Response(_NIGHT_SKY_PAGE, mimetype="text/html")
 
 
 # Water chemistry

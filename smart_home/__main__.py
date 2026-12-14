@@ -497,6 +497,51 @@ def driveway_alert_replay(clip, db, reverse, start, save, notify):
         click.echo(f"Saved driveway_alerts rows: {ids}")
 
 
+@main.command("sky-scan")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--night", default=None,
+              help="Evening date to scan, YYYY-MM-DD (default: last night). 'all' = every "
+                   "night still in the recordings that hasn't been scanned.")
+@click.option("--force", is_flag=True, help="Re-scan a night that was already scanned.")
+@click.option("--workers", default=6, show_default=True, help="Parallel decode processes.")
+def sky_scan(db, night, force, workers):
+    """Find meteors in a night's window-camera footage (see /night-sky)."""
+    import datetime as _dt
+    from smart_home import night_sky as _sky
+    if night == "all":
+        starts = sorted({_sky.seg_start(p).date() for p in _sky.REC_DIR.glob("window-*.mp4")})
+        # a night needs the evening (its date) and the next morning to be complete
+        nights = [d for d in starts if d < _dt.date.today()]
+    elif night:
+        nights = [_dt.date.fromisoformat(night)]
+    else:
+        nights = [_dt.date.today() - _dt.timedelta(days=1)]
+    failed = False
+    for n in nights:
+        try:
+            _sky.scan_night(db, n, workers=workers, force=force, log=click.echo)
+        except Exception as e:
+            failed = True
+            click.echo(f"[sky] night of {n} failed: {type(e).__name__}: {e}", err=True)
+    if failed:
+        raise SystemExit(1)
+
+
+@main.command("install-sky-timer")
+def install_sky_timer():
+    """Install the daily (08:15) night-sky scan as a systemd user timer."""
+    dest_dir = Path.home() / ".config" / "systemd" / "user"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for f in ("smart-home-sky-scan.service", "smart-home-sky-scan.timer"):
+        shutil.copy(Path(__file__).parent / f, dest_dir / f)
+        click.echo(f"Installed {dest_dir / f}")
+    os.system("systemctl --user daemon-reload")
+    if os.system("systemctl --user enable --now smart-home-sky-scan.timer") == 0:
+        click.echo("Enabled smart-home-sky-scan.timer (daily 08:15).")
+    else:
+        click.echo("Could not enable it; check: systemctl --user status smart-home-sky-scan.timer")
+
+
 @main.command("garage-cars")
 @click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
 @click.option("--set", "set_", default=None, metavar="CAR=home|away",

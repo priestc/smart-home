@@ -1,0 +1,9 @@
+[Unit]
+Description=Scan last night's window-camera footage for meteors (before the 7-day prune)
+
+[Timer]
+OnCalendar=*-*-* 08:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

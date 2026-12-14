@@ -173,6 +173,39 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS driveway_alerts_ts ON driveway_alerts (ts DESC)")
+    # Night sky (smart_home/night_sky.py): one row per scanned night, and one
+    # per thing found in the sky (meteors so far).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sky_scans (
+            night          TEXT PRIMARY KEY,
+            scanned_at     TEXT NOT NULL,
+            segments       INTEGER,
+            dark_segments  INTEGER,
+            dark_frames    INTEGER,
+            dark_from      TEXT,
+            dark_to        TEXT,
+            meteors        INTEGER,
+            errors         TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sky_events (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            night       TEXT NOT NULL,
+            ts          TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            duration_s  REAL,
+            x           INTEGER,
+            y           INTEGER,
+            length_px   INTEGER,
+            peak        INTEGER,
+            frames      INTEGER,
+            clip_path   TEXT,
+            image_path  TEXT,
+            notes       TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS sky_events_ts ON sky_events (ts)")
     # Garage cars (smart_home/garage_auto.py): whether each garage car is home
     # or away. Only an away car's door can be auto-opened, and only for that car.
     conn.execute("""
