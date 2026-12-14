@@ -82,11 +82,24 @@ def _make_jwt(key_file: str, key_id: str, team_id: str) -> str:
     return jwt.encode(payload, private_key, algorithm="ES256", headers={"kid": key_id})
 
 
-def send_notification(title: str, body: str) -> bool:
+def send_notification(title: str, body: str, image_path: str | None = None,
+                      thread_id: str | None = None) -> bool:
     """Send an APNs push notification to all registered devices.
+
+    image_path: a path on this server's API (e.g. /api/driveway-alerts/3/image.jpg).
+    The iOS app's notification service extension downloads it from the server
+    URLs saved in the app and attaches it, so the photo shows in the banner.
+    thread_id groups related notifications on the lock screen.
 
     Returns True if at least one device accepted it.
     """
+    aps: dict = {"alert": {"title": title, "body": body}, "sound": "default"}
+    payload: dict = {"aps": aps}
+    if image_path:
+        aps["mutable-content"] = 1
+        payload["image_path"] = image_path
+    if thread_id:
+        aps["thread-id"] = thread_id
     creds = load_credentials()
     tokens = load_tokens()
     if not creds or not tokens:
@@ -133,7 +146,7 @@ def send_notification(title: str, body: str) -> bool:
                             "apns-push-type": "alert",
                             "apns-priority": "10",
                         },
-                        json={"aps": {"alert": {"title": title, "body": body}, "sound": "default"}},
+                        json=payload,
                         timeout=10,
                     )
                     if not (resp.status_code == 400 and "BadDeviceToken" in resp.text):

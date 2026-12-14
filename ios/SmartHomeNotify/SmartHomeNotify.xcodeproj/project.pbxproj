@@ -7,12 +7,20 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		93D0A0082F80000000AA0001 /* SmartHomeNotifyService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 93D0A0022F80000000AA0001 /* SmartHomeNotifyService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		93C7DE062F7B62A9007AF538 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 93C7DE052F7B62A9007AF538 /* WidgetKit.framework */; };
 		93C7DE082F7B62A9007AF538 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 93C7DE072F7B62A9007AF538 /* SwiftUI.framework */; };
 		93C7DE172F7B62AA007AF538 /* SmartHomeWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 93C7DE032F7B62A9007AF538 /* SmartHomeWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		93D0A0092F80000000AA0001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 93C8967A2F67A31D008C2420 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 93D0A0012F80000000AA0001;
+			remoteInfo = SmartHomeNotifyService;
+		};
 		93C7DE152F7B62AA007AF538 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 93C8967A2F67A31D008C2420 /* Project object */;
@@ -30,6 +38,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				93C7DE172F7B62AA007AF538 /* SmartHomeWidgetExtension.appex in Embed Foundation Extensions */,
+				93D0A0082F80000000AA0001 /* SmartHomeNotifyService.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -37,6 +46,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		93D0A0022F80000000AA0001 /* SmartHomeNotifyService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SmartHomeNotifyService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		93C7DE032F7B62A9007AF538 /* SmartHomeWidgetExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SmartHomeWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		93C7DE052F7B62A9007AF538 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		93C7DE072F7B62A9007AF538 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
@@ -45,6 +55,14 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		93D0A0042F80000000AA0001 /* Exceptions for "SmartHomeNotifyService" folder in "SmartHomeNotifyService" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				SmartHomeNotifyService.entitlements,
+			);
+			target = 93D0A0012F80000000AA0001 /* SmartHomeNotifyService */;
+		};
 		93C7DE1C2F7B62AA007AF538 /* Exceptions for "SmartHomeWidget" folder in "SmartHomeWidgetExtension" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -62,6 +80,14 @@
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
+		93D0A0032F80000000AA0001 /* SmartHomeNotifyService */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				93D0A0042F80000000AA0001 /* Exceptions for "SmartHomeNotifyService" folder in "SmartHomeNotifyService" target */,
+			);
+			path = SmartHomeNotifyService;
+			sourceTree = "<group>";
+		};
 		93C7DE092F7B62A9007AF538 /* SmartHomeWidget */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
@@ -81,6 +107,13 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		93D0A0062F80000000AA0001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		93C7DE002F7B62A9007AF538 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -116,6 +149,7 @@
 				93C896842F67A31D008C2420 /* SmartHomeNotify */,
 				93C7DE092F7B62A9007AF538 /* SmartHomeWidget */,
 				93C7DE042F7B62A9007AF538 /* Frameworks */,
+				93D0A0032F80000000AA0001 /* SmartHomeNotifyService */,
 				93C896832F67A31D008C2420 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -125,6 +159,7 @@
 			children = (
 				93C896822F67A31D008C2420 /* SmartHomeNotify.app */,
 				93C7DE032F7B62A9007AF538 /* SmartHomeWidgetExtension.appex */,
+				93D0A0022F80000000AA0001 /* SmartHomeNotifyService.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -132,6 +167,28 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		93D0A0012F80000000AA0001 /* SmartHomeNotifyService */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 93D0A00B2F80000000AA0001 /* Build configuration list for PBXNativeTarget "SmartHomeNotifyService" */;
+			buildPhases = (
+				93D0A0052F80000000AA0001 /* Sources */,
+				93D0A0062F80000000AA0001 /* Frameworks */,
+				93D0A0072F80000000AA0001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				93D0A0032F80000000AA0001 /* SmartHomeNotifyService */,
+			);
+			name = SmartHomeNotifyService;
+			packageProductDependencies = (
+			);
+			productName = SmartHomeNotifyService;
+			productReference = 93D0A0022F80000000AA0001 /* SmartHomeNotifyService.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		93C7DE022F7B62A9007AF538 /* SmartHomeWidgetExtension */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 93C7DE1B2F7B62AA007AF538 /* Build configuration list for PBXNativeTarget "SmartHomeWidgetExtension" */;
@@ -167,6 +224,7 @@
 			);
 			dependencies = (
 				93C7DE162F7B62AA007AF538 /* PBXTargetDependency */,
+				93D0A00A2F80000000AA0001 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				93C896842F67A31D008C2420 /* SmartHomeNotify */,
@@ -194,6 +252,9 @@
 					93C896812F67A31D008C2420 = {
 						CreatedOnToolsVersion = 26.2;
 					};
+					93D0A0012F80000000AA0001 = {
+						CreatedOnToolsVersion = 26.2;
+					};
 				};
 			};
 			buildConfigurationList = 93C8967D2F67A31D008C2420 /* Build configuration list for PBXProject "SmartHomeNotify" */;
@@ -212,11 +273,19 @@
 			targets = (
 				93C896812F67A31D008C2420 /* SmartHomeNotify */,
 				93C7DE022F7B62A9007AF538 /* SmartHomeWidgetExtension */,
+				93D0A0012F80000000AA0001 /* SmartHomeNotifyService */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		93D0A0072F80000000AA0001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		93C7DE012F7B62A9007AF538 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -234,6 +303,13 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		93D0A0052F80000000AA0001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		93C7DDFF2F7B62A9007AF538 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -251,6 +327,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		93D0A00A2F80000000AA0001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 93D0A0012F80000000AA0001 /* SmartHomeNotifyService */;
+			targetProxy = 93D0A0092F80000000AA0001 /* PBXContainerItemProxy */;
+		};
 		93C7DE162F7B62AA007AF538 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 93C7DE022F7B62A9007AF538 /* SmartHomeWidgetExtension */;
@@ -259,6 +340,60 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		93D0A00C2F80000000AA0001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = SmartHomeNotifyService/SmartHomeNotifyService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 6V798W6LMZ;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = SmartHomeNotifyService/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = SmartHomeNotifyService;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.2;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.priestc.SmartHomeNotify.SmartHomeNotifyService;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		93D0A00D2F80000000AA0001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = SmartHomeNotifyService/SmartHomeNotifyService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 6V798W6LMZ;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = SmartHomeNotifyService/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = SmartHomeNotifyService;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.2;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.priestc.SmartHomeNotify.SmartHomeNotifyService;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		93C7DE192F7B62AA007AF538 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -515,6 +650,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		93D0A00B2F80000000AA0001 /* Build configuration list for PBXNativeTarget "SmartHomeNotifyService" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				93D0A00C2F80000000AA0001 /* Debug */,
+				93D0A00D2F80000000AA0001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		93C7DE1B2F7B62AA007AF538 /* Build configuration list for PBXNativeTarget "SmartHomeWidgetExtension" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

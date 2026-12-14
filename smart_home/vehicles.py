@@ -688,6 +688,12 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
             _check(conn, z["wv"], z["cam"], z["pts"], jpg, z, "once", log)
         return
 
+    # The driveway alerter (vehicles pulling in) runs alongside in its own thread
+    # so its 1 fps sampling isn't stalled by this loop's model calls. It reads
+    # this watcher's truck state from the DB to suppress the user's own truck.
+    from smart_home import driveway_alert as _driveway
+    _driveway.start_thread(db_path, log)
+
     try:                                  # catch up any events still missing a clip
         save_pending_event_clips(conn, log)
     except Exception as e:

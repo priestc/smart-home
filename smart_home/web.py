@@ -6855,6 +6855,43 @@ def api_camera_event_clip(event_id):
     return send_file(clip, mimetype="video/mp4", conditional=True)
 
 
+@app.get("/api/driveway-alerts")
+def api_driveway_alerts():
+    """Recent driveway-alert episodes (smart_home/driveway_alert.py): every
+    vehicle crossing of the alert zone and what was decided about it."""
+    limit = min(int(request.args.get("limit", 50)), 500)
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, decided_at, camera, zone, direction, dy, peak_motion, status, "
+            "vehicle_type, color, make_model, markings, description, model, notified, "
+            "detail, (image IS NOT NULL) AS has_image FROM driveway_alerts "
+            "ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.get("/api/driveway-alerts/<int:alert_id>/image.jpg")
+def api_driveway_alert_image(alert_id):
+    """The photo for an alert -- also fetched by the iOS notification extension
+    to show it in the push banner."""
+    with _conn() as conn:
+        row = conn.execute("SELECT image FROM driveway_alerts WHERE id=?",
+                           (alert_id,)).fetchone()
+    if row is None or row["image"] is None:
+        return ("No image for this alert.", 404)
+    return Response(row["image"], mimetype="image/jpeg",
+                    headers={"Cache-Control": "max-age=86400"})
+
+
+@app.delete("/api/driveway-alerts/<int:alert_id>")
+def api_driveway_alert_delete(alert_id):
+    with _conn() as conn:
+        cur = conn.execute("DELETE FROM driveway_alerts WHERE id=?", (alert_id,))
+        conn.commit()
+    if cur.rowcount == 0:
+        return jsonify({"error": "no such alert"}), 404
+    return jsonify({"ok": True})
+
+
 def _fetch_footage_gaps(name, limit):
     """(data, None) with the RTSP adapter's gap log, or (None, error response).
 
@@ -7120,6 +7157,12 @@ _CAMERA_VIEW_PAGE = """\
         <span style="text-transform:none;letter-spacing:0;font-weight:400;color:#9fb0c3">&mdash; departures &amp; arrivals, kept as test footage (&plusmn;2&nbsp;min clips)</span>
       </div>
       <div id="vehicle-events-wrap"><p class="empty">Loading&hellip;</p></div>
+    </div>
+    <div class="panel" id="driveway-panel" style="display:none">
+      <div class="section-title">Driveway Alerts
+        <span style="text-transform:none;letter-spacing:0;font-weight:400;color:#9fb0c3">&mdash; every vehicle crossing of the alert zone and what was decided</span>
+      </div>
+      <div id="driveway-wrap"><p class="empty">Loading&hellip;</p></div>
     </div>
     <div class="panel" id="gaps-panel" style="display:none">
       <div class="section-title" style="display:flex;justify-content:space-between;align-items:center">
@@ -7397,6 +7440,75 @@ async function loadFootageGaps() {
   wrap.appendChild(gapStatsTable("year", "Per year", data.year || []));
 }
 
+async function loadDrivewayAlerts() {
+  const panel = document.getElementById("driveway-panel");
+  const wrap = document.getElementById("driveway-wrap");
+  let data;
+  try { data = await fetchJSON(`/api/driveway-alerts?limit=30`); }
+  catch (e) {
+    panel.style.display = "";
+    wrap.innerHTML = "";
+    const p = document.createElement("p");
+    p.className = "empty"; p.style.color = "#c0392b";
+    p.textContent = "Could not load driveway alerts: " + e.message;
+    wrap.appendChild(p);
+    return;
+  }
+  data = data.filter(a => a.camera === activeCam);
+  panel.style.display = "";
+  if (!data.length) {
+    wrap.innerHTML = '<p class="empty">No vehicles have crossed the alert zone yet.</p>';
+    return;
+  }
+  const colors = { alerted: "#1f9d55", pending: "#d68910", own_vehicle: "#7f8c8d",
+                   outbound: "#7f8c8d", no_vehicle: "#7f8c8d" };
+  const tbl = document.createElement("table");
+  tbl.className = "events-table";
+  tbl.style.width = "100%";
+  const tbody = document.createElement("tbody");
+  data.forEach(a => {
+    const tr = document.createElement("tr");
+    const tdImg = document.createElement("td");
+    tdImg.style.width = "170px";
+    if (a.has_image) {
+      const link = document.createElement("a");
+      link.href = `/api/driveway-alerts/${a.id}/image.jpg`; link.target = "_blank";
+      const img = document.createElement("img");
+      img.src = link.href; img.loading = "lazy";
+      img.style.cssText = "width:160px;border-radius:4px;display:block";
+      link.appendChild(img); tdImg.appendChild(link);
+    }
+    const tdInfo = document.createElement("td");
+    tdInfo.style.verticalAlign = "top";
+    const head = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.textContent = a.status.replace("_", " ") + (a.notified ? " · pushed" : "");
+    badge.style.cssText = `background:${colors[a.status] || "#c0392b"};color:#fff;border-radius:4px;padding:.05rem .45rem;font-size:.75rem;margin-right:.5rem`;
+    head.appendChild(badge);
+    head.appendChild(document.createTextNode(`${fmtDt(a.ts.replace(' ', 'T'))} · ${a.direction}`));
+    tdInfo.appendChild(head);
+    const what = [a.color, a.make_model, a.vehicle_type].filter(Boolean).join(" ");
+    if (what) {
+      const d = document.createElement("div");
+      d.style.cssText = "font-weight:600;margin-top:.3rem";
+      d.textContent = what + (a.markings ? ` (${a.markings})` : "");
+      tdInfo.appendChild(d);
+    }
+    for (const [txt, css] of [[a.description, "margin-top:.2rem"],
+                              [a.detail, "margin-top:.2rem;color:#9fb0c3;font-size:.8rem"]]) {
+      if (!txt) continue;
+      const d = document.createElement("div");
+      d.style.cssText = css; d.textContent = txt;
+      tdInfo.appendChild(d);
+    }
+    tr.appendChild(tdImg); tr.appendChild(tdInfo);
+    tbody.appendChild(tr);
+  });
+  tbl.appendChild(tbody);
+  wrap.innerHTML = "";
+  wrap.appendChild(tbl);
+}
+
 async function loadVehicleEvents(opts) {
   if (!activeCam) return;
   // The 30s auto-refresh re-renders this table, which would tear down a clip the
@@ -7641,6 +7753,8 @@ function switchCam(name) {
   loadFootageGaps();
   setInterval(loadModelRuns, 30000);
   setInterval(() => loadVehicleEvents({ auto: true }), 30000);
+  loadDrivewayAlerts();
+  setInterval(loadDrivewayAlerts, 30000);
   setInterval(loadVitals, 60000);
   setInterval(loadFootageGaps, 60000);
 }

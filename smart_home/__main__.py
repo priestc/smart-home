@@ -477,6 +477,45 @@ def watch_vehicles(db, once):
     _vehicles.watch(db, once=once, log=click.echo)
 
 
+@main.command("driveway-alert-replay")
+@click.argument("clip", type=click.Path(exists=True, dir_okay=False))
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--reverse", is_flag=True, help="Play backwards (a departure becomes an arrival).")
+@click.option("--start", default=None, help="Clip's first wall-clock time, 'YYYY-MM-DD HH:MM:SS'.")
+@click.option("--save", is_flag=True, help="Save each episode to driveway_alerts.")
+@click.option("--notify", is_flag=True, help="Save and send the real push for alert-worthy episodes.")
+def driveway_alert_replay(clip, db, reverse, start, save, notify):
+    """Run a recorded clip through the driveway alerter (for testing).
+
+    Without --save/--notify it only prints what it detects and what the
+    vision model says. The own-vehicle check is skipped in replays.
+    """
+    from smart_home import driveway_alert as _driveway
+    ids = _driveway.replay(clip, db_path=db if (save or notify) else None,
+                           reverse=reverse, start=start, notify=notify, log=click.echo)
+    if ids:
+        click.echo(f"Saved driveway_alerts rows: {ids}")
+
+
+@main.command("driveway-alerts")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--limit", "-n", default=20, show_default=True, help="Number to show.")
+def driveway_alerts(db, limit):
+    """Show recent driveway alert episodes and what was decided."""
+    conn = open_db(db)
+    rows = conn.execute(
+        "SELECT id, ts, direction, status, color, make_model, vehicle_type, notified, detail "
+        "FROM driveway_alerts ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+    if not rows:
+        click.echo("No driveway alerts yet.")
+        return
+    for r in reversed(rows):
+        what = " ".join(x for x in (r["color"], r["make_model"], r["vehicle_type"]) if x)
+        click.echo(f"  #{r['id']:<4} {r['ts']}  {r['direction']:<8} {r['status']:<11} "
+                   f"{'pushed ' if r['notified'] else ''}{what}"
+                   + (f"  [{r['detail']}]" if r["detail"] else ""))
+
+
 @main.command("vehicle-events")
 @click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
 @click.option("--limit", "-n", default=20, show_default=True, help="Number of events to show.")

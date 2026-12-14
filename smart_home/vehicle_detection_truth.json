@@ -35,6 +35,27 @@
       "notes": "Arrival time unknown: a ~35s footage gap (~10:27:35-10:28:10 on 2026-12-12) covered the pull-in. Truck was already parked by 10:28:15. Not scored until footage without the gap is captured."
     }
   ],
+  "driveway_alert_fixtures": [
+    {
+      "_comment": "Check with: smart-home driveway-alert-replay <clip> [--reverse] (driveway_alert.py). Clip = window footage 09:12:15-09:13:15 (cut from window recordings; the saved 30s event clip ends before the truck reaches the alert zone).",
+      "camera": "window",
+      "clip_window_local": ["2026-12-12 09:12:15", "2026-12-12 09:13:15"],
+      "forward": {"expect": "one episode, direction=outbound, no alert",
+                  "measured": "episode 09:12:44-09:13:05, dy -0.070, peak motion 0.231"},
+      "reversed": {"expect": "one episode, direction=inbound, alert identifying a white pickup",
+                   "measured": "dy +0.070; qwen3-vl:4b -> 'White Ford F-150 pickup truck'"}
+    },
+    {
+      "camera": "window",
+      "clip": "mail-events/mail-delivery-20261212-1343.mp4",
+      "expect": "no episode (USPS truck stays on the street, never crosses the alert zone)"
+    },
+    {
+      "camera": "window",
+      "clip": "delivery-events/fedex-20261212-151808.mp4",
+      "expect": "no episode (FedEx drives by on the road)"
+    }
+  ],
   "negative_fixtures": [
     {
       "camera": "window",

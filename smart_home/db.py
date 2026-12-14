@@ -146,6 +146,33 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS vehicle_model_runs_cz_ts ON vehicle_model_runs (camera, zone, ts DESC)")
+    # Driveway alerts (smart_home/driveway_alert.py): each time a vehicle crosses
+    # the camera's alert zone. status: alerted (push sent), pending (waiting to
+    # see if it's the user's own vehicle), own_vehicle, outbound (leaving, no
+    # alert), no_vehicle (model saw none), error. image = the photo pushed.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS driveway_alerts (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts           TEXT NOT NULL,
+            decided_at   TEXT,
+            camera       TEXT NOT NULL,
+            zone         TEXT NOT NULL,
+            direction    TEXT,
+            dy           REAL,
+            peak_motion  REAL,
+            status       TEXT NOT NULL,
+            vehicle_type TEXT,
+            color        TEXT,
+            make_model   TEXT,
+            markings     TEXT,
+            description  TEXT,
+            model        TEXT,
+            notified     INTEGER DEFAULT 0,
+            detail       TEXT,
+            image        BLOB
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS driveway_alerts_ts ON driveway_alerts (ts DESC)")
     # Migrate: add screenshot column to existing DBs
     try:
         conn.execute("ALTER TABLE camera_events ADD COLUMN screenshot BLOB")
