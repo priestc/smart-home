@@ -6923,11 +6923,15 @@ def _footage_gap_stats(gaps, now):
             b = bucket(kind, key)
             b["count"] += 1
             b["longest_s"] = max(b["longest_s"], dur)
-        # Missing time is split at each midnight it crosses.
+        # Missing time is split at each midnight it crosses, scaled so the parts
+        # add up to the logged (sub-second) duration, not the whole-second span.
+        span = (end - start).total_seconds()
+        if span <= 0:
+            end, span = start + _td(seconds=1), 1.0
         t = start
         while t < end:
             nxt = min(end, _dt(t.year, t.month, t.day) + _td(days=1))
-            secs = (nxt - t).total_seconds()
+            secs = (nxt - t).total_seconds() * dur / span
             for kind, key in (("day", t.strftime("%Y-%m-%d")),
                               ("month", t.strftime("%Y-%m")),
                               ("year", t.strftime("%Y"))):
