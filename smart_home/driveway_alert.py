@@ -244,8 +244,11 @@ def _classify(ep: Episode) -> None:
 
 # --- Stage 3: the vision model ----------------------------------------------
 
-def photo_crop(jpg: bytes, cam: dict, zones: list[str]) -> bytes:
-    """The parking-area crop used for both the alert photo and the model."""
+def photo_crop(jpg: bytes, cam: dict, zones: list[str], hide: str | None = None) -> bytes:
+    """The parking-area crop used for the alert photo and the model. `hide`
+    names a zone to black out first -- the model's copy hides the user's own
+    parking spot, so their parked truck at the crop's edge can't be described
+    in place of the vehicle that just arrived."""
     import cv2
     import numpy as np
     img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
@@ -255,6 +258,10 @@ def photo_crop(jpg: bytes, cam: dict, zones: list[str]) -> bytes:
     if not pts:
         return jpg
     h, w = img.shape[:2]
+    hide_pts = _zone(cam, hide) if hide else None
+    if hide_pts:
+        poly = np.array([[int(x * w), int(y * h)] for x, y in hide_pts], np.int32)
+        cv2.fillPoly(img, [poly], (0, 0, 0))
     x0, y0, x1, y1 = _bbox(pts, 0.1, 0.25)
     crop = img[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
     ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -385,13 +392,14 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
     else:
         for jpg in _candidate_frames(ep):
             photo = photo_crop(jpg, cam, zones)
-            res, err = identify(photo)
+            res, err = identify(photo_crop(jpg, cam, zones, hide=cfg.get("own_vehicle_zone")))
             if err or res["vehicle_present"]:
                 break
         # A model failure still alerts (saying it couldn't identify): something
         # crossed in, and the error must be visible rather than swallowed.
         status = "no_vehicle" if not err and not res["vehicle_present"] else "alerted"
-    detail = detail_prefix + (f"model error: {err}" if err else "")
+    detail = "; ".join(x for x in (detail_prefix.strip("; "),
+                                   f"model error: {err}" if err else "") if x)
     if status == "alerted" and own_check:
         verdict, why = own_vehicle_verdict(conn, cam["name"], cfg.get("own_vehicle_zone"),
                                            ep.start, ep.end, time.time())
@@ -546,7 +554,8 @@ def replay(clip: str, db_path: str | None = None, reverse: bool = False,
                 f"dir={ep.direction} dy={ep.dy:+.3f} peak={ep.peak_motion:.3f}")
             if ep.direction != "outbound":
                 res, err = identify(photo_crop(_candidate_frames(ep)[0], cam,
-                                               cfg.get("photo_zones") or [cfg["zone"]]))
+                                               cfg.get("photo_zones") or [cfg["zone"]],
+                                               hide=cfg.get("own_vehicle_zone")))
                 if err:
                     log(f"[driveway]   model error: {err}")
                 elif not res["vehicle_present"]:
