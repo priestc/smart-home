@@ -159,6 +159,8 @@ final class GarageDoorsStore: ObservableObject {
 
 struct GarageDoorsView: View {
     @StateObject private var store = GarageDoorsStore()
+    @ObservedObject private var alerts = CameraAlertStore.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationView {
@@ -195,8 +197,17 @@ struct GarageDoorsView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
-                    .refreshable { await store.loadDoors() }
+                    .scrollContentBackground(.hidden)
+                    .refreshable {
+                        await store.loadDoors()
+                        await alerts.refresh()
+                    }
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(CameraAlertBackdrop(store: alerts))
+            .safeAreaInset(edge: .bottom) {
+                CameraAlertCaption(store: alerts).padding(.bottom, 8)
             }
             .navigationTitle("Garage Doors")
             .toolbar {
@@ -210,6 +221,13 @@ struct GarageDoorsView: View {
         .task {
             await store.loadDoors()
             store.startAutoRefresh()
+        }
+        .task { await alerts.refresh() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await alerts.refresh() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cameraAlertReceived)) { _ in
+            Task { await alerts.refresh() }
         }
         .onDisappear {
             store.stopAutoRefresh()

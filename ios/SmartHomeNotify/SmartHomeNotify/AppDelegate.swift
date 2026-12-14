@@ -38,7 +38,24 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        if notification.request.content.userInfo["image_path"] != nil {
+            NotificationCenter.default.post(name: .cameraAlertReceived, object: nil)
+        }
         completionHandler([.banner, .sound])
+    }
+
+    /// Tapping a camera alert opens the app on the home tab, whose background
+    /// is the alert's photo.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if response.notification.request.content.userInfo["image_path"] != nil {
+            NotificationCenter.default.post(name: .cameraAlertReceived, object: nil,
+                                            userInfo: ["open": true])
+        }
+        completionHandler()
     }
 }
 

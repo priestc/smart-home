@@ -50,6 +50,9 @@ struct ContentView: View {
         }
         .environmentObject(productPhotos)
         .environmentObject(router)
+        .onReceive(NotificationCenter.default.publisher(for: .cameraAlertReceived)) { note in
+            if note.userInfo?["open"] as? Bool == true { router.tab = .garage }
+        }
     }
 }
 
