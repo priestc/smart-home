@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly check for camera footage to export from the SD card
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

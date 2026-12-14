@@ -1,0 +1,6 @@
+[Unit]
+Description=Smart Home: remind to export camera footage from the SD card before it loops
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/smart-home sd-card --check

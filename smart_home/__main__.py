@@ -527,19 +527,65 @@ def sky_scan(db, night, force, workers):
         raise SystemExit(1)
 
 
-@main.command("install-sky-timer")
-def install_sky_timer():
-    """Install the daily (08:15) night-sky scan as a systemd user timer."""
+@main.command("sd-card")
+@click.option("--check", "do_check", is_flag=True,
+              help="Push any reminders that are due (what the hourly timer runs).")
+@click.option("--done", default=None, metavar="GAP_START|all",
+              help="Mark a gap (by its start time, as listed) or all as exported.")
+def sd_card(do_check, done):
+    """Window camera SD card: footage tank2 missed and when to export it by."""
+    from smart_home import sd_card as _sd
+    if done:
+        for g in _sd.mark_done(done):
+            click.echo(f"Marked exported: {g}")
+        return
+    if do_check:
+        from smart_home import push as _push
+        n = _sd.check(lambda t, b: _push.send_notification(t, b, thread_id="sd-card"), log=click.echo)
+        click.echo(f"[sd-card] {n} reminder(s) sent")
+        return
+    info = _sd.pending()
+    click.echo(f"Card holds ~{info['card_days']:.1f} days "
+               f"({info['gb_per_day']:.2f} GB/day, {info['rate_source']}).")
+    if not info["gaps"]:
+        click.echo("Nothing to export: tank2 has all footage still on the card.")
+    for g in info["gaps"]:
+        st = g["state"]
+        status = ("exported" if st.get("done") else "reminded" if st.get("reminded")
+                  else "notified" if st.get("notified") else "new")
+        click.echo(f"  {g['gap_start']} -> {g['gap_end']}  {_sd._fmt_dur(g['duration_s']):>8}  "
+                   f"export by {g['deadline']:%a %m/%d %H:%M}  [{status}]  {g.get('ffmpeg', '')[:60]}")
+
+
+_USER_TIMERS = {"smart-home-sky-scan": "night-sky scan, daily 08:15",
+                "smart-home-sd-card": "SD card export reminders, hourly"}
+
+
+@main.command("install-timers")
+def install_timers():
+    """Install/refresh the smart-home systemd user timers (sky scan, SD card)."""
     dest_dir = Path.home() / ".config" / "systemd" / "user"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for f in ("smart-home-sky-scan.service", "smart-home-sky-scan.timer"):
-        shutil.copy(Path(__file__).parent / f, dest_dir / f)
-        click.echo(f"Installed {dest_dir / f}")
+    for unit in _USER_TIMERS:
+        for ext in (".service", ".timer"):
+            shutil.copy(Path(__file__).parent / (unit + ext), dest_dir / (unit + ext))
     os.system("systemctl --user daemon-reload")
-    if os.system("systemctl --user enable --now smart-home-sky-scan.timer") == 0:
-        click.echo("Enabled smart-home-sky-scan.timer (daily 08:15).")
-    else:
-        click.echo("Could not enable it; check: systemctl --user status smart-home-sky-scan.timer")
+    failed = False
+    for unit, what in _USER_TIMERS.items():
+        if os.system(f"systemctl --user enable --now {unit}.timer") == 0:
+            click.echo(f"Enabled {unit}.timer ({what}).")
+        else:
+            failed = True
+            click.echo(f"Could not enable {unit}.timer; check: systemctl --user status {unit}.timer", err=True)
+    if failed:
+        raise SystemExit(1)
+
+
+@main.command("install-sky-timer", hidden=True)
+@click.pass_context
+def install_sky_timer(ctx):
+    """Old name for install-timers."""
+    ctx.invoke(install_timers)
 
 
 @main.command("garage-cars")

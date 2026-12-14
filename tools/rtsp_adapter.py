@@ -252,6 +252,20 @@ def rec_segment_age():
     return None if newest is None else time.time() - newest
 
 
+_PREV_REC_END = None  # set at startup: when the previous run's recording ended
+
+
+def _last_segment_end():
+    """mtime of the newest recording segment = when recording last wrote."""
+    try:
+        segs = [os.path.join(REC_DIR, f) for f in os.listdir(REC_DIR)
+                if f.startswith(CAMERA_NAME + "-") and f.endswith(".mp4")]
+        return max(os.path.getmtime(p) for p in segs) if segs else None
+    except OSError as e:
+        print(f"[rtsp-adapter] could not read {REC_DIR} for the downtime gap: {e}", flush=True)
+        return None
+
+
 def _iso(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
@@ -314,6 +328,17 @@ def gap_watchdog():
             last = os.path.getmtime(LATEST)
         except OSError:
             last = None
+    # Footage lost while this adapter wasn't running at all (tank2 down or
+    # rebooting, service stopped/restarted): from the end of the last segment
+    # written before startup to this run's first frame. The SD card in the
+    # camera still has it -- see `smart-home sd-card`.
+    if _PREV_REC_END and last - _PREV_REC_END > GAP_THRESHOLD_S:
+        rec = {"camera": CAMERA_NAME, "gap_start": _iso(_PREV_REC_END), "gap_end": _iso(last),
+               "duration_s": round(last - _PREV_REC_END, 1), "restarts": _restarts,
+               "ffmpeg": "recorder not running (tank2 down, rebooting, or service restarted)"}
+        _append_gap(rec)
+        print(f"[rtsp-adapter] footage gap while not running: {rec['duration_s']}s "
+              f"({rec['gap_start']} -> {rec['gap_end']})", flush=True)
     while True:
         time.sleep(1)
         try:
@@ -423,6 +448,7 @@ if __name__ == "__main__":
         sys.exit(2)
     if REC_DIR:
         os.makedirs(REC_DIR, exist_ok=True)
+        _PREV_REC_END = _last_segment_end()
     threading.Thread(target=run_ffmpeg, daemon=True).start()
     threading.Thread(target=stall_watchdog, daemon=True).start()
     threading.Thread(target=gap_watchdog, daemon=True).start()
