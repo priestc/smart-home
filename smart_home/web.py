@@ -6855,28 +6855,133 @@ def api_camera_event_clip(event_id):
     return send_file(clip, mimetype="video/mp4", conditional=True)
 
 
-@app.get("/api/camera/footage-gaps/<name>")
-def api_camera_footage_gaps(name):
-    """Detected gaps in this camera's recorded footage, from the RTSP adapter."""
+def _fetch_footage_gaps(name, limit):
+    """(data, None) with the RTSP adapter's gap log, or (None, error response).
+
+    limit=0 asks for every logged gap. data is {"supported": False} for a camera
+    the adapter doesn't serve (e.g. a native ESP32 cam), which has no gap log.
+    """
     import httpx
     from smart_home import camera as _camera
     cameras = _camera.load_config()
     cam = next((c for c in cameras if c["name"] == name), None)
     if cam is None:
-        return ("Camera not found", 404)
+        return None, ("Camera not found", 404)
     base = cam["url"].rstrip("/")
     try:
-        r = httpx.get(f"{base}/gaps", timeout=4)
+        r = httpx.get(f"{base}/gaps", params={"limit": limit}, timeout=6)
     except Exception as e:
         # Never swallow: tell the UI why the gap log couldn't be read.
-        return jsonify({"error": f"Could not reach the camera adapter at {base}: {e}"}), 502
+        return None, (jsonify({"error": f"Could not reach the camera adapter at {base}: {e}"}), 502)
     if r.status_code == 404:
-        # This camera isn't served by the RTSP adapter (e.g. a native ESP32 cam),
-        # so it has no footage-gap log. Not an error -- just unsupported.
-        return jsonify({"supported": False, "recent": []})
+        return {"supported": False, "recent": []}, None
     if r.status_code != 200:
-        return jsonify({"error": f"Camera adapter returned HTTP {r.status_code} for the gap log."}), 502
-    return Response(r.content, mimetype="application/json")
+        return None, (jsonify({"error": f"Camera adapter returned HTTP {r.status_code} for the gap log."}), 502)
+    try:
+        return r.json(), None
+    except ValueError as e:
+        return None, (jsonify({"error": f"Camera adapter sent an unreadable gap log: {e}"}), 502)
+
+
+@app.get("/api/camera/footage-gaps/<name>")
+def api_camera_footage_gaps(name):
+    """Detected gaps in this camera's recorded footage, from the RTSP adapter.
+    ?limit=N returns the newest N (default 50); limit=0 returns them all."""
+    limit = request.args.get("limit", 50, type=int)
+    data, err = _fetch_footage_gaps(name, limit)
+    return err if err else jsonify(data)
+
+
+def _footage_gap_stats(gaps, now):
+    """Total missing footage per day, month and year.
+
+    A gap that spans midnight (or a month/year boundary) is split so each period
+    is charged only the part that fell inside it. pct is missing time as a share
+    of the period, counting only the part of the period that has elapsed.
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    fmt = "%Y-%m-%d %H:%M:%S"
+    buckets = {"day": {}, "month": {}, "year": {}}
+
+    def bucket(kind, key):
+        return buckets[kind].setdefault(key, {"period": key, "count": 0,
+                                              "missing_s": 0.0, "longest_s": 0.0})
+
+    first = None
+    for g in gaps:
+        try:
+            start = _dt.strptime(g["gap_start"], fmt)
+            end = _dt.strptime(g["gap_end"], fmt)
+        except (KeyError, TypeError, ValueError):
+            continue  # malformed log line; the log page still lists it raw
+        dur = float(g.get("duration_s") or (end - start).total_seconds())
+        first = start if first is None or start < first else first
+        # Counted (and its longest-gap length) in the period it started in.
+        for kind, key in (("day", start.strftime("%Y-%m-%d")),
+                          ("month", start.strftime("%Y-%m")),
+                          ("year", start.strftime("%Y"))):
+            b = bucket(kind, key)
+            b["count"] += 1
+            b["longest_s"] = max(b["longest_s"], dur)
+        # Missing time is split at each midnight it crosses.
+        t = start
+        while t < end:
+            nxt = min(end, _dt(t.year, t.month, t.day) + _td(days=1))
+            secs = (nxt - t).total_seconds()
+            for kind, key in (("day", t.strftime("%Y-%m-%d")),
+                              ("month", t.strftime("%Y-%m")),
+                              ("year", t.strftime("%Y"))):
+                bucket(kind, key)["missing_s"] += secs
+            t = nxt
+
+    def period_bounds(kind, key):
+        if kind == "day":
+            s = _dt.strptime(key, "%Y-%m-%d")
+            return s, s + _td(days=1)
+        if kind == "month":
+            s = _dt.strptime(key, "%Y-%m")
+            return s, (_dt(s.year + 1, 1, 1) if s.month == 12 else _dt(s.year, s.month + 1, 1))
+        s = _dt(int(key), 1, 1)
+        return s, _dt(s.year + 1, 1, 1)
+
+    # Periods with no gaps since logging began are shown too (as 0), so a clean
+    # day reads as clean rather than as missing from the table.
+    if first is not None:
+        d = _dt(first.year, first.month, first.day)
+        while d <= now:
+            bucket("day", d.strftime("%Y-%m-%d"))
+            bucket("month", d.strftime("%Y-%m"))
+            bucket("year", d.strftime("%Y"))
+            d += _td(days=1)
+
+    out = {}
+    for kind, rows in buckets.items():
+        lst = []
+        for key in sorted(rows, reverse=True):
+            b = rows[key]
+            s, e = period_bounds(kind, key)
+            elapsed = (min(e, now) - s).total_seconds()
+            b["missing_s"] = round(b["missing_s"], 1)
+            b["pct"] = round(100 * b["missing_s"] / elapsed, 3) if elapsed > 0 else None
+            b["in_progress"] = s <= now < e
+            lst.append(b)
+        out[kind] = lst
+    out["since"] = first.strftime(fmt) if first else None
+    return out
+
+
+@app.get("/api/camera/footage-gaps/<name>/stats")
+def api_camera_footage_gap_stats(name):
+    from datetime import datetime as _dt
+    data, err = _fetch_footage_gaps(name, 0)
+    if err:
+        return err
+    if data.get("supported") is False:
+        return jsonify({"supported": False})
+    stats = _footage_gap_stats(data.get("recent") or [], _dt.now())
+    stats.update({"count": data.get("count"), "missing_s": data.get("missing_s"),
+                  "threshold_s": data.get("threshold_s")})
+    return jsonify(stats)
 
 
 @app.get("/api/camera/vitals/<name>")
@@ -6947,6 +7052,13 @@ _CAMERA_VIEW_PAGE = """\
     .empty { color: #7a90a8; font-size: .85rem; }
     #no-cameras { color: #7a90a8; font-size: .9rem; }
     .img-icon { font-size: .7rem; color: #2e7dd4; margin-left: .3rem; }
+    .gap-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+                 gap: 1.2rem; align-items: start; }
+    .gap-stats h3 { font-size: .8rem; font-weight: 600; color: #1a2535; margin-bottom: .3rem; }
+    .gap-stats td.num, .gap-stats th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .gap-stats tr.clean td { color: #9fb0c3; }
+    .gap-stats .more { margin-top: .4rem; font-size: .78rem; color: #2e7dd4; cursor: pointer;
+                       background: none; border: none; padding: 0; }
     /* Modal */
     #modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.7);
                      z-index: 1000; align-items: center; justify-content: center; }
@@ -7006,9 +7118,12 @@ _CAMERA_VIEW_PAGE = """\
       <div id="vehicle-events-wrap"><p class="empty">Loading&hellip;</p></div>
     </div>
     <div class="panel" id="gaps-panel" style="display:none">
-      <div class="section-title">Footage Gaps</div>
+      <div class="section-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>Footage Gaps</span>
+        <a id="gaps-log-link" href="#" style="text-transform:none;letter-spacing:0;font-weight:500;color:#2e7dd4;text-decoration:none">Full gap log &rarr;</a>
+      </div>
       <div id="gaps-summary" style="margin-bottom:.8rem;font-size:.9rem"></div>
-      <div id="gaps-wrap"><p class="empty">Loading&hellip;</p></div>
+      <div id="gaps-wrap" class="gap-stats"><p class="empty">Loading&hellip;</p></div>
     </div>
     <div class="panel" id="vitals-panel" style="display:none">
       <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.8rem">
@@ -7176,51 +7291,106 @@ function fmtDur(s) {
   return m + "m" + (r ? " " + r + "s" : "");
 }
 
+// Longer form than fmtDur, for totals that can run to hours.
+function fmtTotal(s) {
+  if (!s) return "0s";
+  if (s < 3600) return fmtDur(s);
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  return h + "h" + (m ? " " + m + "m" : "");
+}
+
+const GAP_ROWS_SHOWN = { day: 14, month: 12, year: 10 };
+const gapExpanded = {};
+
+function gapPeriodLabel(kind, key) {
+  if (kind === "day") {
+    const [y, m, d] = key.split("-").map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString(undefined, {weekday:'short', month:'short', day:'numeric', year:'numeric'});
+  }
+  if (kind === "month") {
+    const [y, m] = key.split("-").map(Number);
+    return new Date(y, m - 1, 1).toLocaleDateString(undefined, {month:'long', year:'numeric'});
+  }
+  return key;
+}
+
+function gapStatsTable(kind, title, rows) {
+  const box = document.createElement("div");
+  const h = document.createElement("h3");
+  h.textContent = title;
+  box.appendChild(h);
+  if (!rows.length) {
+    box.insertAdjacentHTML("beforeend", '<p class="empty">No data yet.</p>');
+    return box;
+  }
+  const limit = gapExpanded[kind] ? rows.length : GAP_ROWS_SHOWN[kind];
+  const table = document.createElement("table");
+  table.innerHTML = '<thead><tr><th>' + {day:'Day', month:'Month', year:'Year'}[kind]
+    + '</th><th class="num">Gaps</th><th class="num">Missing</th><th class="num">% missing</th>'
+    + '<th class="num">Longest</th></tr></thead>';
+  const tbody = document.createElement("tbody");
+  rows.slice(0, limit).forEach(r => {
+    const tr = document.createElement("tr");
+    if (!r.count && !r.missing_s) tr.className = "clean";
+    const pct = r.pct == null ? "" : (r.pct < 0.01 && r.pct > 0 ? "<0.01%" : r.pct.toFixed(2) + "%");
+    tr.innerHTML = `
+      <td>${gapPeriodLabel(kind, r.period)}${r.in_progress ? ' <span style="color:#9fb0c3;font-size:.75rem">(so far)</span>' : ''}</td>
+      <td class="num">${r.count}</td>
+      <td class="num" style="${r.missing_s ? 'color:#c0392b;font-weight:600' : ''}">${fmtTotal(r.missing_s)}</td>
+      <td class="num">${pct}</td>
+      <td class="num">${r.longest_s ? fmtDur(r.longest_s) : '&mdash;'}</td>`;
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  box.appendChild(table);
+  if (rows.length > GAP_ROWS_SHOWN[kind]) {
+    const more = document.createElement("button");
+    more.className = "more";
+    more.textContent = gapExpanded[kind] ? "Show fewer" : `Show all ${rows.length}`;
+    more.onclick = () => { gapExpanded[kind] = !gapExpanded[kind]; loadFootageGaps(); };
+    box.appendChild(more);
+  }
+  return box;
+}
+
 async function loadFootageGaps() {
   if (!activeCam) return;
-  let data;
-  try {
-    data = await fetchJSON(`/api/camera/footage-gaps/${encodeURIComponent(activeCam)}`);
-  } catch (e) { return; }  // fetchJSON already surfaced the error banner
   const panel = document.getElementById("gaps-panel");
-  if (data && data.supported === false) { panel.style.display = "none"; return; }
-  panel.style.display = "";
   const summary = document.getElementById("gaps-summary");
   const wrap = document.getElementById("gaps-wrap");
-  const recent = (data && data.recent) || [];
-  const count = (data && data.count != null) ? data.count : recent.length;
-  const missing = (data && data.missing_s != null) ? data.missing_s : 0;
-  const thr = data && data.threshold_s;
+  document.getElementById("gaps-log-link").href = `/camera/footage-gaps?cam=${encodeURIComponent(activeCam)}`;
+  let data;
+  try {
+    data = await fetchJSON(`/api/camera/footage-gaps/${encodeURIComponent(activeCam)}/stats`);
+  } catch (e) {
+    // fetchJSON raised the banner; also say so in the panel instead of "Loading…".
+    panel.style.display = "";
+    wrap.innerHTML = "";
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.style.color = "#c0392b";
+    p.textContent = "Could not load footage-gap statistics: " + e.message;
+    wrap.appendChild(p);
+    return;
+  }
+  if (data && data.supported === false) { panel.style.display = "none"; return; }
+  panel.style.display = "";
+  const count = data.count || 0;
+  const thr = data.threshold_s;
+  const since = data.since ? ' since ' + fmtDt(data.since.replace(' ', 'T')) : '';
   if (!count) {
     summary.innerHTML = '<span style="color:#1f9d55;font-weight:700">&#9679; Smooth</span>'
       + ' &mdash; no footage gaps recorded' + (thr ? ' (over ' + thr + 's)' : '') + '.';
   } else {
     summary.innerHTML = '<span style="color:#c0392b;font-weight:700">&#9679; '
       + count + ' gap' + (count === 1 ? '' : 's') + '</span> &mdash; '
-      + fmtDur(missing) + ' of footage missing in total'
+      + fmtTotal(data.missing_s) + ' of footage missing' + since
       + (thr ? ' (gaps over ' + thr + 's)' : '') + '.';
   }
-  if (!recent.length) {
-    wrap.innerHTML = '<p class="empty">No gaps logged.</p>';
-    return;
-  }
-  const tbody = document.createElement("tbody");
-  recent.forEach(g => {
-    const tr = document.createElement("tr");
-    tr.title = g.ffmpeg || "";
-    tr.innerHTML = `
-      <td>${fmtDt((g.gap_start || "").replace(' ', 'T'))}</td>
-      <td style="color:#c0392b;font-weight:600">${fmtDur(g.duration_s)}</td>
-      <td style="color:#7a90a8;font-size:.8rem"></td>`;
-    // textContent, not innerHTML: the cause is raw ffmpeg output.
-    tr.children[2].textContent = g.ffmpeg || "stream stalled";
-    tbody.appendChild(tr);
-  });
   wrap.innerHTML = "";
-  const table = document.createElement("table");
-  table.innerHTML = "<thead><tr><th>Gap start</th><th>Missing</th><th>Cause</th></tr></thead>";
-  table.appendChild(tbody);
-  wrap.appendChild(table);
+  wrap.appendChild(gapStatsTable("day", "Per day", data.day || []));
+  wrap.appendChild(gapStatsTable("month", "Per month", data.month || []));
+  wrap.appendChild(gapStatsTable("year", "Per year", data.year || []));
 }
 
 async function loadVehicleEvents(opts) {
@@ -7998,6 +8168,156 @@ def camera_page():
 @app.get("/camera/zones")
 def camera_zones_page():
     return Response(_CAMERA_PAGE, mimetype="text/html")
+
+
+_FOOTAGE_GAP_LOG_PAGE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Footage Gap Log &mdash; Smart Home</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #f0f4f8; color: #1a2535; padding: 1.5rem; }
+    h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: .4rem; letter-spacing: -.02em; }
+    .nav { margin-bottom: 1.2rem; }
+    .nav a { font-size: .85rem; color: #2e7dd4; text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+    .cam-tabs { display: flex; gap: .4rem; margin-bottom: 1rem; flex-wrap: wrap; }
+    .cam-tab { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px;
+               padding: .35rem 1rem; cursor: pointer; font-size: .85rem; font-weight: 500; }
+    .cam-tab.active { background: #e07820; color: #fff; border-color: #e07820; }
+    .panel { background: #fff; border-radius: 12px; padding: 1.2rem;
+             box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); }
+    #summary { margin-bottom: .8rem; font-size: .9rem; color: #4a6080; }
+    table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+    th { text-align: left; color: #7a90a8; font-size: .72rem; text-transform: uppercase;
+         letter-spacing: .06em; font-weight: 600; padding: .4rem .6rem; border-bottom: 1px solid #e8eef4; }
+    td { padding: .5rem .6rem; border-bottom: 1px solid #f0f4f8; color: #4a6080; vertical-align: top; }
+    td:first-child { color: #1a2535; white-space: nowrap; }
+    td.dur { color: #c0392b; font-weight: 600; white-space: nowrap; text-align: right; }
+    td.cause { color: #7a90a8; font-size: .8rem; word-break: break-word;
+               font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    tr.day td { background: #f5f8fc; color: #1a2535; font-weight: 600; font-size: .78rem; }
+    .empty { color: #7a90a8; font-size: .85rem; }
+    .error { color: #c0392b; font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <h1>Footage Gap Log</h1>
+  <div class="nav"><a href="/camera">&larr; Cameras</a></div>
+  <div class="cam-tabs" id="cam-tabs"></div>
+  <div class="panel">
+    <div id="summary"></div>
+    <div id="wrap"><p class="empty">Loading&hellip;</p></div>
+  </div>
+<script>
+function fail(msg) {
+  const wrap = document.getElementById("wrap");
+  wrap.innerHTML = "";
+  const p = document.createElement("p");
+  p.className = "error";
+  p.textContent = "\\u26a0 " + msg;
+  wrap.appendChild(p);
+}
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) {
+    let detail = r.status + " " + r.statusText;
+    try { const j = await r.json(); if (j.error) detail = j.error; } catch (e) {}
+    throw new Error(detail);
+  }
+  return r.json();
+}
+function fmtDur(s) {
+  if (s == null) return "";
+  if (s < 60) return (s < 10 ? s.toFixed(1) : Math.round(s)) + "s";
+  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  return m + "m" + (r ? " " + r + "s" : "");
+}
+function fmtTime(ts) {
+  return new Date(ts.replace(" ", "T")).toLocaleTimeString(undefined, {hour:'numeric', minute:'2-digit', second:'2-digit'});
+}
+function fmtDay(ts) {
+  return new Date(ts.slice(0, 10) + "T00:00").toLocaleDateString(undefined, {weekday:'long', month:'long', day:'numeric', year:'numeric'});
+}
+
+let activeCam = null;
+
+async function load() {
+  history.replaceState(null, "", "?cam=" + encodeURIComponent(activeCam));
+  document.querySelectorAll(".cam-tab").forEach(b => b.classList.toggle("active", b.dataset.cam === activeCam));
+  document.getElementById("summary").textContent = "";
+  document.getElementById("wrap").innerHTML = '<p class="empty">Loading&hellip;</p>';
+  let data;
+  try { data = await fetchJSON(`/api/camera/footage-gaps/${encodeURIComponent(activeCam)}?limit=0`); }
+  catch (e) { fail("Could not load the gap log: " + e.message); return; }
+  if (data.supported === false) { fail("This camera has no footage-gap log (it isn't served by the RTSP adapter)."); return; }
+  const gaps = data.recent || [];
+  const thr = data.threshold_s;
+  document.getElementById("summary").textContent = gaps.length
+    ? `${gaps.length} gap${gaps.length === 1 ? "" : "s"}, ${fmtDur(data.missing_s)} missing in total` + (thr ? ` (gaps over ${thr}s are logged)` : "") + ". Newest first."
+    : "No footage gaps logged" + (thr ? ` (over ${thr}s)` : "") + ".";
+  const wrap = document.getElementById("wrap");
+  wrap.innerHTML = "";
+  if (!gaps.length) return;
+  const table = document.createElement("table");
+  table.innerHTML = "<thead><tr><th>Start</th><th>End</th><th style='text-align:right'>Missing</th><th>Cause</th></tr></thead>";
+  const tbody = document.createElement("tbody");
+  let day = null;
+  gaps.forEach(g => {
+    const start = g.gap_start || "";
+    if (start.slice(0, 10) !== day) {
+      day = start.slice(0, 10);
+      const dayTotal = gaps.filter(x => (x.gap_start || "").slice(0, 10) === day)
+                           .reduce((a, x) => a + (x.duration_s || 0), 0);
+      const hr = document.createElement("tr");
+      hr.className = "day";
+      hr.innerHTML = `<td colspan="4"></td>`;
+      hr.firstChild.textContent = (day ? fmtDay(start) : "Unknown date") + " \\u2014 " + fmtDur(dayTotal) + " missing";
+      tbody.appendChild(hr);
+    }
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td></td><td></td><td class="dur"></td><td class="cause"></td>`;
+    tr.children[0].textContent = start ? fmtTime(start) : "?";
+    tr.children[1].textContent = g.gap_end ? fmtTime(g.gap_end) : "?";
+    tr.children[2].textContent = fmtDur(g.duration_s);
+    // textContent, not innerHTML: the cause is raw ffmpeg output.
+    tr.children[3].textContent = g.ffmpeg || "stream stalled";
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+async function init() {
+  let cams;
+  try { cams = await fetchJSON("/api/cameras"); }
+  catch (e) { fail("Could not load the camera list: " + e.message); return; }
+  if (!cams.length) { fail("No cameras configured."); return; }
+  const want = new URLSearchParams(location.search).get("cam");
+  activeCam = cams.some(c => c.name === want) ? want : cams[0].name;
+  const tabs = document.getElementById("cam-tabs");
+  cams.forEach(c => {
+    const b = document.createElement("button");
+    b.className = "cam-tab";
+    b.dataset.cam = c.name;
+    b.textContent = c.name;
+    b.onclick = () => { activeCam = c.name; load(); };
+    tabs.appendChild(b);
+  });
+  load();
+}
+init();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/camera/footage-gaps")
+def camera_footage_gap_log_page():
+    return Response(_FOOTAGE_GAP_LOG_PAGE, mimetype="text/html")
 # Garage door
 # ---------------------------------------------------------------------------
 

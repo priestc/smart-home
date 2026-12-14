@@ -48,6 +48,7 @@ import json
 import threading
 import subprocess
 import tempfile
+import urllib.parse
 import http.server
 import socketserver
 
@@ -284,9 +285,12 @@ def read_gaps():
 
 
 def gap_summary(limit=50):
+    """limit=0 returns every logged gap (for the gap log / statistics pages)."""
     gaps = read_gaps()
     total = round(sum(g.get("duration_s", 0) or 0 for g in gaps), 1)
-    recent = list(reversed(gaps))[:limit]  # newest first
+    recent = list(reversed(gaps))  # newest first
+    if limit:
+        recent = recent[:limit]
     return {"count": len(gaps), "missing_s": total,
             "threshold_s": GAP_THRESHOLD_S, "camera": CAMERA_NAME,
             "last": recent[0] if recent else None, "recent": recent}
@@ -365,7 +369,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, body, "application/json")
             return
         if path == "/gaps":
-            self._send(200, json.dumps(gap_summary()).encode(), "application/json")
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except ValueError:
+                self.send_error(400, "limit must be an integer (0 = all)")
+                return
+            self._send(200, json.dumps(gap_summary(limit=limit)).encode(), "application/json")
             return
         if path == "/health":
             age = frame_age()
