@@ -9082,7 +9082,7 @@ def api_night_sky_nights():
     return jsonify(out)
 
 
-@app.get("/api/night-sky/nights/<night>/composite.jpg")
+@app.get("/api/night-sky/nights/<night>/composite.gif")
 def api_night_sky_composite(night):
     import datetime as _dt
     from flask import send_file
@@ -9093,7 +9093,7 @@ def api_night_sky_composite(night):
         return ("Bad night date; use YYYY-MM-DD.", 400)
     if not p.is_file():
         return ("No composite for this night (smart-home sky-composite --night %s)." % night, 404)
-    return send_file(str(p), mimetype="image/jpeg", conditional=True)
+    return send_file(str(p), mimetype="image/gif", conditional=True)
 
 
 @app.get("/api/night-sky/events")
@@ -9251,11 +9251,11 @@ function renderComposite() {
   if (!n || !n.meteors) { wrap.style.display = 'none'; return; }
   wrap.style.display = '';
   document.getElementById('composite-h').textContent = `All ${n.meteors} meteor${n.meteors === 1 ? '' : 's'} of ${fmtNight(n.night)}, at once`;
-  const src = `/api/night-sky/nights/${n.night}/composite.jpg`;
+  const src = `/api/night-sky/nights/${n.night}/composite.gif`;
   document.getElementById('composite').innerHTML = n.has_composite
-    ? `<img src="${src}" alt="composite of the night's meteors" onclick="open_('<img src=&quot;${src}&quot;>')"
+    ? `<img src="${src}" alt="all the night's meteors going off at once" onclick="open_('<img src=&quot;${src}&quot;>')"
          onerror="this.outerHTML='<div class=&quot;cap err&quot;>Could not load the composite image.</div>'">
-       <div class="cap">Every streak the camera caught that night, laid onto one frame of the sky. Click a night above to see its own.</div>`
+       <div class="cap">Every meteor the camera caught that night, replayed over one frame of the sky so they all go off together. Click a night above to see its own.</div>`
     : `<div class="cap err">No composite built for this night yet. Run <code>smart-home sky-composite --night ${n.night}</code> on the server.</div>`;
 }
 async function loadEvents() {

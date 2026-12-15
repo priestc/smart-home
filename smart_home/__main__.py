@@ -533,7 +533,7 @@ def sky_scan(db, night, force, workers):
               help="Evening date, YYYY-MM-DD (default: last night). 'all' = every scanned night "
                    "with meteors whose recordings are still on disk.")
 def sky_composite(db, night):
-    """Rebuild a night's all-meteors-at-once image (sky-scan makes it automatically)."""
+    """Rebuild a night's all-meteors-at-once GIF (sky-scan makes it automatically)."""
     import datetime as _dt
     from smart_home import night_sky as _sky
     from smart_home.db import open_db

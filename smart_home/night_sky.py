@@ -17,10 +17,10 @@ How a meteor is told apart:
 Each meteor gets a 10 s clip and a stacked image (the brightest value of
 each pixel over the meteor's frames, so the streak shows whole).
 
-Each night also gets one composite (composite.jpg in the night's folder): every
-meteor's streak laid onto a single frame of the sky, as if they all fell at
-once. A streak is its frames' brightest-pixel stack minus the same for the
-seconds just before it, so only the meteor's own light is added.
+Each night also gets a composite (composite.gif in the night's folder): every
+meteor replayed over a single frame of the sky, all starting on the same
+frame, as if they fell at once. A meteor's light is its frames minus the sky
+in the seconds just before it, so only the meteor itself is added.
 """
 from __future__ import annotations
 
@@ -223,30 +223,41 @@ def _segment_at(ts: dt.datetime) -> Path | None:
     return best
 
 
-def _max_stack(cap, t0: float, t1: float):
-    """Brightest value of each pixel over the frames between t0 and t1 s."""
+def _frames(cap, t0: float, t1: float) -> list:
+    """The frames between t0 and t1 s of an open recording."""
     import cv2
-    import numpy as np
     cap.set(cv2.CAP_PROP_POS_MSEC, max(t0, 0) * 1000)
-    out = None
+    out = []
     while True:
         ok, f = cap.read()
         if not ok or cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 > t1:
             break
-        out = f if out is None else np.maximum(out, f)
+        out.append(f)
     return out
 
 
 def composite_path(night: dt.date) -> Path:
-    return OUT_DIR / night.strftime("%Y%m%d") / "composite.jpg"
+    return OUT_DIR / night.strftime("%Y%m%d") / "composite.gif"
+
+
+GIF_SCALE = 0.5        # 2304 wide -> 1152
+GIF_CROP_H = 720       # full-res rows kept: the sky plus the skyline
+GIF_FPS = 6            # night footage is ~4 fps; a little faster reads better
+GIF_LEAD, GIF_TAIL = 4, 6      # frames of empty sky before / after the burst
+TRAIL_DECAY = 0.72     # how fast a streak fades once its meteor is gone
 
 
 def build_composite(db_path: str, night: dt.date, log=print) -> Path:
-    """Lay all of a night's meteors onto one frame of the sky (composite.jpg).
+    """An animated GIF of all a night's meteors going off at the same moment.
 
-    Works from the sky_events rows alone, so it can be rebuilt for any night
-    whose recordings are still on disk (they're pruned after ~7 days).
+    Each meteor's frames, minus the sky just before it (so only its own light
+    is left, and only in a box around it), are lined up to start on the same
+    GIF frame and played over one frame of the night's sky, with a fading
+    trail. Works from the sky_events rows alone, so it can be rebuilt for any
+    night whose recordings are still on disk (they're pruned after ~7 days).
     """
+    import shutil
+    import tempfile
     import cv2
     import numpy as np
     from smart_home.db import open_db
@@ -257,7 +268,14 @@ def build_composite(db_path: str, night: dt.date, log=print) -> Path:
     if not rows:
         raise RuntimeError(f"no meteors logged for the night of {key}")
     P = lambda ts: dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S.%f")
-    base, glow, used, problems = None, None, 0, []
+
+    def small(img):
+        img = img[:GIF_CROP_H]
+        return cv2.resize(img, (round(img.shape[1] * GIF_SCALE), round(img.shape[0] * GIF_SCALE)),
+                          interpolation=cv2.INTER_AREA)
+
+    base, used, problems = None, 0, []
+    anim: list = []                        # per GIF frame: brightest meteor light so far
     mid = P(rows[len(rows) // 2]["ts"])
     for r in rows:
         start = P(r["ts"])
@@ -267,36 +285,74 @@ def build_composite(db_path: str, night: dt.date, log=print) -> Path:
             continue
         pts = (start - seg_start(seg)).total_seconds()
         cap = cv2.VideoCapture(str(seg))
-        streak = _max_stack(cap, pts - 0.3, pts + r["duration_s"] + 0.7)
+        frames = _frames(cap, pts - 0.3, pts + r["duration_s"] + 0.7)
         # the sky just before (or, at a segment's start, just after) the meteor
-        bg = (_max_stack(cap, pts - 2.8, pts - 0.6) if pts >= 2.0
-              else _max_stack(cap, pts + r["duration_s"] + 1.0, pts + r["duration_s"] + 3.2))
+        bgf = (_frames(cap, pts - 2.8, pts - 0.6) if pts >= 2.0
+               else _frames(cap, pts + r["duration_s"] + 1.0, pts + r["duration_s"] + 3.2))
         cap.release()
-        if streak is None or bg is None:
+        if not frames or not bgf:
             problems.append(f"{start:%H:%M:%S}: frames unreadable in {seg.name}")
             continue
+        bg = np.maximum.reduce(bgf)
         if base is None or abs((start - mid).total_seconds()) < abs((base[1] - mid).total_seconds()):
-            base = (bg, start)                     # sky frame nearest the night's middle meteor
-        d = cv2.subtract(streak, bg)               # meteor light only (saturates at 0)
-        d[d < 18] = 0                              # sensor noise
-        keep = np.zeros(d.shape[:2], np.uint8)     # only around this meteor, not planes/bugs elsewhere
+            # sky nearest the night's middle meteor; the median of a few frames is less grainy
+            base = (np.median(np.stack(bgf), axis=0).astype(np.uint8), start)
+        keep = np.zeros(bg.shape[:2], np.uint8)    # only around this meteor, not planes/bugs elsewhere
         half = r["length_px"] / 2 + 80
         x0, y0 = int(max(r["x"] - half, 0)), int(max(r["y"] - half, 0))
         keep[y0:int(r["y"] + half), x0:int(r["x"] + half)] = 1
-        d *= keep[:, :, None]
-        glow = d if glow is None else np.maximum(glow, d)
+        lights = []
+        for f in frames:
+            d = cv2.subtract(f, bg)                # meteor light only (saturates at 0)
+            d[d < 18] = 0                          # sensor noise
+            d *= keep[:, :, None]
+            if lights or d.any():                  # line every meteor up on its first lit frame
+                lights.append(small(d))
+        if not lights:
+            problems.append(f"{start:%H:%M:%S}: no streak above the noise")
+            continue
+        for k, d in enumerate(lights):
+            if k < len(anim):
+                anim[k] = np.maximum(anim[k], d)
+            else:
+                anim.append(d)
         used += 1
-    if base is None:
+    if base is None or not anim:
         raise RuntimeError(f"night of {key}: no meteor frames readable ({'; '.join(problems)})")
-    img = cv2.add(base[0], glow)
-    # cover the camera's clock (it would show one moment) with the night's label
-    cv2.rectangle(img, (0, 0), (760, 96), (0, 0, 0), -1)
+
+    sky = small(base[0]).astype(np.float32)
+    glow = np.zeros_like(sky)
+    seq = [sky] * GIF_LEAD
+    for d in anim + [None] * 10:                   # the burst, then its trails fading out
+        glow = glow * TRAIL_DECAY
+        if d is not None:
+            glow = np.maximum(glow, d.astype(np.float32))
+        seq.append(sky + glow)
+    seq += [sky] * GIF_TAIL
     label = f"{night:%b %-d, %Y} - {used} meteor{'s' if used != 1 else ''}"
-    cv2.putText(img, label, (24, 64), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 3, cv2.LINE_AA)
     out = composite_path(night)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    log(f"[sky] {key}: composite of {used}/{len(rows)} meteors -> {out}"
+    tmp = Path(tempfile.mkdtemp(prefix="sky-gif-"))
+    try:
+        for i, fr in enumerate(seq):
+            img = np.clip(fr, 0, 255).astype(np.uint8)
+            # cover the camera's clock (it would show one moment) with the night's label
+            cv2.rectangle(img, (0, 0), (380, 48), (0, 0, 0), -1)
+            cv2.putText(img, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.imwrite(str(tmp / f"f{i:04d}.png"), img)
+        res = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(GIF_FPS), "-i", str(tmp / "f%04d.png"),
+             "-vf", "split[a][b];[a]palettegen=max_colors=256[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+             "-loop", "0", str(out)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg could not make the GIF: {res.stderr.strip()[-400:]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    old = out.with_name("composite.jpg")            # the earlier still version
+    if old.exists():
+        old.unlink()
+    log(f"[sky] {key}: GIF of {used}/{len(rows)} meteors at once, {len(seq)} frames, "
+        f"{out.stat().st_size // 1024} KB -> {out}"
         + (f" ({len(problems)} skipped: {'; '.join(problems)})" if problems else ""))
     return out
 
