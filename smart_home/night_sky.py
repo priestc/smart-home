@@ -247,6 +247,15 @@ GIF_LEAD, GIF_TAIL = 4, 6      # frames of empty sky before / after the burst
 TRAIL_DECAY = 0.72     # how fast a streak fades once its meteor is gone
 
 
+def _encode_gif(frames_dir: Path, out: Path) -> None:
+    res = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(GIF_FPS), "-i", str(frames_dir / "f%04d.png"),
+         "-vf", "split[a][b];[a]palettegen=max_colors=256[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+         "-loop", "0", str(out)], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg could not make the GIF: {res.stderr.strip()[-400:]}")
+
+
 def build_composite(db_path: str, night: dt.date, log=print) -> Path:
     """An animated GIF of all a night's meteors going off at the same moment.
 
@@ -340,12 +349,7 @@ def build_composite(db_path: str, night: dt.date, log=print) -> Path:
             cv2.rectangle(img, (0, 0), (380, 48), (0, 0, 0), -1)
             cv2.putText(img, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.imwrite(str(tmp / f"f{i:04d}.png"), img)
-        res = subprocess.run(
-            ["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(GIF_FPS), "-i", str(tmp / "f%04d.png"),
-             "-vf", "split[a][b];[a]palettegen=max_colors=256[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
-             "-loop", "0", str(out)], capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg could not make the GIF: {res.stderr.strip()[-400:]}")
+        _encode_gif(tmp, out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     old = out.with_name("composite.jpg")            # the earlier still version
@@ -445,3 +449,97 @@ def scan_night(db_path: str, night: dt.date, workers: int = 6, force: bool = Fal
     if saved:
         build_composite(db_path, night, log=log)
     return {"night": key, "meteors": saved, "dark_segments": len(dark), "errors": errors}
+
+
+# --- Sharing ------------------------------------------------------------------
+# The share button on /night-sky: blur the camera's privacy zone (the
+# "personally identifiable" zone in cameras.json -- the mountains and the
+# neighbours' houses, which would give away where this is) in every frame,
+# upload the result to catbox.moe (anonymous, no account; links are direct, so
+# they work in a forum's [img] tag), and remember the link so a second click
+# doesn't upload it again.
+
+CAMERA = "window"
+SHARE_HOST = "https://catbox.moe/user/api.php"
+
+
+def share_paths(night: dt.date) -> tuple[Path, Path]:
+    d = OUT_DIR / night.strftime("%Y%m%d")
+    return d / "composite-public.gif", d / "composite-share.json"
+
+
+def shared(night: dt.date) -> dict | None:
+    """The night's earlier upload ({url, uploaded_at}), if it's still current."""
+    gif = composite_path(night)
+    _, info = share_paths(night)
+    if not info.is_file() or not gif.is_file():
+        return None
+    rec = json.loads(info.read_text())
+    return rec if rec.get("source_mtime") == gif.stat().st_mtime else None   # GIF rebuilt since
+
+
+def blur_public_gif(night: dt.date) -> Path:
+    """composite-public.gif: the night's GIF with the privacy zone blurred."""
+    import shutil
+    import tempfile
+    import cv2
+    from smart_home import camera as _camera
+    from smart_home import vehicles as _veh
+    src = composite_path(night)
+    if not src.is_file():
+        raise RuntimeError(f"no composite GIF for the night of {night}")
+    cam = next((c for c in _camera.load_config() if c.get("name") == CAMERA), None)
+    if cam is None:
+        raise RuntimeError(f"no camera {CAMERA!r} in cameras.json, so no privacy zone to blur")
+    pts = _veh.pii_points(cam)
+    if not pts:
+        raise RuntimeError(f"camera {CAMERA!r} has no 'personally identifiable' zone; "
+                           "refusing to share it unblurred")
+    out, _ = share_paths(night)
+    tmp = Path(tempfile.mkdtemp(prefix="sky-share-"))
+    try:
+        res = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(src), str(tmp / "in%04d.png")],
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg could not read {src.name}: {res.stderr.strip()[-400:]}")
+        frames = sorted(tmp.glob("in*.png"))
+        if not frames:
+            raise RuntimeError(f"no frames in {src.name}")
+        mask = None
+        for i, fp in enumerate(frames):
+            img = cv2.imread(str(fp))
+            h, w = img.shape[:2]
+            if mask is None:
+                # zone points are fractions of the full 2304x1296 frame; the GIF is
+                # its top GIF_CROP_H rows, scaled -- so draw at full-frame aspect and crop
+                full_h = round(w * 1296 / 2304)
+                mask = _veh._zone_mask(pts, w, full_h)[:h]
+                k = (max(w, h) // 18) | 1                  # same strength as scrub_pii_image
+            blurred = cv2.GaussianBlur(img, (k, k), 0)
+            img[mask > 0] = blurred[mask > 0]
+            cv2.imwrite(str(tmp / f"f{i:04d}.png"), img)
+        _encode_gif(tmp, out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+def share_composite(night: dt.date, log=print) -> dict:
+    """Blur, upload and return {url, uploaded_at, cached}. Re-uses an earlier upload."""
+    import httpx
+    prev = shared(night)
+    if prev:
+        return {**prev, "cached": True}
+    public = blur_public_gif(night)
+    with open(public, "rb") as f:
+        r = httpx.post(SHARE_HOST, data={"reqtype": "fileupload"},
+                       files={"fileToUpload": (f"meteors-{night:%Y%m%d}.gif", f, "image/gif")},
+                       timeout=120, headers={"User-Agent": "smart-home-night-sky"})
+    url = r.text.strip()
+    if r.status_code != 200 or not url.startswith("https://"):
+        raise RuntimeError(f"catbox.moe upload failed: HTTP {r.status_code}: {url[:300]}")
+    rec = {"url": url, "uploaded_at": dt.datetime.now().isoformat(timespec="seconds"),
+           "source_mtime": composite_path(night).stat().st_mtime}
+    share_paths(night)[1].write_text(json.dumps(rec, indent=1))
+    log(f"[sky] {night}: shared {public.name} -> {url}")
+    return {**rec, "cached": False}

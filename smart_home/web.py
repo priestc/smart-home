@@ -9077,7 +9077,12 @@ def api_night_sky_nights():
     for r in rows:
         d = dict(r)
         d["errors"] = json.loads(d["errors"]) if d.get("errors") else []
-        d["has_composite"] = _sky.composite_path(_dt.date.fromisoformat(d["night"])).is_file()
+        n = _dt.date.fromisoformat(d["night"])
+        d["has_composite"] = _sky.composite_path(n).is_file()
+        try:
+            d["share_url"] = (_sky.shared(n) or {}).get("url")
+        except (OSError, ValueError) as e:
+            d["share_url"], d["share_error"] = None, f"unreadable share record: {e}"
         out.append(d)
     return jsonify(out)
 
@@ -9094,6 +9099,22 @@ def api_night_sky_composite(night):
     if not p.is_file():
         return ("No composite for this night (smart-home sky-composite --night %s)." % night, 404)
     return send_file(str(p), mimetype="image/gif", conditional=True)
+
+
+@app.post("/api/night-sky/nights/<night>/share")
+def api_night_sky_share(night):
+    """Blur the privacy zone, upload to a public image host, return the link."""
+    import datetime as _dt
+    from smart_home import night_sky as _sky
+    try:
+        n = _dt.date.fromisoformat(night)
+    except ValueError:
+        return jsonify({"error": "Bad night date; use YYYY-MM-DD."}), 400
+    try:
+        return jsonify(_sky.share_composite(n, log=lambda m: app.logger.info(m)))
+    except Exception as e:
+        app.logger.exception("night-sky share failed")
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 502
 
 
 @app.get("/api/night-sky/events")
@@ -9177,6 +9198,20 @@ _NIGHT_SKY_PAGE = """\
     #composite { background: #16203a; border: 1px solid #24304d; border-radius: 14px; overflow: hidden; margin-bottom: .4rem; }
     #composite img { width: 100%; display: block; background: #000; cursor: zoom-in; }
     #composite .cap { padding: .55rem .8rem; font-size: .8rem; color: #8597b5; }
+    #composite-h-row { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; }
+    #composite-h-row h2 { margin-right: auto; }
+    .share-btn { background: #2b4f8f; border: 1px solid #3d68b3; color: #fff; border-radius: 999px;
+                 padding: .35rem 1rem; font-size: .85rem; font-weight: 600; cursor: pointer; }
+    .share-btn:disabled { opacity: .6; cursor: wait; }
+    #share-out { display: none; background: #16203a; border: 1px solid #24304d; border-radius: 12px;
+                 padding: .7rem .8rem; margin-bottom: .6rem; font-size: .82rem; }
+    #share-out .row { display: flex; gap: .5rem; align-items: center; margin-top: .4rem; }
+    #share-out .row span { width: 4.5rem; color: #8597b5; }
+    #share-out input { flex: 1; background: #0d1424; border: 1px solid #24304d; color: #dbe4f3;
+                       border-radius: 6px; padding: .35rem .5rem; font: .8rem ui-monospace, monospace; }
+    #share-out button { background: none; border: 1px solid #24304d; color: #7fb2ff; border-radius: 6px;
+                        padding: .3rem .7rem; cursor: pointer; }
+    #share-out .err { font-size: .82rem; }
   </style>
 </head>
 <body>
@@ -9192,7 +9227,11 @@ _NIGHT_SKY_PAGE = """\
     </table>
   </div>
   <div id="composite-wrap" style="display:none">
-    <h2 id="composite-h">All at once</h2>
+    <div id="composite-h-row">
+      <h2 id="composite-h">All at once</h2>
+      <button class="share-btn" id="share-btn" onclick="shareComposite()">Share</button>
+    </div>
+    <div id="share-out"></div>
     <div id="composite"></div>
   </div>
   <h2 id="events-h" style="display:none">Log</h2>
@@ -9252,11 +9291,50 @@ function renderComposite() {
   wrap.style.display = '';
   document.getElementById('composite-h').textContent = `All ${n.meteors} meteor${n.meteors === 1 ? '' : 's'} of ${fmtNight(n.night)}, at once`;
   const src = `/api/night-sky/nights/${n.night}/composite.gif`;
+  shareNight = n;
+  const btn = document.getElementById('share-btn');
+  btn.style.display = n.has_composite ? '' : 'none';
+  btn.disabled = false;
+  btn.textContent = n.share_url ? 'Share link' : 'Share';
+  document.getElementById('share-out').style.display = 'none';
   document.getElementById('composite').innerHTML = n.has_composite
     ? `<img src="${src}" alt="all the night's meteors going off at once" onclick="open_('<img src=&quot;${src}&quot;>')"
          onerror="this.outerHTML='<div class=&quot;cap err&quot;>Could not load the composite image.</div>'">
        <div class="cap">Every meteor the camera caught that night, replayed over one frame of the sky so they all go off together. Click a night above to see its own.</div>`
     : `<div class="cap err">No composite built for this night yet. Run <code>smart-home sky-composite --night ${n.night}</code> on the server.</div>`;
+}
+let shareNight = null;
+function shareBox(html) { const el = document.getElementById('share-out'); el.innerHTML = html; el.style.display = 'block'; }
+async function copyField(id, btn) {
+  const f = document.getElementById(id);
+  try { await navigator.clipboard.writeText(f.value); btn.textContent = 'Copied'; }
+  catch (e) { f.select(); btn.textContent = 'Press \u2318C'; }
+  setTimeout(() => btn.textContent = 'Copy', 1600);
+}
+async function shareComposite() {
+  const n = shareNight, btn = document.getElementById('share-btn');
+  if (!n) return;
+  btn.disabled = true;
+  btn.textContent = n.share_url ? 'Loading\u2026' : 'Blurring & uploading\u2026';
+  try {
+    const r = await fetch(`/api/night-sky/nights/${n.night}/share`, {method: 'POST'});
+    let j;
+    try { j = await r.json(); } catch (e) { throw new Error(`HTTP ${r.status} ${r.statusText} (not JSON)`); }
+    if (!r.ok || j.error) throw new Error(j.error || `HTTP ${r.status}`);
+    n.share_url = j.url;
+    const bb = `[img]${j.url}[/img]`;
+    shareBox(`Mountains and houses blurred, uploaded to catbox.moe${j.cached ? ' (earlier upload)' : ''}.
+      <div class="row"><span>BBCode</span><input id="share-bb" readonly value="${esc(bb)}" onclick="this.select()">
+        <button onclick="copyField('share-bb', this)">Copy</button></div>
+      <div class="row"><span>URL</span><input id="share-url" readonly value="${esc(j.url)}" onclick="this.select()">
+        <button onclick="copyField('share-url', this)">Copy</button>
+        <a href="${esc(j.url)}" target="_blank" rel="noopener" style="color:#7fb2ff">open</a></div>`);
+    copyField('share-bb', document.querySelector('#share-out .row button'));
+    btn.textContent = 'Share link';
+  } catch (e) {
+    shareBox(`<div class="err">\u26a0 Could not share: ${esc(e.message)}</div>`);
+    btn.textContent = 'Share';
+  } finally { btn.disabled = false; }
 }
 async function loadEvents() {
   renderComposite();
