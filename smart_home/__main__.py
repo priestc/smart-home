@@ -527,6 +527,34 @@ def sky_scan(db, night, force, workers):
         raise SystemExit(1)
 
 
+@main.command("sky-composite")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--night", default=None,
+              help="Evening date, YYYY-MM-DD (default: last night). 'all' = every scanned night "
+                   "with meteors whose recordings are still on disk.")
+def sky_composite(db, night):
+    """Rebuild a night's all-meteors-at-once image (sky-scan makes it automatically)."""
+    import datetime as _dt
+    from smart_home import night_sky as _sky
+    from smart_home.db import open_db
+    if night == "all":
+        nights = [_dt.date.fromisoformat(r[0]) for r in open_db(db).execute(
+            "SELECT night FROM sky_scans WHERE meteors > 0 ORDER BY night")]
+    elif night:
+        nights = [_dt.date.fromisoformat(night)]
+    else:
+        nights = [_dt.date.today() - _dt.timedelta(days=1)]
+    failed = False
+    for n in nights:
+        try:
+            _sky.build_composite(db, n, log=click.echo)
+        except Exception as e:
+            failed = True
+            click.echo(f"[sky] composite for {n} failed: {type(e).__name__}: {e}", err=True)
+    if failed:
+        raise SystemExit(1)
+
+
 @main.command("sd-card")
 @click.option("--check", "do_check", is_flag=True,
               help="Push any reminders that are due (what the hourly timer runs).")

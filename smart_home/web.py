@@ -9071,12 +9071,29 @@ def vehicles_page():
 def api_night_sky_nights():
     with _conn() as conn:
         rows = conn.execute("SELECT * FROM sky_scans ORDER BY night DESC").fetchall()
+    import datetime as _dt
+    from smart_home import night_sky as _sky
     out = []
     for r in rows:
         d = dict(r)
         d["errors"] = json.loads(d["errors"]) if d.get("errors") else []
+        d["has_composite"] = _sky.composite_path(_dt.date.fromisoformat(d["night"])).is_file()
         out.append(d)
     return jsonify(out)
+
+
+@app.get("/api/night-sky/nights/<night>/composite.jpg")
+def api_night_sky_composite(night):
+    import datetime as _dt
+    from flask import send_file
+    from smart_home import night_sky as _sky
+    try:
+        p = _sky.composite_path(_dt.date.fromisoformat(night))
+    except ValueError:
+        return ("Bad night date; use YYYY-MM-DD.", 400)
+    if not p.is_file():
+        return ("No composite for this night (smart-home sky-composite --night %s)." % night, 404)
+    return send_file(str(p), mimetype="image/jpeg", conditional=True)
 
 
 @app.get("/api/night-sky/events")
@@ -9157,6 +9174,9 @@ _NIGHT_SKY_PAGE = """\
     #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.9); display: none; align-items: center;
                 justify-content: center; z-index: 50; cursor: zoom-out; }
     #lightbox img, #lightbox video { max-width: 95vw; max-height: 90vh; }
+    #composite { background: #16203a; border: 1px solid #24304d; border-radius: 14px; overflow: hidden; margin-bottom: .4rem; }
+    #composite img { width: 100%; display: block; background: #000; cursor: zoom-in; }
+    #composite .cap { padding: .55rem .8rem; font-size: .8rem; color: #8597b5; }
   </style>
 </head>
 <body>
@@ -9170,6 +9190,10 @@ _NIGHT_SKY_PAGE = """\
       <thead><tr><th>Night of</th><th>Dark footage</th><th>Meteors</th><th></th><th>Scanned</th></tr></thead>
       <tbody id="nights"></tbody>
     </table>
+  </div>
+  <div id="composite-wrap" style="display:none">
+    <h2 id="composite-h">All at once</h2>
+    <div id="composite"></div>
   </div>
   <h2 id="events-h" style="display:none">Log</h2>
   <div class="filter" id="filter"></div>
@@ -9220,7 +9244,22 @@ async function selectNight(n) {
   await loadEvents();
 }
 function open_(html) { const lb = document.getElementById('lightbox'); lb.innerHTML = html; lb.style.display = 'flex'; }
+function renderComposite() {
+  // the selected night's, else the latest night that has one
+  const n = selected ? nights.find(x => x.night === selected) : nights.find(x => x.has_composite);
+  const wrap = document.getElementById('composite-wrap');
+  if (!n || !n.meteors) { wrap.style.display = 'none'; return; }
+  wrap.style.display = '';
+  document.getElementById('composite-h').textContent = `All ${n.meteors} meteor${n.meteors === 1 ? '' : 's'} of ${fmtNight(n.night)}, at once`;
+  const src = `/api/night-sky/nights/${n.night}/composite.jpg`;
+  document.getElementById('composite').innerHTML = n.has_composite
+    ? `<img src="${src}" alt="composite of the night's meteors" onclick="open_('<img src=&quot;${src}&quot;>')"
+         onerror="this.outerHTML='<div class=&quot;cap err&quot;>Could not load the composite image.</div>'">
+       <div class="cap">Every streak the camera caught that night, laid onto one frame of the sky. Click a night above to see its own.</div>`
+    : `<div class="cap err">No composite built for this night yet. Run <code>smart-home sky-composite --night ${n.night}</code> on the server.</div>`;
+}
 async function loadEvents() {
+  renderComposite();
   const evs = await fetchJSON('/api/night-sky/events' + (selected ? `?night=${selected}` : ''));
   document.getElementById('events-h').style.display = evs.length || selected ? '' : 'none';
   document.getElementById('filter').innerHTML = selected

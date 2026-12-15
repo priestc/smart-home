@@ -16,6 +16,11 @@ How a meteor is told apart:
     (segments whose sky isn't dark are skipped).
 Each meteor gets a 10 s clip and a stacked image (the brightest value of
 each pixel over the meteor's frames, so the streak shows whole).
+
+Each night also gets one composite (composite.jpg in the night's folder): every
+meteor's streak laid onto a single frame of the sky, as if they all fell at
+once. A streak is its frames' brightest-pixel stack minus the same for the
+seconds just before it, so only the meteor's own light is added.
 """
 from __future__ import annotations
 
@@ -204,6 +209,98 @@ def _stack_image(m: dict, out: Path) -> None:
     cv2.imwrite(str(out), stack[y0:y0 + ch, x0:x0 + cw], [cv2.IMWRITE_JPEG_QUALITY, 90])
 
 
+def _segment_at(ts: dt.datetime) -> Path | None:
+    """The recording segment that holds wall-clock time `ts`."""
+    best = None
+    for p in sorted(REC_DIR.glob("window-*.mp4")):
+        try:
+            if seg_start(p) <= ts:
+                best = p
+            else:
+                break
+        except AttributeError:
+            continue
+    return best
+
+
+def _max_stack(cap, t0: float, t1: float):
+    """Brightest value of each pixel over the frames between t0 and t1 s."""
+    import cv2
+    import numpy as np
+    cap.set(cv2.CAP_PROP_POS_MSEC, max(t0, 0) * 1000)
+    out = None
+    while True:
+        ok, f = cap.read()
+        if not ok or cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 > t1:
+            break
+        out = f if out is None else np.maximum(out, f)
+    return out
+
+
+def composite_path(night: dt.date) -> Path:
+    return OUT_DIR / night.strftime("%Y%m%d") / "composite.jpg"
+
+
+def build_composite(db_path: str, night: dt.date, log=print) -> Path:
+    """Lay all of a night's meteors onto one frame of the sky (composite.jpg).
+
+    Works from the sky_events rows alone, so it can be rebuilt for any night
+    whose recordings are still on disk (they're pruned after ~7 days).
+    """
+    import cv2
+    import numpy as np
+    from smart_home.db import open_db
+    key = night.isoformat()
+    conn = open_db(db_path)
+    rows = conn.execute("SELECT ts, duration_s, x, y, length_px FROM sky_events "
+                        "WHERE night=? AND kind='meteor' ORDER BY ts", (key,)).fetchall()
+    if not rows:
+        raise RuntimeError(f"no meteors logged for the night of {key}")
+    P = lambda ts: dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S.%f")
+    base, glow, used, problems = None, None, 0, []
+    mid = P(rows[len(rows) // 2]["ts"])
+    for r in rows:
+        start = P(r["ts"])
+        seg = _segment_at(start)
+        if seg is None:
+            problems.append(f"{start:%H:%M:%S}: no recording")
+            continue
+        pts = (start - seg_start(seg)).total_seconds()
+        cap = cv2.VideoCapture(str(seg))
+        streak = _max_stack(cap, pts - 0.3, pts + r["duration_s"] + 0.7)
+        # the sky just before (or, at a segment's start, just after) the meteor
+        bg = (_max_stack(cap, pts - 2.8, pts - 0.6) if pts >= 2.0
+              else _max_stack(cap, pts + r["duration_s"] + 1.0, pts + r["duration_s"] + 3.2))
+        cap.release()
+        if streak is None or bg is None:
+            problems.append(f"{start:%H:%M:%S}: frames unreadable in {seg.name}")
+            continue
+        if base is None or abs((start - mid).total_seconds()) < abs((base[1] - mid).total_seconds()):
+            base = (bg, start)                     # sky frame nearest the night's middle meteor
+        d = cv2.subtract(streak, bg)               # meteor light only (saturates at 0)
+        d[d < 18] = 0                              # sensor noise
+        keep = np.zeros(d.shape[:2], np.uint8)     # only around this meteor, not planes/bugs elsewhere
+        half = r["length_px"] / 2 + 80
+        x0, y0 = int(max(r["x"] - half, 0)), int(max(r["y"] - half, 0))
+        keep[y0:int(r["y"] + half), x0:int(r["x"] + half)] = 1
+        d *= keep[:, :, None]
+        glow = d if glow is None else np.maximum(glow, d)
+        used += 1
+    if base is None:
+        raise RuntimeError(f"night of {key}: no meteor frames readable ({'; '.join(problems)})")
+    img = cv2.add(base[0], glow)
+    # cover the camera's clock (it would show one moment) with the night's label
+    cv2.rectangle(img, (0, 0), (760, 96), (0, 0, 0), -1)
+    label = f"{night:%b %-d, %Y} - {used} meteor{'s' if used != 1 else ''}"
+    cv2.putText(img, label, (24, 64), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 3, cv2.LINE_AA)
+    out = composite_path(night)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    log(f"[sky] {key}: composite of {used}/{len(rows)} meteors -> {out}"
+        + (f" ({len(problems)} skipped: {'; '.join(problems)})" if problems else ""))
+    return out
+
+
 def _clip(m: dict, out: Path) -> None:
     first = m["dets"][0]
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", str(max(first["pts"] - CLIP_PRE, 0)),
@@ -289,4 +386,6 @@ def scan_night(db_path: str, night: dt.date, workers: int = 6, force: bool = Fal
     conn.commit()
     log(f"[sky] {key}: {saved} meteors in {len(dark)} dark segments ({dark_frames} frames)"
         + (f"; {len(errors)} segment errors" if errors else ""))
+    if saved:
+        build_composite(db_path, night, log=log)
     return {"night": key, "meteors": saved, "dark_segments": len(dark), "errors": errors}
