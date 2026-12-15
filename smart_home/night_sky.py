@@ -411,7 +411,7 @@ def night_segments(night: dt.date) -> list[Path]:
 
 def scan_night(db_path: str, night: dt.date, workers: int = 6, force: bool = False, log=print) -> dict:
     """Scan one night (evening of `night` to next morning) and store its meteors."""
-    from multiprocessing import Pool
+    import multiprocessing
     from smart_home.db import open_db
     conn = open_db(db_path)
     key = night.isoformat()
@@ -425,7 +425,10 @@ def scan_night(db_path: str, night: dt.date, workers: int = 6, force: bool = Fal
     horizon = horizon_for(dt.datetime.combine(night, dt.time(22, 0)), conn=conn, log=log)
     log(f"[sky] scanning {len(segs)} segments for the night of {key} with {workers} workers")
     results, errors = [], []
-    with Pool(workers) as pool:
+    # spawn, not fork: this process has already used OpenCV (horizon_for), and a
+    # forked child can inherit one of its thread-pool locks held -- the workers
+    # then hang forever (12/15: a re-scan sat 3 h at 0 segments).
+    with multiprocessing.get_context("spawn").Pool(workers) as pool:
         for i, r in enumerate(pool.imap_unordered(functools.partial(scan_segment, horizon=horizon),
                                                    [str(p) for p in segs]), 1):
             results.append(r)
