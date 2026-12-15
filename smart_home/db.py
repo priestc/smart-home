@@ -206,6 +206,28 @@ def open_db(path: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS sky_events_ts ON sky_events (ts)")
+    # Camera alignment (smart_home/zone_align.py): each measurement of how far a
+    # camera has turned/shifted since its zones were drawn. A is the 2x3 affine
+    # (JSON) taking reference-image pixels to the camera's pixels at `ts`.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS camera_alignment (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts        TEXT NOT NULL,
+            camera    TEXT NOT NULL,
+            source    TEXT NOT NULL,
+            ok        INTEGER NOT NULL,
+            angle     REAL,
+            dx        REAL,
+            dy        REAL,
+            scale     REAL,
+            inliers   INTEGER,
+            matches   INTEGER,
+            A         TEXT,
+            ref_saved TEXT,
+            note      TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS camera_alignment_cam_ts ON camera_alignment (camera, ts)")
     # Garage cars (smart_home/garage_auto.py): whether each garage car is home
     # or away. Only an away car's door can be auto-opened, and only for that car.
     conn.execute("""

@@ -6738,12 +6738,16 @@ def api_camera_zones_get(name):
     cam = next((c for c in cameras if c["name"] == name), None)
     if cam is None:
         return jsonify([])
-    return jsonify(cam.get("zones", []))
+    # shown on the live frame, so moved to where the camera points now
+    from smart_home import zone_align as _za
+    return jsonify(_za.aligned_cam(cam).get("zones", []))
 
 
 @app.post("/api/camera/zones/<name>")
 def api_camera_zones_set(name):
+    """Save zones drawn on the live frame, and that frame as their reference."""
     from smart_home import camera as _camera
+    from smart_home import zone_align as _za
     zones = request.get_json(silent=True)
     if not isinstance(zones, list):
         return ("Expected JSON array", 400)
@@ -6751,9 +6755,29 @@ def api_camera_zones_set(name):
     cam = next((c for c in cameras if c["name"] == name), None)
     if cam is None:
         return ("Camera not found", 404)
+    try:   # without the frame they were drawn on, a later camera move couldn't be corrected
+        jpg = _za.snapshot(cam)
+    except RuntimeError as e:
+        return (f"Zones NOT saved: {e}. The current frame is saved with the zones so camera "
+                f"moves can be corrected; try again when the camera answers.", 502)
+    _za.save_reference(name, jpg, zones)
     cam["zones"] = zones
     _camera.save_config(cameras)
     return jsonify({"ok": True})
+
+
+@app.get("/api/camera/alignment/<name>")
+def api_camera_alignment(name):
+    """How far the camera has turned since its zones were drawn."""
+    from smart_home import zone_align as _za
+    meta = _za.reference_meta(name)
+    out = {"camera": name, "reference_saved_at": meta.get("saved_at") if meta else None,
+           "current": _za.current(name)}
+    with _conn() as conn:
+        r = conn.execute("SELECT ts, ok, angle, dx, dy, inliers, note FROM camera_alignment "
+                         "WHERE camera=? AND source='live' ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+    out["last_check"] = dict(r) if r else None
+    return jsonify(out)
 
 
 @app.get("/api/cameras")
@@ -7881,6 +7905,7 @@ _CAMERA_PAGE = """\
       <button class="btn primary" onclick="saveZones()">Save Zones</button>
     </div>
     <div id="status"></div>
+    <p class="hint" id="align-info"></p>
     <div class="zones-list" id="zones-list"></div>
   </div>
 <script>
@@ -8262,18 +8287,46 @@ async function loadZones() {
 }
 
 async function saveZones() {
-  const r = await fetch(`/api/camera/zones/${encodeURIComponent(activeCam)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(zones),
-  });
   const st = document.getElementById("status");
+  let r;
+  try {
+    r = await fetch(`/api/camera/zones/${encodeURIComponent(activeCam)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(zones),
+    });
+  } catch (e) {
+    st.style.color = "#c0392b"; st.textContent = "Error saving zones: " + e.message; return;
+  }
   if (r.ok) {
-    st.textContent = "✓ Zones saved.";
+    st.style.color = "#2a9d6e";
+    st.textContent = "✓ Zones saved, with this frame as their reference.";
     setTimeout(() => st.textContent = "", 3000);
+    loadAlignment();
   } else {
     st.style.color = "#c0392b";
-    st.textContent = "Error saving zones.";
+    st.textContent = "Error saving zones: " + (await r.text()).slice(0, 300);
+  }
+}
+
+async function loadAlignment() {
+  const el = document.getElementById("align-info");
+  try {
+    const a = await fetchJSON(`/api/camera/alignment/${encodeURIComponent(activeCam)}`);
+    if (!a.reference_saved_at) {
+      el.textContent = "No reference frame saved for these zones yet, so camera moves can't be corrected. Save Zones to make one.";
+      el.style.color = "#c0392b"; return;
+    }
+    el.style.color = "";
+    const c = a.current, fmt = s => s ? new Date(s).toLocaleString() : "never";
+    const moved = Math.abs(c.angle) > 0.05 || Math.hypot(c.dx, c.dy) > 2;
+    let t = `Zones drawn on the frame of ${fmt(a.reference_saved_at)}. `
+      + (moved ? `The camera has since turned ${c.angle.toFixed(2)}° and shifted ${Math.round(c.dx)},${Math.round(c.dy)} px; the zones shown are moved to match (measured ${fmt(c.measured_at)}).`
+               : `The camera hasn't moved since.`);
+    if (a.last_check) t += ` Last check ${fmt(a.last_check.ts)}${a.last_check.ok ? "" : " — couldn't measure: " + (a.last_check.note || "")}.`;
+    el.textContent = t;
+  } catch (e) {
+    el.textContent = "Could not load camera alignment: " + e.message; el.style.color = "#c0392b";
   }
 }
 
@@ -8286,6 +8339,7 @@ function switchCam(name) {
   document.getElementById("btn-cancel").style.display = "none";
   refreshFrame();
   loadZones();
+  loadAlignment();
 }
 
 async function init() {
@@ -9111,7 +9165,8 @@ def api_night_sky_share(night):
     except ValueError:
         return jsonify({"error": "Bad night date; use YYYY-MM-DD."}), 400
     try:
-        return jsonify(_sky.share_composite(n, log=lambda m: app.logger.info(m)))
+        with _conn() as conn:
+            return jsonify(_sky.share_composite(n, conn, log=lambda m: app.logger.info(m)))
     except Exception as e:
         app.logger.exception("night-sky share failed")
         return jsonify({"error": f"{type(e).__name__}: {e}"}), 502
@@ -9323,7 +9378,9 @@ async function shareComposite() {
     if (!r.ok || j.error) throw new Error(j.error || `HTTP ${r.status}`);
     n.share_url = j.url;
     const bb = `[img]${j.url}[/img]`;
-    shareBox(`Mountains and houses blurred, uploaded to catbox.moe${j.cached ? ' (earlier upload)' : ''}.
+    const turn = j.camera_angle != null && Math.abs(j.camera_angle) > 0.05
+      ? ` Blur moved ${j.camera_angle.toFixed(1)}\u00b0 to match where the camera pointed that night.` : '';
+    shareBox(`Mountains and houses blurred, uploaded to catbox.moe${j.cached ? ' (earlier upload)' : ''}.${turn}
       <div class="row"><span>BBCode</span><input id="share-bb" readonly value="${esc(bb)}" onclick="this.select()">
         <button onclick="copyField('share-bb', this)">Copy</button></div>
       <div class="row"><span>URL</span><input id="share-url" readonly value="${esc(j.url)}" onclick="this.select()">

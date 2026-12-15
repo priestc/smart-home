@@ -647,11 +647,13 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
     vehicles.watch so it shares the smart-home-vehicles service."""
     import cv2
     import numpy as np
+    from smart_home import zone_align as _za
     cfg = load_config()
     cam = next((c for c in _camera.load_config() if c["name"] == cfg["camera"]), None)
     if cam is None:
         log(f"[driveway] no camera {cfg['camera']!r} in cameras.json; alerter not running")
         return
+    cam = _za.aligned_cam(cam)       # zones moved to where the camera points now (GarageAuto too)
     pts = _zone(cam, cfg["zone"])
     if pts is None:
         log(f"[driveway] camera {cfg['camera']!r} has no polygon zone {cfg['zone']!r}; "

@@ -99,6 +99,7 @@ DEFAULT_PAD = 0.25         # expand the zone bbox by this * its size per side fo
 # the detector) spanning CLIP_BUFFER_S before and after the event, cut from the
 # raw recordings into a sibling dir the 7-day pruner never touches.
 REC_BASE = Path.home() / "camera-recordings"
+ALIGN_RETRY = 300                # s: retry a failed camera-alignment check
 CLIP_SWEEP_INTERVAL = 300.0 # re-scan for events whose clip can now be cut
 # Per-event-type clip window = (seconds before the event, seconds after). Interim
 # fixed ~30s windows until the detector can mark the exact frame-entry/exit:
@@ -686,7 +687,14 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
     Stage 1 (cheap) runs every TRIGGER_INTERVAL; stage 2 (the vision model) runs
     only on a settled scene change or the periodic re-sync. With once=True, runs
     a single model check per zone and returns (a detector smoke test)."""
-    cams = {c["name"]: c for c in _camera.load_config()}
+    from smart_home import zone_align as _za
+    # zones moved to where the camera points now (it turns when its cable is touched)
+    cams = {c["name"]: _za.aligned_cam(c) for c in _camera.load_config()}
+    for c in cams.values():
+        if c.get("alignment_A"):
+            d = _za.current(c["name"])
+            log(f"[zones] {c['name']}: zones re-aligned for camera turn {d['angle']:+.2f} deg, "
+                f"shift {d['dx']:+.0f},{d['dy']:+.0f} px (measured {d['measured_at']})")
     zones = []
     for wv in load_config():
         cam = cams.get(wv.get("camera"))
@@ -737,11 +745,33 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
     except Exception as e:
         log(f"[vehicles] initial clip sweep failed: {e}")
     last_sweep = time.time()
+    aligners = [_za.LiveAligner(c, conn, log) for c in cams.values()
+                if _za.reference_meta(c["name"]) is not None]
+    for c in cams.values():
+        if _za.reference_meta(c["name"]) is None:
+            log(f"[zones] {c['name']}: no zone reference image, so camera moves can't be detected "
+                f"(save its zones at /camera/zones)")
 
     while True:
         t0 = time.time()
         for z in zones:
             _tick(conn, z, log)
+        for al in aligners:
+            if not al.due(t0):
+                continue
+            try:
+                gray, _jpg, err = _fetch_gray(al.cam)
+                if err:
+                    log(f"[zones] {al.name}: alignment check skipped, snapshot failed: {err}")
+                    al.next_at = t0 + 60
+                elif al.check(t0, gray):
+                    log("[zones] restarting so every detector reloads the re-aligned zones")
+                    raise SystemExit(3)        # systemd (Restart=on-failure) starts us again
+            except SystemExit:
+                raise
+            except Exception as e:             # never stop the watcher; surface it
+                log(f"[zones] {al.name}: alignment check failed: {type(e).__name__}: {e}")
+                al.next_at = t0 + ALIGN_RETRY
         if t0 - last_sweep >= CLIP_SWEEP_INTERVAL:
             last_sweep = t0
             try:

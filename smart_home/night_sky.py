@@ -25,6 +25,7 @@ in the seconds just before it, so only the meteor itself is added.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import math
 import os
@@ -41,7 +42,10 @@ SKY_H = 560                # only the top of the 2304x1296 frame is sky
 THR = 28                   # brightness above the before/after max
 MIN_AREA = 3
 LAG = (8, 12)              # frames compared before/after (~2-3 s at night's ~4 fps)
-# Horizon (full-res x, y): sky is above it. Same camera framing as cameras.json.
+# Horizon (full-res x, y): sky is above it. Traced on 12/13 footage, i.e. the
+# camera as it pointed BEFORE the 12/14 bump. The live copy is the zone
+# reference's "night_sky_horizon" extra (zone_align), kept in step with the
+# zones; each night's scan moves it to where the camera pointed that night.
 HORIZON = [(0, 330), (400, 340), (600, 344), (840, 356), (1120, 380), (1400, 410),
            (1600, 470), (1720, 480), (2000, 470), (2304, 510)]
 DARK_SKY_MAX = 120         # median sky gray: night-mode ~74 (high gain), twilight/day 150+
@@ -50,11 +54,34 @@ LONG_DUR = 8.0
 CLIP_PRE, CLIP_LEN = 4.0, 10.0
 
 
-def _sky_mask():
+HORIZON_EXTRA = "night_sky_horizon"
+
+
+def horizon_for(when: dt.datetime, conn=None, log=print) -> list:
+    """The horizon (full-res px) as the camera pointed at `when`."""
+    from smart_home import zone_align as _za
+    meta = _za.reference_meta(CAMERA)
+    pts = (meta or {}).get("extras", {}).get(HORIZON_EXTRA)
+    if not pts:
+        log(f"[sky] no {HORIZON_EXTRA!r} in the {CAMERA} zone reference; using the 12/13 horizon as drawn")
+        return HORIZON
+    try:
+        A = _za.transform_at(CAMERA, when, conn=conn, log=log)["A"]
+    except RuntimeError as e:
+        A = _za.current(CAMERA)["A"]
+        log(f"[sky] {e}; using the camera's live alignment for the horizon instead")
+    return [(x * 2304, y * 1296) for x, y in _za.transform_points(pts, A)]
+
+
+def _sky_mask(horizon=None):
     import cv2
     import numpy as np
+    horizon = horizon or HORIZON
     m = np.zeros((SKY_H // S, 2304 // S), np.uint8)
-    pts = [(0, 0)] + [(x, y - 16) for x, y in HORIZON] + [(2304, 0)]
+    # close the polygon well off-frame: a turned horizon needn't reach x=0 / x=2304
+    hz = sorted(horizon)
+    pts = ([(-2304, -1296), (-2304, hz[0][1] - 16)] + [(x, y - 16) for x, y in hz]
+           + [(2 * 2304, hz[-1][1] - 16), (2 * 2304, -1296)])
     cv2.fillPoly(m, [np.array([(x // S, y // S) for x, y in pts], np.int32)], 1)
     m[:100 // S, :700 // S] = 0     # on-screen clock
     return m
@@ -65,14 +92,14 @@ def seg_start(path) -> dt.datetime:
     return dt.datetime.strptime(d + t, "%Y%m%d%H%M%S")
 
 
-def scan_segment(path: str) -> dict:
+def scan_segment(path: str, horizon=None) -> dict:
     """Transient blobs in one recording segment (run in a worker process)."""
     import cv2
     import numpy as np
     cv2.setNumThreads(1)           # one decoder thread per worker (12/14: 8 workers
                                    # with default threads pushed tank2's load to 114)
     t0 = seg_start(path)
-    mask = _sky_mask()
+    mask = _sky_mask(horizon)
     cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
     frames, ts = [], []
     while True:
@@ -394,10 +421,13 @@ def scan_night(db_path: str, night: dt.date, workers: int = 6, force: bool = Fal
     segs = night_segments(night)
     if not segs:
         raise RuntimeError(f"no recordings for the night of {key} in {REC_DIR}")
+    # the camera turns when its cable is touched: put the horizon where it pointed that night
+    horizon = horizon_for(dt.datetime.combine(night, dt.time(22, 0)), conn=conn, log=log)
     log(f"[sky] scanning {len(segs)} segments for the night of {key} with {workers} workers")
     results, errors = [], []
     with Pool(workers) as pool:
-        for i, r in enumerate(pool.imap_unordered(scan_segment, [str(p) for p in segs]), 1):
+        for i, r in enumerate(pool.imap_unordered(functools.partial(scan_segment, horizon=horizon),
+                                                   [str(p) for p in segs]), 1):
             results.append(r)
             if r.get("error"):
                 errors.append(f"{os.path.basename(r['path'])}: {r['error']}")
@@ -478,8 +508,21 @@ def shared(night: dt.date) -> dict | None:
     return rec if rec.get("source_mtime") == gif.stat().st_mtime else None   # GIF rebuilt since
 
 
-def blur_public_gif(night: dt.date) -> Path:
-    """composite-public.gif: the night's GIF with the privacy zone blurred."""
+def _night_middle(conn, night: dt.date) -> dt.datetime:
+    """When the night's middle meteor fell (the composite's sky frame is from then)."""
+    rows = [r[0] for r in conn.execute("SELECT ts FROM sky_events WHERE night=? AND kind='meteor' "
+                                       "ORDER BY ts", (night.isoformat(),))]
+    if not rows:
+        return dt.datetime.combine(night, dt.time(23, 30))
+    return dt.datetime.strptime(rows[len(rows) // 2], "%Y-%m-%d %H:%M:%S.%f")
+
+
+def blur_public_gif(night: dt.date, conn, log=print) -> tuple[Path, dict]:
+    """composite-public.gif: the night's GIF with the privacy zone blurred.
+
+    The zone is moved to where the camera pointed that night (zone_align):
+    zones are drawn on today's view, and the camera turns when it's touched.
+    Returns (path, the alignment used)."""
     import shutil
     import tempfile
     import cv2
@@ -488,9 +531,13 @@ def blur_public_gif(night: dt.date) -> Path:
     src = composite_path(night)
     if not src.is_file():
         raise RuntimeError(f"no composite GIF for the night of {night}")
+    from smart_home import zone_align as _za
     cam = next((c for c in _camera.load_config() if c.get("name") == CAMERA), None)
     if cam is None:
         raise RuntimeError(f"no camera {CAMERA!r} in cameras.json, so no privacy zone to blur")
+    # raises if it can't be measured: never share with a guessed blur
+    al = _za.transform_at(CAMERA, _night_middle(conn, night), conn=conn, log=log)
+    cam = _za.aligned_cam(cam, al["A"])
     pts = _veh.pii_points(cam)
     if not pts:
         raise RuntimeError(f"camera {CAMERA!r} has no 'personally identifiable' zone; "
@@ -521,16 +568,17 @@ def blur_public_gif(night: dt.date) -> Path:
         _encode_gif(tmp, out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return out
+    return out, al
 
 
-def share_composite(night: dt.date, log=print) -> dict:
-    """Blur, upload and return {url, uploaded_at, cached}. Re-uses an earlier upload."""
+def share_composite(night: dt.date, conn, log=print, force: bool = False) -> dict:
+    """Blur, upload and return {url, uploaded_at, cached, ...}. Re-uses an earlier
+    upload unless `force` (e.g. after the zones or their alignment changed)."""
     import httpx
-    prev = shared(night)
+    prev = None if force else shared(night)
     if prev:
         return {**prev, "cached": True}
-    public = blur_public_gif(night)
+    public, al = blur_public_gif(night, conn, log=log)
     with open(public, "rb") as f:
         r = httpx.post(SHARE_HOST, data={"reqtype": "fileupload"},
                        files={"fileToUpload": (f"meteors-{night:%Y%m%d}.gif", f, "image/gif")},
@@ -539,7 +587,8 @@ def share_composite(night: dt.date, log=print) -> dict:
     if r.status_code != 200 or not url.startswith("https://"):
         raise RuntimeError(f"catbox.moe upload failed: HTTP {r.status_code}: {url[:300]}")
     rec = {"url": url, "uploaded_at": dt.datetime.now().isoformat(timespec="seconds"),
-           "source_mtime": composite_path(night).stat().st_mtime}
+           "source_mtime": composite_path(night).stat().st_mtime,
+           "camera_angle": round(al["angle"], 2), "camera_shift": [round(al["dx"]), round(al["dy"])]}
     share_paths(night)[1].write_text(json.dumps(rec, indent=1))
     log(f"[sky] {night}: shared {public.name} -> {url}")
     return {**rec, "cached": False}

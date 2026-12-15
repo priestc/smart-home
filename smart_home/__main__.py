@@ -555,6 +555,67 @@ def sky_composite(db, night):
         raise SystemExit(1)
 
 
+@main.command("sky-share")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--night", required=True, help="Evening date, YYYY-MM-DD.")
+@click.option("--force", is_flag=True, help="Upload again even if this GIF was shared before.")
+def sky_share(db, night, force):
+    """Blur the privacy zone of a night's meteor GIF and upload it (the /night-sky Share button)."""
+    import datetime as _dt
+    from smart_home import night_sky as _sky
+    from smart_home.db import open_db
+    r = _sky.share_composite(_dt.date.fromisoformat(night), open_db(db), log=click.echo, force=force)
+    click.echo(f"{'earlier upload: ' if r.get('cached') else ''}{r['url']}\n[img]{r['url']}[/img]")
+
+
+@main.command("zone-reference")
+@click.option("--camera", "camera_name", default="window", show_default=True)
+def zone_reference(camera_name):
+    """Save the camera's current frame as the reference its zones are drawn on.
+
+    Saving zones at /camera/zones does this too. Use it when the zones in
+    cameras.json are right for how the camera points right now."""
+    from smart_home import camera as _camera
+    from smart_home import zone_align as _za
+    cam = next((c for c in _camera.load_config() if c["name"] == camera_name), None)
+    if cam is None:
+        raise click.ClickException(f"no camera {camera_name!r} in cameras.json")
+    rec = _za.save_reference(camera_name, _za.snapshot(cam), cam.get("zones", []),
+                             note="saved with smart-home zone-reference")
+    click.echo(f"[zones] {camera_name}: reference saved {rec['saved_at']} ({rec['width']}x{rec['height']}, "
+               f"{len(rec['zones'])} zones, extras: {', '.join(rec['extras']) or 'none'})")
+
+
+@main.command("camera-alignment")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+@click.option("--camera", "camera_name", default="window", show_default=True)
+@click.option("--at", "at", default=None, help="Measure from recordings at 'YYYY-MM-DD HH:MM' instead of now.")
+def camera_alignment(db, camera_name, at):
+    """How far the camera has turned/shifted since its zones were drawn."""
+    import datetime as _dt
+    from smart_home import camera as _camera
+    from smart_home import zone_align as _za
+    from smart_home.db import open_db
+    import cv2
+    import numpy as np
+    if at:
+        _za.transform_at(camera_name, _dt.datetime.fromisoformat(at), conn=open_db(db), log=click.echo)
+        return
+    cam = next((c for c in _camera.load_config() if c["name"] == camera_name), None)
+    if cam is None:
+        raise click.ClickException(f"no camera {camera_name!r} in cameras.json")
+    ref = _za.reference_gray(camera_name)
+    if ref is None:
+        raise click.ClickException(f"{camera_name!r} has no zone reference (smart-home zone-reference)")
+    g = cv2.imdecode(np.frombuffer(_za.snapshot(cam), np.uint8), cv2.IMREAD_GRAYSCALE)
+    e = _za.estimate(ref, g)
+    cur = _za.current(camera_name)
+    click.echo(f"now:     {e.get('angle', 0):+.2f} deg, shift {e.get('dx', 0):+.0f},{e.get('dy', 0):+.0f} px, "
+               f"{e['inliers']}/{e['matches']} inliers{'' if e['ok'] else '  (NOT usable: ' + e['why'] + ')'}")
+    click.echo(f"applied: {cur['angle']:+.2f} deg, shift {cur['dx']:+.0f},{cur['dy']:+.0f} px "
+               f"(measured {cur['measured_at']}; {cur.get('note')})")
+
+
 @main.command("sd-card")
 @click.option("--check", "do_check", is_flag=True,
               help="Push any reminders that are due (what the hourly timer runs).")
