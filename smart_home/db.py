@@ -86,7 +86,7 @@ def open_db(path: str) -> sqlite3.Connection:
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS camera_events_camera_ts ON camera_events (camera, ts DESC)")
     # Vehicle presence (smart_home/vehicles.py): when a parked vehicle leaves a
-    # camera zone and returns. 'event' is 'left' or 'returned'; vehicle_type is
+    # camera zone and returns. 'event' is 'left' or 'returned' ('false_left' = a left later found wrong); vehicle_type is
     # the vision model's guess; screenshot is the full frame at the transition.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS vehicle_events (

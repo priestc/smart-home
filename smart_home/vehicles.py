@@ -109,9 +109,20 @@ CLIP_SWEEP_INTERVAL = 300.0 # re-scan for events whose clip can now be cut
 # Anything else falls back to a symmetric buffer.
 CLIP_BUFFER_S = 120.0
 CLIP_WINDOWS = {
-    "left":     (3.0, 27.0),
-    "returned": (27.0, 3.0),
+    "left":       (3.0, 27.0),
+    "false_left": (3.0, 27.0),   # a 'left' later found erroneous (see _retract_false_left)
+    "returned":   (27.0, 3.0),
 }
+
+# --- Cross-checks against the driveway (driveway_alert.py's episodes) ---------
+# The truck can only really leave or come back by driving through the driveway's
+# alert zone, which driveway_alert records as an episode in driveway_alerts.
+OVERNIGHT_RECHECK_S = 1200.0  # an overnight change is only logged once two daylight
+                              # checks at least this far apart both see it (the
+                              # dawn model misread a parked truck as gone on
+                              # 2026-12-16 06:13; the next check read it fine)
+PASSAGE_WAIT_S = 60.0         # how long to wait for the driveway thread to record
+                              # an arrival's episode before concluding there was none
 
 
 def _clip_window(event: str) -> tuple[float, float]:
@@ -412,6 +423,10 @@ def _now() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _now_from(epoch: float, offset_s: float = 0.0) -> str:
+    return datetime.datetime.fromtimestamp(epoch + offset_s).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _get_state(conn, camera: str, zone: str) -> bool | None:
     row = conn.execute(
         "SELECT present FROM vehicle_state WHERE camera=? AND zone=?", (camera, zone)
@@ -430,6 +445,50 @@ def _set_state(conn, camera: str, zone: str, present: bool, vtype: str | None) -
         (camera, zone, int(present), vtype, _now()),
     )
     conn.commit()
+
+
+def _driveway_passages(conn, camera: str, since: str, directions: tuple) -> list:
+    """Driveway episodes (driveway_alerts rows) on this camera that started at or
+    after `since`, with one of `directions`. Each is a vehicle that drove through
+    the alert zone -- the only way the truck really leaves or comes back."""
+    q = ",".join("?" * len(directions))
+    return conn.execute(
+        f"SELECT ts, direction, status FROM driveway_alerts WHERE camera=? AND ts >= ? "
+        f"AND direction IN ({q}) ORDER BY ts", (camera, since, *directions)).fetchall()
+
+
+def _last_left(conn, camera: str, zone: str):
+    """The newest 'left' event for this zone, if the newest left/returned is one."""
+    row = conn.execute(
+        "SELECT id, ts, COALESCE(corrected_ts, ts) AS t, event FROM vehicle_events "
+        "WHERE camera=? AND zone=? AND event IN ('left','returned') "
+        "ORDER BY COALESCE(corrected_ts, ts) DESC LIMIT 1", (camera, zone)).fetchone()
+    return row if row is not None and row["event"] == "left" else None
+
+
+def _retract_false_left(conn, wv: dict, camera: str, zone: str, left, st: dict,
+                        vtype: str | None, why: str, log) -> None:
+    """The vehicle reads as parked again without having driven back in, so the
+    'left' that said it was gone was wrong. Re-label that event 'false_left'
+    (kept, with its clip, as a negative test fixture; every left/returned reader
+    ignores it), restore 'present', and tell the user."""
+    note = f"FALSE: retracted {_now()} -- {why}"
+    conn.execute("UPDATE vehicle_events SET event='false_left', "
+                 "notes = ? || COALESCE(' | ' || notes, '') WHERE id=?", (note, left["id"]))
+    st["present"] = True
+    st["night_change"] = False
+    st.pop("overnight_pending", None)
+    _set_state(conn, camera, zone, True, vtype)
+    conn.commit()
+    label = wv.get("label") or zone
+    log(f"[vehicle:{camera}/{zone}] RETRACTED false 'left' #{left['id']} at {left['t']}: {why}")
+    try:
+        _push.send_notification(
+            title=f"{label.capitalize()} never left",
+            body=f"The {label} 'left' at {left['t'][11:16]} was a false alarm: it is "
+                 f"still parked and nothing drove back in.")
+    except Exception as e:                # a push failure must not stop the watcher
+        log(f"[vehicle:{camera}/{zone}] push notification failed: {e}")
 
 
 def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
@@ -469,6 +528,8 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
     # change seen at night is remembered and settled by the first daylight check.
     if night and (cur is None or present != cur):
         if cur is not None and (st.get("cur_scene") or 0) > SCENE_CHANGE:
+            if not st.get("night_change"):
+                st["night_change_at"] = st.get("cur_now") or time.time()
             st["night_change"] = True
         log(f"[vehicle:{camera}/{zone}] night: not trusting the model's "
             f"{'present' if present else 'absent'} in the dark"
@@ -484,13 +545,72 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
 
     if present == cur:                    # no change; refresh type/updated_at
         if not night:
+            if st.get("night_change") or st.get("overnight_pending"):
+                log(f"[vehicle:{camera}/{zone}] daylight check agrees nothing changed "
+                    f"overnight; still {'present' if cur else 'absent'}")
             st["night_change"] = False    # daylight agrees nothing changed overnight
+            st.pop("overnight_pending", None)
         _set_state(conn, camera, zone, present, vtype)
         return
+
+    # Reads as parked again: it can only really be back if it drove in through the
+    # driveway. If nothing came in since it 'left', that 'left' was a misread --
+    # retract it (2026-12-16: a dawn misread logged a false 'left' at 06:13, and
+    # then the pixel veto below blocked every correct 'present' read all day).
+    if present and not cur:
+        left = _last_left(conn, camera, zone)
+        if left is not None:
+            ins = ("inbound", "unknown")
+            passages = _driveway_passages(conn, camera, left["t"], ins)
+            if not passages and (st.get("cur_scene") or 0) > SCENE_CHANGE:
+                # The zone really changed, like an arrival: give the driveway thread
+                # time to record the episode (it is written after its own model call).
+                deadline = time.time() + PASSAGE_WAIT_S
+                while not passages and time.time() < deadline:
+                    time.sleep(5)
+                    passages = _driveway_passages(conn, camera, left["t"], ins)
+            if not passages:
+                _, jpg2, ferr = _fetch_gray(cam)
+                res2, err2 = (_run_model(conn, camera, zone, pts, pad, hint, jpg2,
+                                         reason + " (confirm parked)", mask_points)
+                              if ferr is None else (None, ferr))
+                if err2 or res2 is None or not res2["vehicle_present"]:
+                    log(f"[vehicle:{camera}/{zone}] reads present with no driveway arrival "
+                        f"since 'left' #{left['id']}, but the second read "
+                        f"{'failed: ' + str(err2) if err2 else 'disagrees'}; leaving state absent")
+                    return
+                _retract_false_left(
+                    conn, wv, camera, zone, left, st, vtype,
+                    f"it reads parked again ({reason}, confirmed by a second read) and "
+                    f"nothing drove in through the driveway since {left['t']}", log)
+                return
 
     # First daylight check after a change seen at night: the pixel baseline has
     # adapted to the new scene by now, so the veto below would wrongly block it.
     overnight = bool(st.get("night_change"))
+    if overnight:
+        # Dawn/low-sun frames still fool the model, so an overnight change needs two
+        # daylight checks at least OVERNIGHT_RECHECK_S apart that both see it.
+        now = time.time()
+        pend = st.get("overnight_pending")
+        if pend is None or pend["present"] != present:
+            st["overnight_pending"] = {"present": present, "at": now}
+            st["last_model"] = now - (FALLBACK_SECONDS - OVERNIGHT_RECHECK_S)
+            log(f"[vehicle:{camera}/{zone}] daylight check says "
+                f"{'present' if present else 'absent'} after a change seen at night; "
+                f"re-checking in {int(OVERNIGHT_RECHECK_S // 60)} min before trusting it")
+            return
+        if now - pend["at"] < OVERNIGHT_RECHECK_S:
+            return                        # wait for the scheduled re-check
+        if not present:
+            since = _now_from(st.get("night_change_at") or pend["at"], -600)
+            if not _driveway_passages(conn, camera, since, ("outbound", "unknown")):
+                st["night_change"] = False
+                st.pop("overnight_pending", None)
+                log(f"[vehicle:{camera}/{zone}] model keeps saying absent, but nothing "
+                    f"drove out through the driveway since {since}; not logging a "
+                    f"departure (treating it as a misread)")
+                return
 
     # A flip (present<->absent). Require pixel corroboration before trusting it:
     # the zone must look materially different from its settled baseline. A truck
@@ -525,6 +645,7 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         # Happened in the dark; the true time isn't known. Log it now, flagged
         # inaccurate so it's never used as a timing test fixture.
         st["night_change"] = False
+        st.pop("overnight_pending", None)
         ev_now = time.time()
         notes = "Changed overnight; time is when daylight confirmed it. " + (notes or "")
     else:
@@ -532,6 +653,22 @@ def _check(conn, wv: dict, cam: dict, pts: list, jpg: bytes, st: dict,
         # actually changed, so the logged ts marks the real departure/arrival moment.
         ev_now = _backtrack_event_time(list(st.get("scene_log") or []),
                                        st.get("cur_scene"), st.get("cur_now") or time.time())
+        if not present:
+            # A real departure drives out through the driveway right after the spot
+            # empties. Wait for the driveway thread to record that episode; without
+            # one, the "empty" spot is a misread (shadow, glare, someone in front).
+            since = _now_from(ev_now, -60)
+            outs = ("outbound", "unknown")
+            deadline = time.time() + PASSAGE_WAIT_S
+            passages = _driveway_passages(conn, camera, since, outs)
+            while not passages and time.time() < deadline:
+                time.sleep(5)
+                passages = _driveway_passages(conn, camera, since, outs)
+            if not passages:
+                log(f"[vehicle:{camera}/{zone}] model says the spot is empty, but nothing "
+                    f"drove out through the driveway since {since}; not logging a "
+                    f"departure (treating it as a misread)")
+                return
     ts = datetime.datetime.fromtimestamp(ev_now).strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
         "INSERT INTO vehicle_events (ts, camera, zone, vehicle, event, "

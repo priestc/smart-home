@@ -7605,7 +7605,7 @@ async function loadVehicleEvents(opts) {
     tr.appendChild(tdDet);
     const tdEv = document.createElement("td");
     tdEv.style.cssText = "color:" + (colors[ev.event] || "#4a6080") + ";font-weight:600";
-    tdEv.textContent = ev.event;
+    tdEv.textContent = ev.event.replace(/_/g, " ");
     if (ev.inaccurate) {
       const badge = document.createElement("span");
       badge.textContent = "estimated";
