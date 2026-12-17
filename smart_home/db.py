@@ -23,6 +23,8 @@ def open_db(path: str) -> sqlite3.Connection:
             UNIQUE(ts, label)
         )
     """)
+    # Latest reading per sensor (/api/current) and per-label history lookups.
+    conn.execute("CREATE INDEX IF NOT EXISTS readings_label_ts ON readings (label, ts)")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS temperature_events (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,

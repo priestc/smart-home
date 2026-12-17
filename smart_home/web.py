@@ -82,6 +82,84 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
+# ── Slow-aggregate cache ─────────────────────────────────────────────────────
+# Some endpoints average every reading ever taken (a typical day per month, the
+# year overlay, daily highs and lows) and take seconds each.  Their answers move
+# slowly, so they're cached per URL: a fresh hit is served as is, a stale one
+# is served while a background thread recomputes it, and only a URL never asked
+# for before is computed while the caller waits.  A failed recompute drops the
+# entry, so the next request computes it again and sees the error itself.
+_AGG_CACHE: dict[str, dict] = {}
+_AGG_LOCK = threading.Lock()
+_AGG_IDLE_DROP = 2 * 86400   # forget URLs nobody has asked for in two days
+
+
+def _agg_refresh(view, key: str) -> None:
+    import time
+    entry = None
+    try:
+        with app.test_request_context(key):
+            resp = app.make_response(view())
+        if resp.status_code == 200:
+            entry = {"body": resp.get_data(), "mimetype": resp.mimetype}
+        else:
+            app.logger.error("background refresh of %s: HTTP %s", key, resp.status_code)
+    except Exception as e:  # noqa: BLE001 - logged; the entry is dropped so the next request errors visibly
+        app.logger.exception("background refresh of %s failed: %s", key, e)
+    with _AGG_LOCK:
+        old = _AGG_CACHE.get(key)
+        if entry is None:
+            _AGG_CACHE.pop(key, None)
+        else:
+            entry.update(at=time.time(), used=old["used"] if old else time.time(), refreshing=False)
+            _AGG_CACHE[key] = entry
+
+
+def cached_aggregate(ttl: int):
+    """Cache a GET view's 200 responses per full URL for `ttl` seconds,
+    refreshing stale ones in the background (see above)."""
+    def deco(view):
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):
+            import time
+            key = request.full_path
+            now = time.time()
+            with _AGG_LOCK:
+                for k in [k for k, e in _AGG_CACHE.items() if now - e["used"] > _AGG_IDLE_DROP]:
+                    del _AGG_CACHE[k]
+                entry = _AGG_CACHE.get(key)
+                if entry:
+                    entry["used"] = now
+                    if now - entry["at"] > ttl and not entry["refreshing"]:
+                        entry["refreshing"] = True
+                        threading.Thread(target=_agg_refresh, args=(view, key), daemon=True).start()
+            if entry:
+                return Response(entry["body"], mimetype=entry["mimetype"])
+            resp = app.make_response(view(*args, **kwargs))
+            if resp.status_code == 200:
+                with _AGG_LOCK:
+                    _AGG_CACHE[key] = {"body": resp.get_data(), "mimetype": resp.mimetype,
+                                       "at": now, "used": now, "refreshing": False}
+            return resp
+        return wrapper
+    return deco
+
+
+def _warm_climate_cache() -> None:
+    """Compute the Climate page's slow aggregates at startup, so the first
+    visit after a deploy doesn't pay for them."""
+    urls = [f"/api/history/typical-day?range_type=month&month={m}&bucket_minutes=10" for m in range(1, 13)]
+    urls += ["/api/history/year?bucket_minutes=1440", "/api/trends"]
+    client = app.test_client()
+    for u in urls:
+        try:
+            r = client.get(u)
+            if r.status_code != 200:
+                app.logger.error("cache warm-up of %s failed: HTTP %s", u, r.status_code)
+        except Exception as e:  # noqa: BLE001 - best effort; real requests still surface errors
+            app.logger.exception("cache warm-up of %s failed: %s", u, e)
+
+
 # ── Breadcrumbs ──────────────────────────────────────────────────────────────
 # Every HTML page gets a breadcrumb bar injected right after <body>.  Each
 # entry maps a path to (label, parent path); the trail is built by walking
@@ -222,12 +300,24 @@ def _sensor_filter() -> str:
 def current():
     """Latest reading for each sensor label, including water chemistry sensors."""
     with _conn() as conn:
+        # Walk the distinct labels through the (label, ts) index, then take
+        # each one's newest reading: milliseconds, where a GROUP BY over every
+        # reading took most of a second.
         rows = conn.execute(f"""
-            SELECT label, temp_f, humidity, rssi, ts, 'reading' AS source
-            FROM readings
-            WHERE id IN (
-                SELECT MAX(id) FROM readings WHERE temp_f IS NOT NULL AND {_sensor_filter()} GROUP BY label
+            WITH RECURSIVE labels(label) AS (
+                SELECT MIN(label) FROM readings
+                UNION ALL
+                SELECT (SELECT MIN(label) FROM readings WHERE label > labels.label)
+                FROM labels WHERE labels.label IS NOT NULL
             )
+            SELECT r.label, r.temp_f, r.humidity, r.rssi, r.ts, 'reading' AS source
+            FROM labels
+            JOIN readings r ON r.id = (
+                SELECT id FROM readings
+                WHERE label = labels.label AND temp_f IS NOT NULL AND {_sensor_filter()}
+                ORDER BY ts DESC, id DESC LIMIT 1
+            )
+            WHERE labels.label IS NOT NULL
             UNION ALL
             SELECT label,
                    ROUND(temp_c * 9.0/5.0 + 32, 2) AS temp_f,
@@ -1139,6 +1229,7 @@ def history_day():
 
 
 @app.get("/api/history/typical-day")
+@cached_aggregate(ttl=600)
 def history_typical_day():
     """Average all readings into a single representative day.
     Groups readings by time-of-day bucket, averaging across all days in the selected range.
@@ -1194,6 +1285,7 @@ def history_typical_day():
 
 
 @app.get("/api/history/year")
+@cached_aggregate(ttl=600)
 def history_year():
     """All temperature readings across the full year, normalized to year 2000 for overlay.
     Returns rows grouped by calendar year, each with ts normalized to 2000-MM-DDTHH:MM:SS.
@@ -1224,6 +1316,7 @@ def history_year():
 
 
 @app.get("/api/trends")
+@cached_aggregate(ttl=120)   # includes today's high and low
 def trends():
     """Daily min/max/avg temperature per label for the past year."""
     with _conn() as conn:
@@ -21256,4 +21349,5 @@ def run(db_path: str, host: str, port: int, debug: bool) -> None:
     global _db_path
     _db_path = db_path
     open_db(db_path).close()  # ensure schema exists
+    threading.Thread(target=_warm_climate_cache, daemon=True).start()
     app.run(host=host, port=port, debug=debug)
