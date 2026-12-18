@@ -8,6 +8,7 @@ each morning by smart-home-sky-scan.timer, before the 7-day prune).
 How a meteor is told apart:
   * per frame, a *transient* is sky brighter than the max of the frames 2-3 s
     before AND after it -- stars and static lights cancel out;
+  * only the camera's "sky" zone is looked at (see SKY_ZONE);
   * transients are linked into tracks; a meteor is short (<= MAX_DUR s),
     streaky or fast, and bright;
   * not a meteor: anything near a long (> LONG_DUR s) track -- planes and
@@ -38,51 +39,64 @@ REC_DIR = Path.home() / "camera-recordings" / "window"
 OUT_DIR = Path.home() / "camera-recordings" / "sky-events"
 
 S = 2                      # analysis downscale
-SKY_H = 560                # only the top of the 2304x1296 frame is sky
 THR = 28                   # brightness above the before/after max
 MIN_AREA = 3
 LAG = (8, 12)              # frames compared before/after (~2-3 s at night's ~4 fps)
-# Horizon (full-res x, y): sky is above it. Traced on 12/13 footage, i.e. the
-# camera as it pointed BEFORE the 12/14 bump. The live copy is the zone
-# reference's "night_sky_horizon" extra (zone_align), kept in step with the
-# zones; each night's scan moves it to where the camera pointed that night.
-HORIZON = [(0, 330), (400, 340), (600, 344), (840, 356), (1120, 380), (1400, 410),
-           (1600, 470), (1720, 480), (2000, 470), (2304, 510)]
+# Only the camera's "sky" zone (cameras.json, drawn on the zone page) is
+# scanned: everything else -- the skyline, the road, the houses -- is masked
+# off, so headlights can't pass for meteors (12/16: a car's lights low on the
+# horizon did). The zone is moved to where the camera pointed that night
+# (zone_align), and pulled in by SKY_MARGIN px so glow bleeding up from a
+# light just below its edge stays out too.
+SKY_ZONE = "sky"
+SKY_MARGIN = 16            # full-res px
 DARK_SKY_MAX = 120         # median sky gray: night-mode ~74 (high gain), twilight/day 150+
 MAX_DUR = 6.0
 LONG_DUR = 8.0
 CLIP_PRE, CLIP_LEN = 4.0, 10.0
 
 
-HORIZON_EXTRA = "night_sky_horizon"
+def sky_zone_for(when: dt.datetime, conn=None, log=print) -> list:
+    """The camera's "sky" zone (full-res px) as the camera pointed at `when`.
 
-
-def horizon_for(when: dt.datetime, conn=None, log=print) -> list:
-    """The horizon (full-res px) as the camera pointed at `when`."""
+    Raises if the camera has no sky zone: scanning the whole frame is what
+    let headlights in, so there's no fallback to it."""
+    from smart_home import camera as _camera
     from smart_home import zone_align as _za
-    meta = _za.reference_meta(CAMERA)
-    pts = (meta or {}).get("extras", {}).get(HORIZON_EXTRA)
-    if not pts:
-        log(f"[sky] no {HORIZON_EXTRA!r} in the {CAMERA} zone reference; using the 12/13 horizon as drawn")
-        return HORIZON
+    cam = next((c for c in _camera.load_config() if c.get("name") == CAMERA), None)
+    if cam is None:
+        raise RuntimeError(f"no camera {CAMERA!r} in cameras.json, so no sky zone to scan")
+    zone = next((z for z in cam.get("zones", [])
+                 if z.get("name", "").strip().strip(".").lower() == SKY_ZONE and z.get("points")), None)
+    if zone is None:
+        raise RuntimeError(f"camera {CAMERA!r} has no {SKY_ZONE!r} zone; draw one on its zones page "
+                           "(the scan only looks inside it)")
     try:
         A = _za.transform_at(CAMERA, when, conn=conn, log=log)["A"]
     except RuntimeError as e:
         A = _za.current(CAMERA)["A"]
-        log(f"[sky] {e}; using the camera's live alignment for the horizon instead")
-    return [(x * 2304, y * 1296) for x, y in _za.transform_points(pts, A)]
+        log(f"[sky] {e}; using the camera's live alignment for the sky zone instead")
+    return [(x * 2304, y * 1296) for x, y in _za.transform_points(zone["points"], A)]
 
 
-def _sky_mask(horizon=None):
+def sky_rows(zone: list) -> int:
+    """Full-res frame rows to decode: down to the zone's lowest point."""
+    bottom = max(y for _, y in zone)
+    return int(min(1296, max(2 * S, math.ceil(bottom / (2 * S)) * 2 * S)))
+
+
+def _sky_mask(zone: list):
     import cv2
     import numpy as np
-    horizon = horizon or HORIZON
-    m = np.zeros((SKY_H // S, 2304 // S), np.uint8)
-    # close the polygon well off-frame: a turned horizon needn't reach x=0 / x=2304
-    hz = sorted(horizon)
-    pts = ([(-2304, -1296), (-2304, hz[0][1] - 16)] + [(x, y - 16) for x, y in hz]
-           + [(2 * 2304, hz[-1][1] - 16), (2 * 2304, -1296)])
-    cv2.fillPoly(m, [np.array([(x // S, y // S) for x, y in pts], np.int32)], 1)
+    h = sky_rows(zone)
+    m = np.zeros((h // S, 2304 // S), np.uint8)
+    cv2.fillPoly(m, [np.array([(round(x / S), round(y / S)) for x, y in zone], np.int32)], 1)
+    r = SKY_MARGIN // S
+    if r > 0:
+        # erode inside the frame only: the zone's frame-edge sides aren't horizons
+        pad = cv2.copyMakeBorder(m, r, r, r, r, cv2.BORDER_REPLICATE)
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        m = cv2.erode(pad, k)[r:-r, r:-r]
     m[:100 // S, :700 // S] = 0     # on-screen clock
     return m
 
@@ -92,22 +106,23 @@ def seg_start(path) -> dt.datetime:
     return dt.datetime.strptime(d + t, "%Y%m%d%H%M%S")
 
 
-def scan_segment(path: str, horizon=None) -> dict:
+def scan_segment(path: str, zone: list) -> dict:
     """Transient blobs in one recording segment (run in a worker process)."""
     import cv2
     import numpy as np
     cv2.setNumThreads(1)           # one decoder thread per worker (12/14: 8 workers
                                    # with default threads pushed tank2's load to 114)
     t0 = seg_start(path)
-    mask = _sky_mask(horizon)
+    mask = _sky_mask(zone)
+    rows = sky_rows(zone)
     cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
     frames, ts = [], []
     while True:
         ok, f = cap.read()
         if not ok:
             break
-        g = cv2.cvtColor(f[:SKY_H], cv2.COLOR_BGR2GRAY)
-        frames.append(cv2.resize(g, (2304 // S, SKY_H // S), interpolation=cv2.INTER_AREA))
+        g = cv2.cvtColor(f[:rows], cv2.COLOR_BGR2GRAY)
+        frames.append(cv2.resize(g, (2304 // S, rows // S), interpolation=cv2.INTER_AREA))
         ts.append(cap.get(cv2.CAP_PROP_POS_MSEC) / 1000)
     if not frames:
         return {"path": path, "frames": 0, "dark": False, "dets": [], "error": "no frames decoded"}
@@ -421,15 +436,15 @@ def scan_night(db_path: str, night: dt.date, workers: int = 6, force: bool = Fal
     segs = night_segments(night)
     if not segs:
         raise RuntimeError(f"no recordings for the night of {key} in {REC_DIR}")
-    # the camera turns when its cable is touched: put the horizon where it pointed that night
-    horizon = horizon_for(dt.datetime.combine(night, dt.time(22, 0)), conn=conn, log=log)
+    # the camera turns when its cable is touched: put the sky zone where it pointed that night
+    zone = sky_zone_for(dt.datetime.combine(night, dt.time(22, 0)), conn=conn, log=log)
     log(f"[sky] scanning {len(segs)} segments for the night of {key} with {workers} workers")
     results, errors = [], []
-    # spawn, not fork: this process has already used OpenCV (horizon_for), and a
+    # spawn, not fork: this process has already used OpenCV (sky_zone_for), and a
     # forked child can inherit one of its thread-pool locks held -- the workers
     # then hang forever (12/15: a re-scan sat 3 h at 0 segments).
     with multiprocessing.get_context("spawn").Pool(workers) as pool:
-        for i, r in enumerate(pool.imap_unordered(functools.partial(scan_segment, horizon=horizon),
+        for i, r in enumerate(pool.imap_unordered(functools.partial(scan_segment, zone=zone),
                                                    [str(p) for p in segs]), 1):
             results.append(r)
             if r.get("error"):
