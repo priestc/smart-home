@@ -77,6 +77,17 @@ NIGHT_DY         = 0.015  # at night, inbound travel this strong alerts even whe
                           # cars' sweeping lights read |dy| < 0.01; the GV80
                           # arriving +0.018 over its full (glare-extended) episode.
 NIGHT_MODEL_FRAMES = 3    # clearest night frames shown to the model
+# Night: the lights must come DOWN the driveway. The neighbour's driveway
+# crosses the top of the alert zone, so their headlights sweeping sideways
+# through it open an episode (12/17 18:00 pushed on that, 18:05 again). A car
+# pulling in lights up the driveway below the alert zone for many seconds
+# (12/13 GV80: 21 of 26 frames); the neighbour's sideways sweep, only by
+# glare for 1-2 frames.
+LIGHT_PIX        = 220    # a pixel this bright ...
+LIGHT_GAIN       = 60     # ... that was this much darker before the episode = new light
+LOW_LIGHT_FRAC   = 0.03   # of the lower driveway lit by new light = lights in it
+                          # (GV80 arrival 0.04-1.0; neighbour glare peaks ~0.04)
+LOW_LIGHT_FRAMES = 5      # frames that must show it, or it's not a car pulling in
 
 DEFAULT_CONFIG = {
     "camera": "window",
@@ -184,6 +195,7 @@ class Episode:
         self.base_sig = None             # alert zone just before the episode
         self.base_gray = None
         self.night = False               # judged from the frame before it
+        self.low_light_frames = 0        # night: frames with new light in the lower driveway
         self.direction = "unknown"
         self.dy = 0.0
         self.peak_motion = 0.0
@@ -203,6 +215,7 @@ class AlertTracker:
         self.rect = None
         self.prev_sig = None
         self.prev_gray = None
+        self.low_mask = None             # the driveway below the alert zone
         self.ep: Episode | None = None
         self.quiet_since: float | None = None
 
@@ -212,6 +225,13 @@ class AlertTracker:
         poly = np.array([[int(x * w), int(y * h)] for x, y in self.pts], np.int32)
         self.mask = np.zeros((h, w), np.uint8)
         cv2.fillPoly(self.mask, [poly], 255)
+        drive = _zone(self.cam, "driveway")
+        if drive:
+            low = np.zeros((h, w), np.uint8)
+            cv2.fillPoly(low, [np.array([[int(x * w), int(y * h)] for x, y in drive], np.int32)], 255)
+            low[self.mask > 0] = 0
+            if low.any():
+                self.low_mask = low
         x0, y0, x1, y1 = _bbox(self.pts, CENTROID_PAD, CENTROID_PAD)
         self.rect = (int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h))
 
@@ -272,8 +292,16 @@ class AlertTracker:
         scene = float(np.abs(sig - ep.base_sig)[self.mask > 0].mean()) / 255.0
         focus = self._focus(gray, ep.base_gray, w, h) if scene > ALERT_MOTION else None
         sat = float((gray[self.mask > 0] > SAT_PIX).mean())
+        low_light = None
+        if ep.night and self.low_mask is not None:
+            import cv2
+            lit = (gray > LIGHT_PIX) & (cv2.absdiff(gray, ep.base_gray) > LIGHT_GAIN)
+            low_light = float(lit[self.low_mask > 0].mean())
+            if low_light >= LOW_LIGHT_FRAC:
+                ep.low_light_frames += 1
         ep.samples.append({"t": now, "motion": motion, "cy": cy, "jpg": jpg,
-                           "scene": scene, "focus": focus, "sat": sat})
+                           "scene": scene, "focus": focus, "sat": sat,
+                           "low_light": low_light})
         ep.end = now
         if motion >= QUIET_MOTION or sat >= SAT_BUSY:
             self.quiet_since = None
@@ -550,6 +578,17 @@ def send_alert(conn, alert_id: int, log=print) -> bool:
     return ok
 
 
+def _came_down_driveway(ep: Episode, cam: dict, log=print) -> bool:
+    """At night, did the episode's new light reach the driveway below the alert
+    zone in enough frames to be a car pulling in? Without a 'driveway' zone it
+    can't be told, so it isn't held against the episode (and that's logged)."""
+    if _zone(cam, "driveway") is None:
+        log(f"[driveway] camera {cam['name']!r} has no 'driveway' zone: can't tell the "
+            "neighbour's headlights from a car pulling in")
+        return True
+    return ep.low_light_frames >= LOW_LIGHT_FRAMES
+
+
 def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
                     own_check: bool = True, detail_prefix: str = "") -> int:
     """Record an episode, identify the vehicle, and decide its status.
@@ -562,6 +601,12 @@ def process_episode(conn, ep: Episode, cfg: dict, cam: dict, log=print,
     night_note = ""
     if ep.direction == "outbound":
         status = "outbound"
+    elif ep.night and not _came_down_driveway(ep, cam, log):
+        # Lights that crossed the top of the driveway without coming down it:
+        # the neighbour's car on their own driveway. No model call needed.
+        status = "no_vehicle"
+        night_note = (f"night: lights never came down the driveway ({ep.low_light_frames} "
+                      f"frames lit it, need {LOW_LIGHT_FRAMES}) -- neighbour's driveway")
     else:
         cands = ([s["jpg"] for s in _night_samples(ep)] if ep.night
                  else _candidate_frames(ep))
