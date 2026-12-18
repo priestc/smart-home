@@ -6848,6 +6848,10 @@ def api_camera_zones_set(name):
     cam = next((c for c in cameras if c["name"] == name), None)
     if cam is None:
         return ("Camera not found", 404)
+    try:
+        zones = _camera.check_zone_update(cam.get("zones", []), zones)
+    except ValueError as e:
+        return (f"Zones NOT saved: {e}.", 400)
     try:   # without the frame they were drawn on, a later camera move couldn't be corrected
         jpg = _za.snapshot(cam)
     except RuntimeError as e:
@@ -7971,6 +7975,7 @@ _CAMERA_PAGE = """\
                 background: #f8fafc; border-radius: 8px; margin-bottom: .4rem; font-size: .85rem; }
     .zone-color { width: 14px; height: 14px; border-radius: 3px; flex-shrink: 0; }
     .zone-name { flex: 1; font-weight: 600; }
+    .zone-lock { font-weight: 500; font-size: .75rem; color: #7a90a8; margin-left: .4rem; }
     .zone-sens { color: #7a90a8; font-size: .78rem; }
     .sens-label { font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; margin-right: .3rem; }
     .hint { font-size: .78rem; color: #7a90a8; margin-top: .5rem; }
@@ -8027,6 +8032,15 @@ async function fetchJSON(url, opts) {
     showNetworkError(e.message);
     throw e;
   }
+}
+// Keep in step with camera.SPECIAL_ZONES (the save API enforces it too).
+const SPECIAL_ZONES = ["sky", "personally identifiable"];
+function specialName(n) {
+  n = (n || "").trim().replace(/[.]+$/, "").trim().replace(/ +/g, " ").toLowerCase();
+  return SPECIAL_ZONES.includes(n) ? n : null;
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 const COLORS = ["#e07820","#2e7dd4","#2a9d6e","#9b4dca","#c0392b","#16a085","#d35400","#8e44ad"];
 let cameras = [], activeCam = null;
@@ -8238,6 +8252,11 @@ function cancelDraw() {
 function finishPolygon() {
   const name = prompt("Zone name:", `zone-${zones.length + 1}`);
   if (!name) { cancelDraw(); return; }
+  const sp = specialName(name);
+  if (sp && zones.some(z => specialName(z.name) === sp)) {
+    setStatus(`There's already a '${sp}' zone; it's special and there can only be one. Reshape it instead.`, true);
+    cancelDraw(); return;
+  }
   const sens = parseFloat(document.getElementById("sens").value) / 100;
   zones.push({ name, points: currentPoly.slice(), sensitivity: sens });
   selectedIdx = zones.length - 1;
@@ -8336,7 +8355,7 @@ function renderZoneList() {
   document.getElementById("zones-list").innerHTML = zones.map((z, i) => `
     <div class="zone-row" onclick="selectZone(${i})" style="cursor:pointer;outline:${i===selectedIdx?'2px solid '+COLORS[i%COLORS.length]:'none'}">
       <span class="zone-color" style="background:${COLORS[i % COLORS.length]}"></span>
-      <span class="zone-name">${z.name}</span>
+      <span class="zone-name">${esc(z.name)}${specialName(z.name) ? ' <span class="zone-lock" title="Special zone: other features depend on it, so it can be reshaped but not deleted or renamed">&#128274; special</span>' : ''}</span>
       <span class="zone-sens">sensitivity: ${Math.round((z.sensitivity||0.05)*100)}%  &middot;  ${(z.points||[]).length} points</span>
     </div>`).join("");
 }
@@ -8344,7 +8363,9 @@ function renderZoneList() {
 function selectZone(i) {
   if (drawing) return;
   selectedIdx = i;
-  document.getElementById("btn-delete").disabled = false;
+  const del = document.getElementById("btn-delete");
+  del.disabled = !!specialName(zones[i].name);
+  del.title = del.disabled ? `'${specialName(zones[i].name)}' is a special zone: it can be reshaped but not deleted` : "";
   document.getElementById("sens").value = Math.round((zones[i].sensitivity || 0.05) * 100);
   document.getElementById("sens-val").textContent = Math.round((zones[i].sensitivity || 0.05) * 100) + "%";
   renderZoneList();
@@ -8353,6 +8374,8 @@ function selectZone(i) {
 
 function deleteSelected() {
   if (selectedIdx < 0) return;
+  const sp = specialName(zones[selectedIdx].name);
+  if (sp) { setStatus(`'${sp}' is a special zone: it can be reshaped but not deleted.`, true); return; }
   zones.splice(selectedIdx, 1);
   selectedIdx = -1;
   document.getElementById("btn-delete").disabled = true;

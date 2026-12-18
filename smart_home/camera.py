@@ -5,6 +5,46 @@ from pathlib import Path
 _CONFIG_DIR = Path.home() / ".config" / "smart-home"
 _CAMERAS_FILE = _CONFIG_DIR / "cameras.json"
 
+# Zones other code depends on by name: "sky" is all the Night Sky scan looks at
+# (and how night is told), "personally identifiable" is blurred before anything
+# is shared. Once a camera has one it can be reshaped but not deleted or
+# renamed (the zone editor and its save API both enforce it).
+SPECIAL_ZONES = ("sky", "personally identifiable")
+
+
+def special_zone_name(name: str | None) -> str | None:
+    """The canonical special-zone name `name` stands for (case, spaces and
+    trailing dots ignored), or None if it isn't one."""
+    n = " ".join((name or "").split()).rstrip(".").strip().lower()
+    return n if n in SPECIAL_ZONES else None
+
+
+def check_zone_update(old: list, new: list) -> list:
+    """Validate a camera's new zone list against its current one. Special zones
+    already present must still be there (same name, >= 3 points) and appear only
+    once; their names are normalized. Returns the zones to save; raises
+    ValueError saying what's wrong."""
+    out, seen = [], set()
+    for z in new:
+        if not isinstance(z, dict):
+            raise ValueError("each zone must be an object")
+        sp = special_zone_name(z.get("name"))
+        if sp:
+            if sp in seen:
+                raise ValueError(f"there can only be one '{sp}' zone")
+            seen.add(sp)
+            if len(z.get("points") or []) < 3:
+                raise ValueError(f"the '{sp}' zone needs at least 3 points")
+            z = {**z, "name": sp}
+        out.append(z)
+    had = {special_zone_name(z.get("name")) for z in old} - {None}
+    missing = sorted(had - seen)
+    if missing:
+        raise ValueError("can't delete or rename the special zone(s) "
+                         + ", ".join(f"'{m}'" for m in missing)
+                         + " (other features depend on them); reshape them instead")
+    return out
+
 
 def load_config() -> list[dict]:
     if _CAMERAS_FILE.exists():
