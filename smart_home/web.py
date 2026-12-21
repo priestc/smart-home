@@ -5384,14 +5384,12 @@ def index():
     .ev-badge.b-dark { background: #e6e9f0; color: #3d4a63; }
     .ev-detail { font-size: .85rem; color: #1a2535; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ev-time   { font-size: .75rem; color: #aabbc8; white-space: nowrap; margin-left: auto; }
-    .garage-cards { display: flex; gap: 1rem; margin-bottom: 2rem; flex-wrap: wrap; }
-    .garage-card { background: #fff; border-radius: 12px; padding: 1.1rem 1.5rem; min-width: 160px; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); text-decoration: none; color: inherit; display: block; }
-    .garage-card .label { font-size: 0.75rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; }
-    .garage-card .gstate { font-size: 1.6rem; font-weight: 800; margin: .25rem 0 .1rem; line-height: 1; }
-    .garage-card .gstate.closed { color: #2a9d6e; }
-    .garage-card .gstate.open   { color: #c0392b; }
-    .garage-card .gstate.unknown { color: #aabbc8; }
-    .garage-card .gtimer { font-size: 0.75rem; color: #c0392b; font-weight: 600; margin-top: .2rem; min-height: 1em; }
+    .drive-card { min-width: 230px; text-decoration: none; color: inherit; display: block; }
+    .drive-row { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin-top: .55rem; }
+    .drive-name { font-size: .9rem; font-weight: 600; color: #1a2535; }
+    .drive-ago { font-size: .95rem; font-weight: 800; color: #1a2535; white-space: nowrap; }
+    .drive-ago.out { color: #2e7dd4; }
+    .drive-when { font-size: .72rem; color: #aabbc8; text-align: right; }
     .pool-cards { display: flex; gap: 1rem; margin-bottom: 2rem; flex-wrap: wrap; }
     .pool-card { background: #fff; border-radius: 12px; padding: 1.1rem 1.5rem; min-width: 200px; box-shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 12px rgba(0,0,0,.05); text-decoration: none; color: inherit; display: block; }
     .pool-card .pc-label { font-size: .75rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .07em; font-weight: 600; margin-bottom: .35rem; }
@@ -5409,7 +5407,7 @@ def index():
        with the text hidden behind grey bars, so the page doesn't shift when the
        data comes in. See setWidget(). */
     .skeleton { animation: skel-pulse 1.2s ease-in-out infinite; pointer-events: none; }
-    .skeleton :is(.label, .temp, .hum, .ts, .gas-price, .gas-cmp, .sun-time, .gstate, .gtimer, .disk-head span,
+    .skeleton :is(.label, .temp, .hum, .ts, .gas-price, .gas-cmp, .sun-time, .drive-name, .drive-ago, .drive-when, .disk-head span,
                   .disk-sub, .pc-label, .pc-status, .pc-metrics, .pc-ts, .ev-badge, .ev-detail, .ev-time) {
       color: transparent !important; background: #e3eaf1; border-radius: 4px; width: fit-content; max-width: 100%; }
     .skeleton .disk-fill { background: #d0dae4 !important; }
@@ -5426,7 +5424,7 @@ def index():
   <div style="display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:2rem">
     <div class="cards" id="cards" style="margin-bottom:0;flex-wrap:wrap;display:flex;gap:1rem"></div>
     <div id="sun-widget"></div>
-    <div class="garage-cards" id="garage-cards" style="margin-bottom:0"></div>
+    <div id="drive-widget"></div>
     <div id="gas-widget"></div>
     <div id="salt-widget"></div>
     <div id="solar-widget"></div>
@@ -5441,7 +5439,9 @@ const WIDGET_STANDINS = {
   cards: [1, 2, 3].map(() => `<div class="card"><div class="label">Sensor name</div><div class="temp">00.0&deg;F</div>
     <div class="hum">00.0% RH</div><div class="ts">1/1/2026, 12:00:00 PM</div></div>`).join(''),
   'sun-widget': `<div class="card"><div class="label">Until Sunset</div><div class="sun-time">0:00:00</div><div class="ts">Sunset at 0:00 PM</div></div>`,
-  'garage-cards': `<a class="garage-card"><div class="label">Garage</div><div class="gstate">CLOSED</div><div class="gtimer">Closed 0h 00m 00s</div></a>`,
+  'drive-widget': `<a class="card drive-card"><div class="label">Last Driven</div>` + [1, 2, 3].map(() =>
+    `<div class="drive-row"><span class="drive-name">Vehicle name</span><span class="drive-ago">0d ago</span></div>
+     <div class="drive-when">Jan 1, 12:00 PM</div>`).join('') + `</a>`,
   'gas-widget': `<a class="card gas-card"><div class="label">Gas &middot; Regular avg</div><div class="gas-price">$0.00</div>
     <div class="gas-cmp">&#9660; $0.00 vs 30-day avg $0.00</div><div class="ts">Cheapest $0.00 &middot; Station name</div></a>`,
   'salt-widget': `<a class="card gas-card"><div class="label">Softener Salt</div><div class="gas-price">00 days</div>
@@ -5452,7 +5452,7 @@ const WIDGET_STANDINS = {
     `<div class="disk"><div class="disk-head"><span>Drive name</span><span class="disk-pct">00%</span></div>
      <div class="disk-bar"><div class="disk-fill" style="width:50%"></div></div><div class="disk-sub">000 GB free of 0.00 TB</div></div>`).join('') + `</div>`,
 };
-for (const id of ['cards', 'sun-widget', 'garage-cards', 'gas-widget', 'salt-widget', 'solar-widget', 'disk-widget', 'pool-cards']) {
+for (const id of ['cards', 'sun-widget', 'drive-widget', 'gas-widget', 'salt-widget', 'solar-widget', 'disk-widget', 'pool-cards']) {
   let html = null;
   try { html = localStorage.getItem(WIDGET_KEY + id); } catch (e) {}
   if (html == null) html = WIDGET_STANDINS[id] || '';
@@ -5622,67 +5622,46 @@ async function loadEvents() {
     document.getElementById("events-wrap").style.display = "none";
   }
 }
-const garageOpenSince = {};    // name -> ms timestamp when last opened
-const garageClosedSince = {};  // name -> ms timestamp when last closed
-function fmtDur(ms) {
-  const s = Math.floor(ms / 1000);
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sc = s % 60;
-  if (d > 0) return `${d}d ${h}h ${m}m ${sc}s`;
-  if (h > 0) return `${h}h ${m}m ${sc}s`;
-  if (m > 0) return `${m}m ${sc}s`;
-  return `${sc}s`;
+// Last Driven: when each vehicle last came home (or that it's out right now).
+function fmtAgo(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000)), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  if (d > 0) return `${d}d ${h % 24}h`;
+  if (h > 0) return `${h}h ${m % 60}m`;
+  return `${m}m`;
 }
-function tickGarageTimers() {
-  const now = Date.now();
-  for (const [name, since] of Object.entries(garageOpenSince)) {
-    const el = document.getElementById(`gtimer-${name}`);
-    if (el) el.textContent = "Open " + fmtDur(now - since);
-  }
-  for (const [name, since] of Object.entries(garageClosedSince)) {
-    const el = document.getElementById(`gtimer-${name}`);
-    if (el) el.textContent = "Closed " + fmtDur(now - since);
-  }
-}
-setInterval(tickGarageTimers, 1000);
-async function loadGarage() {
-  let garages;
+async function loadDriven() {
+  let vehicles;
   try {
-    garages = await fetchJSON("/api/garage");
+    vehicles = await fetchJSON("/api/vehicles");
   } catch (e) {
-    showError("garage");
-    widgetError("garage-cards", "Garage", e.message);
+    showError("vehicles");
+    widgetError("drive-widget", "Last Driven", e.message);
     return;
   }
-  if (!garages.length) { setWidget("garage-cards", ""); return; }
-  const results = await Promise.all(garages.map(g =>
-    fetchJSON(`/api/garage/${encodeURIComponent(g.name)}/status`)
-      .then(s => ({ name: g.name, ...s })).catch(() => ({ name: g.name, ok: false }))
-  ));
-  setWidget("garage-cards", results.map(d => {
-    let stateClass = "unknown", stateText = "?";
-    if (d.ok) {
-      if (d.door_closed === true)  { stateClass = "closed"; stateText = "CLOSED"; }
-      else if (d.door_closed === false) { stateClass = "open"; stateText = "OPEN"; }
-    } else { stateText = "⚠"; }
-    if (d.door_closed === false) {
-      delete garageClosedSince[d.name];
-      if (d.last_opened) garageOpenSince[d.name] = new Date(d.last_opened.replace(" ", "T")).getTime();
-      else if (!garageOpenSince[d.name]) garageOpenSince[d.name] = Date.now();
-    } else if (d.door_closed === true) {
-      delete garageOpenSince[d.name];
-      if (d.last_closed) garageClosedSince[d.name] = new Date(d.last_closed.replace(" ", "T")).getTime();
-      else if (!garageClosedSince[d.name]) garageClosedSince[d.name] = Date.now();
-    } else {
-      delete garageOpenSince[d.name];
-      delete garageClosedSince[d.name];
-    }
-    return `<a href="/garage" class="garage-card">
-      <div class="label">${d.name}</div>
-      <div class="gstate ${stateClass}">${stateText}</div>
-      <div class="gtimer" id="gtimer-${d.name}"></div>
-    </a>`;
-  }).join(""));
-  tickGarageTimers();
+  if (!vehicles.length) { setWidget("drive-widget", ""); return; }
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const now = Date.now();
+  const fmtWhen = t => new Date(t).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+  setWidget("drive-widget", `<a href="/vehicles" class="card drive-card"><div class="label">Last Driven</div>` +
+    vehicles.map(v => {
+      // Home since X = last driven at X (the API already picks the newer of the
+      // camera's 'returned' and the garage's own arrival). Away = being driven now.
+      const ret = v.status === "home" && v.since ? {ts: v.since}
+                : v.events.find(e => e.event === "returned");
+      let ago, when, cls = "";
+      if (v.status === "away" && v.since) {
+        cls = "out"; ago = "Out now";
+        when = `Left ${fmtWhen(v.since)} &middot; ${fmtAgo(now - new Date(v.since).getTime())}`;
+      } else if (ret) {
+        const t = new Date(ret.ts).getTime();
+        ago = fmtAgo(now - t) + " ago";
+        when = "Back " + fmtWhen(ret.ts);
+      } else {
+        ago = "&mdash;"; when = "No trips recorded";
+      }
+      return `<div class="drive-row"><span class="drive-name">${esc(v.label)}</span><span class="drive-ago ${cls}">${ago}</span></div>
+        <div class="drive-when">${when}</div>`;
+    }).join("") + `</a>`);
 }
 async function loadPool() {
   try {
@@ -5902,7 +5881,7 @@ setInterval(loadDisks, 60000);
 loadBleStatus();
 setInterval(loadBleStatus, 60000);
 loadEvents();
-loadGarage();
+loadDriven();
 loadPool();
 loadSunTimes();
 loadGas();
@@ -5913,7 +5892,7 @@ loadSolar();
 setInterval(loadSolar, 60 * 1000);
 setInterval(loadCurrent, 30000);
 setInterval(loadEvents, 60000);
-setInterval(loadGarage, 15000);
+setInterval(loadDriven, 30000);
 setInterval(loadPool, 60000);
 </script>
 </body>
