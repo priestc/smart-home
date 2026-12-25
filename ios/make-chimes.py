@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the driveway chimes: .caf bundled in the iOS app (macOS: uses
+"""Generate the driveway chimes and freeze alarm: .caf bundled in the iOS app (macOS: uses
 afconvert) and .wav for the kitchen speaker (smart_home/speaker.py). Change the
 notes here and re-run, then reinstall the app and deploy.
 
@@ -27,6 +27,9 @@ CHIMES = {
                             (0.22, 1174.7, 0.5), (0.33, 1568.0, 1.1)],
     # slow, low, falling: it left
     "driveway-left": [(0.0, 784.0, 0.7), (0.3, 587.3, 0.7), (0.6, 392.0, 1.3)],
+    # urgent high-low alarm, 4 bursts over ~8 s: it's freezing outside
+    "freeze-alarm": [(burst * 2.0 + i * 0.18, 1760.0 if i % 2 == 0 else 1318.5, 0.3)
+                     for burst in range(4) for i in range(6)],
 }
 
 

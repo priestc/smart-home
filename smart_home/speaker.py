@@ -1,5 +1,5 @@
 """Bluetooth speaker on this machine (the "kitchen" amp): kept connected, and
-plays the driveway chimes.
+plays the driveway chimes and the freeze alarm.
 
 Set up in ~/.config/smart-home/speaker.json; without that file it's off:
     {"mac": "50:C0:F0:C9:6D:0A", "name": "kitchen", "volume": 50}
@@ -13,6 +13,7 @@ speaker connects without an audio output.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -35,7 +36,10 @@ def load_config() -> dict | None:
 
 
 def _run(*cmd: str, timeout: float = 10) -> str:
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    # The monitor is a system service: without this, pactl/paplay can't find
+    # this user's sound server.
+    env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", **os.environ}
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     if r.returncode:
         raise RuntimeError(f"{cmd[0]} failed: {(r.stderr or r.stdout).strip()[-200:]}")
     return r.stdout

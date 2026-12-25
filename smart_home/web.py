@@ -5119,6 +5119,7 @@ def events_page():
         "solar_on": "Solar Power On",
         "wifi_hang": "Wi-Fi Hung",
         "wifi_recovered": "Wi-Fi Recovered",
+        "freezing": "Freezing",
     }
     html = """<!DOCTYPE html>
 <html lang="en">
@@ -5599,6 +5600,7 @@ const EV_LABELS = {
   solar_on:              ["Solar Power On",          "b-sun"],
   wifi_hang:             ["Wi-Fi Hung",              "b-off"],
   wifi_recovered:        ["Wi-Fi Recovered",         "b-on"],
+  freezing:              ["Freezing",                "b-io"],
 };
 async function loadEvents() {
   try {

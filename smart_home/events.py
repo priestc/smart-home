@@ -58,6 +58,33 @@ def _insert_event(conn: sqlite3.Connection, ts: str, event_type: str, value: flo
     return cur.rowcount > 0
 
 
+FREEZING_F = 32.0
+FREEZING_REARM_F = 34.0     # must warm to this before another freeze is announced,
+                            # so hovering around 32 is one alarm, not several
+FREEZING_MAX_AGE_MIN = 10   # ignore readings older than this
+
+
+def check_freezing(conn: sqlite3.Connection, now: datetime.datetime) -> float | None:
+    """Log a 'freezing' event when outside-shade reaches 32F. Returns the
+    temperature if this is a new freeze, else None."""
+    since = (now - datetime.timedelta(minutes=FREEZING_MAX_AGE_MIN)).strftime("%Y-%m-%d %H:%M:%S")
+    row = conn.execute(
+        "SELECT ts, temp_f FROM readings WHERE label='outside-shade' AND temp_f IS NOT NULL "
+        "AND ts >= ? ORDER BY ts DESC LIMIT 1", (since,)).fetchone()
+    if row is None or row[1] > FREEZING_F:
+        return None
+    last = conn.execute(
+        "SELECT MAX(ts) FROM temperature_events WHERE event_type='freezing'").fetchone()[0]
+    if last and not conn.execute(
+            "SELECT 1 FROM readings WHERE label='outside-shade' AND ts > ? AND temp_f >= ? LIMIT 1",
+            (last, FREEZING_REARM_F)).fetchone():
+        return None
+    if not _insert_event(conn, row[0], "freezing", row[1],
+                         f"Outside reached freezing: {row[1]:.1f}\u00b0F in the shade"):
+        return None
+    return row[1]
+
+
 def _interp_at(buf: list[tuple[float, float]], t: float) -> float | None:
     """Linearly interpolate a sorted (epoch, value) buffer at time t."""
     if not buf:

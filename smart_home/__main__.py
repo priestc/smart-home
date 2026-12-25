@@ -2647,6 +2647,19 @@ def monitor(duration, verbose, db, no_db):
             n = len(latest_reading)
             click.echo(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Snapshot written: {n} sensor(s) at {ts}")
 
+            try:
+                from smart_home.events import check_freezing
+                freezing = check_freezing(conn, now_dt)
+                if freezing is not None:
+                    from smart_home import speaker as _speaker
+                    click.echo(f"[{log_ts}] Freezing outside: {freezing:.1f}°F")
+                    _speaker.play_async("freeze-alarm", click.echo)
+                    _push.send_notification(
+                        title="Freezing outside", body=f"It's {freezing:.1f}°F in the shade",
+                        sound="freeze-alarm.caf", time_sensitive=True)
+            except Exception as e:
+                click.echo(f"[{log_ts}] Freezing check failed: {type(e).__name__}: {e}")
+
             # Check for hourly temperature/humidity records — once per hour only
             now_hour = datetime.datetime.now().hour
             if now_hour == _last_record_check_hour:
