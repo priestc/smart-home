@@ -83,17 +83,24 @@ def _make_jwt(key_file: str, key_id: str, team_id: str) -> str:
 
 
 def send_notification(title: str, body: str, image_path: str | None = None,
-                      thread_id: str | None = None) -> bool:
+                      thread_id: str | None = None, sound: str = "default",
+                      time_sensitive: bool = False) -> bool:
     """Send an APNs push notification to all registered devices.
 
     image_path: a path on this server's API (e.g. /api/driveway-alerts/3/image.jpg).
     The iOS app's notification service extension downloads it from the server
     URLs saved in the app and attaches it, so the photo shows in the banner.
     thread_id groups related notifications on the lock screen.
+    sound: a sound file bundled in the iOS app (iOS plays the default one if the
+    installed build doesn't have it).
+    time_sensitive: show it right away even during a Focus such as Driving, if
+    that Focus allows time-sensitive notifications.
 
     Returns True if at least one device accepted it.
     """
-    aps: dict = {"alert": {"title": title, "body": body}, "sound": "default"}
+    aps: dict = {"alert": {"title": title, "body": body}, "sound": sound}
+    if time_sensitive:
+        aps["interruption-level"] = "time-sensitive"
     payload: dict = {"aps": aps}
     if image_path:
         aps["mutable-content"] = 1
