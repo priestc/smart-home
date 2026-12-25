@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Generate the driveway notification chimes bundled in the iOS app (macOS: uses
-afconvert). Change the notes here and re-run, then reinstall the app.
+"""Generate the driveway chimes: .caf bundled in the iOS app (macOS: uses
+afconvert) and .wav for the kitchen speaker (smart_home/speaker.py). Change the
+notes here and re-run, then reinstall the app and deploy.
 
     python3 ios/make-chimes.py
 """
@@ -12,7 +13,10 @@ import wave
 from pathlib import Path
 
 OUT = Path(__file__).parent / "SmartHomeNotify" / "SmartHomeNotify" / "Sounds"
+SPEAKER_OUT = Path(__file__).parent.parent / "smart_home" / "sounds"
 RATE = 44100
+# Bluetooth drops the first moments of sound after a silence.
+SPEAKER_LEAD_S = 0.3
 # (start s, frequency Hz, ring time s)
 CHIMES = {
     # two-tone doorbell, twice: someone just pulled in
@@ -42,14 +46,21 @@ def render(notes) -> bytes:
     return b"".join(struct.pack("<h", int(v / peak * 0.89 * 32767)) for v in buf)
 
 
+def write_wav(path, pcm: bytes) -> None:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(pcm)
+
+
 OUT.mkdir(exist_ok=True)
+SPEAKER_OUT.mkdir(exist_ok=True)
 for name, notes in CHIMES.items():
+    pcm = render(notes)
     with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
-        with wave.open(tmp.name, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(RATE)
-            w.writeframes(render(notes))
+        write_wav(tmp.name, pcm)
         subprocess.run(["afconvert", "-f", "caff", "-d", "LEI16", tmp.name,
                         str(OUT / f"{name}.caf")], check=True)
-    print(OUT / f"{name}.caf")
+    write_wav(SPEAKER_OUT / f"{name}.wav", b"\0\0" * int(RATE * SPEAKER_LEAD_S) + pcm)
+    print(name)

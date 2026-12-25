@@ -53,6 +53,7 @@ from pathlib import Path
 from smart_home import camera as _camera
 from smart_home import delegated
 from smart_home import push as _push
+from smart_home import speaker as _speaker
 from smart_home.db import open_db
 
 _CONFIG_FILE = Path.home() / ".config" / "smart-home" / "driveway_alert.json"
@@ -632,6 +633,7 @@ def send_alert(conn, alert_id: int, log=print) -> bool:
 
 
 def _push_alert(conn, alert_id: int, title: str, body: str, night, sound: str, log) -> bool:
+    _speaker.play_async(Path(sound).stem, log)
     try:
         ok = _push.send_notification(title, body,
                                      image_path=f"/api/driveway-alerts/{alert_id}/image.jpg"
@@ -654,6 +656,7 @@ def _clock(epoch: float) -> str:
 def send_chime(ep_start: float, log=print) -> bool:
     """The instant push: something is pulling in, nobody knows what yet. Says
     when it was first seen, so the delay to the watch/phone can be read off."""
+    _speaker.play_async(Path(SOUND_ARRIVED).stem, log)
     try:
         ok = _push.send_notification("Someone pulled into your driveway",
                                      f"First seen at {_clock(ep_start)}",
@@ -910,6 +913,7 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
     from smart_home.garage_auto import GarageAuto
     from smart_home.garage_auto import DEPART_LINK_S
     garage = GarageAuto(db_path, cam, log)
+    _speaker.start_thread(log)
     jobs: queue.Queue = queue.Queue()
     threading.Thread(target=_worker, args=(db_path, jobs, log), name="driveway-worker",
                      daemon=True).start()
