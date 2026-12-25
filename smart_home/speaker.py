@@ -2,7 +2,9 @@
 plays the driveway chimes and the freeze alarm.
 
 Set up in ~/.config/smart-home/speaker.json; without that file it's off:
-    {"mac": "50:C0:F0:C9:6D:0A", "name": "kitchen", "volume": 50}
+    {"mac": "50:C0:F0:C9:6D:0A", "name": "kitchen", "volume": 50,
+     "quiet_start": "22:30", "quiet_end": "07:00"}
+Nothing is played between quiet_start (bedtime) and quiet_end.
 
 The speaker must already be paired and trusted (bluetoothctl). tank2 is
 headless, so this user's WirePlumber needs with-logind = false
@@ -12,6 +14,7 @@ speaker connects without an audio output.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -32,7 +35,12 @@ def load_config() -> dict | None:
     if not _CONFIG_FILE.exists():
         return None
     cfg = json.loads(_CONFIG_FILE.read_text())
-    return {"name": "speaker", "volume": 50, **cfg}
+    return {"name": "speaker", "volume": 50, "quiet_start": "22:30", "quiet_end": "07:00", **cfg}
+
+
+def is_quiet(cfg: dict, now: datetime.time) -> bool:
+    start, end = (datetime.time.fromisoformat(cfg[k]) for k in ("quiet_start", "quiet_end"))
+    return start <= now < end if start <= end else now >= start or now < end
 
 
 def _run(*cmd: str, timeout: float = 10) -> str:
@@ -73,12 +81,15 @@ def play(sound: str, log=print) -> bool:
         cfg = load_config()
         if cfg is None:
             return False
+        if is_quiet(cfg, datetime.datetime.now().time()):
+            log(f"[speaker] quiet hours; {sound} not played on {cfg['name']}")
+            return False
         with _play_lock:
             sink = find_sink(cfg)
             if sink is None:
                 log(f"[speaker] {cfg['name']} not connected; {sound} not played")
                 return False
-            _run("paplay", f"--device={sink}", str(SOUND_DIR / f"{sound}.wav"), timeout=15)
+            _run("paplay", f"--device={sink}", str(SOUND_DIR / f"{sound}.wav"), timeout=40)
         log(f"[speaker] played {sound} on {cfg['name']}")
         return True
     except Exception as e:                 # a speaker problem must not stop the alerts

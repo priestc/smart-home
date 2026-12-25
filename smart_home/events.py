@@ -58,6 +58,8 @@ def _insert_event(conn: sqlite3.Connection, ts: str, event_type: str, value: flo
     return cur.rowcount > 0
 
 
+# The pool is on the east side of the house, so that sensor decides (user, 12/24).
+FREEZING_LABEL = "outside-shade-east"
 FREEZING_F = 32.0
 FREEZING_REARM_F = 34.0     # must warm to this before another freeze is announced,
                             # so hovering around 32 is one alarm, not several
@@ -65,24 +67,90 @@ FREEZING_MAX_AGE_MIN = 10   # ignore readings older than this
 
 
 def check_freezing(conn: sqlite3.Connection, now: datetime.datetime) -> float | None:
-    """Log a 'freezing' event when outside-shade reaches 32F. Returns the
+    """Log a 'freezing' event when the east sensor reaches 32F. Returns the
     temperature if this is a new freeze, else None."""
     since = (now - datetime.timedelta(minutes=FREEZING_MAX_AGE_MIN)).strftime("%Y-%m-%d %H:%M:%S")
     row = conn.execute(
-        "SELECT ts, temp_f FROM readings WHERE label='outside-shade' AND temp_f IS NOT NULL "
-        "AND ts >= ? ORDER BY ts DESC LIMIT 1", (since,)).fetchone()
+        "SELECT ts, temp_f FROM readings WHERE label=? AND temp_f IS NOT NULL "
+        "AND ts >= ? ORDER BY ts DESC LIMIT 1", (FREEZING_LABEL, since)).fetchone()
     if row is None or row[1] > FREEZING_F:
         return None
     last = conn.execute(
         "SELECT MAX(ts) FROM temperature_events WHERE event_type='freezing'").fetchone()[0]
     if last and not conn.execute(
-            "SELECT 1 FROM readings WHERE label='outside-shade' AND ts > ? AND temp_f >= ? LIMIT 1",
-            (last, FREEZING_REARM_F)).fetchone():
+            "SELECT 1 FROM readings WHERE label=? AND ts > ? AND temp_f >= ? LIMIT 1",
+            (FREEZING_LABEL, last, FREEZING_REARM_F)).fetchone():
         return None
     if not _insert_event(conn, row[0], "freezing", row[1],
-                         f"Outside reached freezing: {row[1]:.1f}\u00b0F in the shade"):
+                         f"Outside reached freezing: {row[1]:.1f}\u00b0F on the east side"):
         return None
     return row[1]
+
+
+# --- Will it freeze tonight? (asked at 10 PM) ---
+FORECAST_NIGHTS = 60        # how many past nights to learn the usual cooling from
+FORECAST_MIN_NIGHTS = 14
+FORECAST_TREND_H = 3        # tonight's cooling rate = change over this many hours
+FORECAST_AHEAD_H = 11       # the low is looked for this far ahead (10 PM -> 9 AM)
+FORECAST_WARN_CHANCE = 0.10 # warn at this chance: a frozen pool costs more than a
+                            # needless warning
+
+
+def forecast_low(conn: sqlite3.Connection, now: datetime.datetime) -> dict:
+    """Predict the coming night's low at the east sensor.
+
+    Each past night gives (how fast it had cooled over the last 3 h, how much
+    further it then fell by morning). A line fitted through those turns
+    tonight's cooling rate into an expected further drop; how far off that line
+    past nights were gives the chance of reaching freezing.
+    Returns {temp, rate (F/h), low, chance, nights}; raises ValueError without
+    enough data."""
+    def median(xs):
+        xs = sorted(xs)
+        m = len(xs) // 2
+        return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+    def around(anchor):
+        """(temp at anchor, F/h over the hours before), or None."""
+        out = []
+        for h in (0, FORECAST_TREND_H):
+            end = anchor - datetime.timedelta(hours=h)
+            rows = conn.execute(
+                "SELECT temp_f FROM readings WHERE label=? AND temp_f IS NOT NULL AND ts > ? AND ts <= ?",
+                (FREEZING_LABEL, fmt(end - datetime.timedelta(minutes=15)), fmt(end))).fetchall()
+            if not rows:
+                return None
+            out.append(median([r[0] for r in rows]))
+        return out[0], (out[0] - out[1]) / FORECAST_TREND_H
+
+    def fmt(dt):
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    tonight = around(now)
+    if tonight is None:
+        raise ValueError(f"no recent {FREEZING_LABEL} readings")
+    past = []
+    for d in range(1, FORECAST_NIGHTS + 1):
+        anchor = now - datetime.timedelta(days=d)
+        a = around(anchor)
+        lo, n = conn.execute(
+            "SELECT MIN(temp_f), COUNT(temp_f) FROM readings WHERE label=? AND ts > ? AND ts <= ?",
+            (FREEZING_LABEL, fmt(anchor),
+             fmt(anchor + datetime.timedelta(hours=FORECAST_AHEAD_H)))).fetchone()
+        if a and n >= FORECAST_AHEAD_H * 40:       # skip nights with big gaps
+            past.append((a[1], max(0.0, a[0] - lo)))
+    if len(past) < FORECAST_MIN_NIGHTS:
+        raise ValueError(f"only {len(past)} past nights of {FREEZING_LABEL} data")
+    mx = sum(r for r, _ in past) / len(past)
+    my = sum(d for _, d in past) / len(past)
+    var = sum((r - mx) ** 2 for r, _ in past)
+    b = sum((r - mx) * (d - my) for r, d in past) / var if var else 0.0
+    temp, rate = tonight
+    drop = max(0.0, my + b * (rate - mx))
+    # The same miss could happen tonight: try every past night's error on it.
+    lows = [temp - max(0.0, drop + d - (my + b * (r - mx))) for r, d in past]
+    return {"temp": temp, "rate": rate, "low": temp - drop, "nights": len(past),
+            "chance": sum(x <= FREEZING_F for x in lows) / len(lows)}
 
 
 def _interp_at(buf: list[tuple[float, float]], t: float) -> float | None:

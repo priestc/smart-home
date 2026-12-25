@@ -454,7 +454,7 @@ function tickSun() {
     <div class="ts">${day ? 'Sunset' : 'Sunrise'} at ${at}</div>${_sunExtra}</div>`;
 }
 
-const EV = { inside_outside_parity: ['Inside = outside', 'b-io'], sun_shade_parity: ['Sun = shade', 'b-sun'], freezing: ['Freezing', 'b-io'] };
+const EV = { inside_outside_parity: ['Inside = outside', 'b-io'], sun_shade_parity: ['Sun = shade', 'b-sun'], freezing: ['Freezing', 'b-io'], freeze_expected: ['Freeze expected', 'b-io'] };
 async function loadEvents() {
   const el = document.getElementById('climate-events');
   try {

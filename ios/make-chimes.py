@@ -27,10 +27,31 @@ CHIMES = {
                             (0.22, 1174.7, 0.5), (0.33, 1568.0, 1.1)],
     # slow, low, falling: it left
     "driveway-left": [(0.0, 784.0, 0.7), (0.3, 587.3, 0.7), (0.6, 392.0, 1.3)],
-    # urgent high-low alarm, 4 bursts over ~8 s: it's freezing outside
-    "freeze-alarm": [(burst * 2.0 + i * 0.18, 1760.0 if i % 2 == 0 else 1318.5, 0.3)
-                     for burst in range(4) for i in range(6)],
 }
+
+
+# urgent high-low burst (~1.4 s)
+ALARM = [(i * 0.18, 1760.0 if i % 2 == 0 else 1318.5, 0.3) for i in range(6)]
+# Notes and speech (macOS `say`) one after another
+VOICE = "Samantha"
+SPOKEN = {
+    "freeze-alarm": [ALARM, ALARM, "Freezing temperature outside.",
+                     ALARM, "Freezing temperature outside."],
+    "freeze-warning": [[(0.0, 880.0, 0.6), (0.3, 659.3, 1.0)],
+                       "Freezing temperature expected tonight."],
+}
+
+
+def speak(text: str) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
+        subprocess.run(["say", "-v", VOICE, "-r", "165", "-o", tmp.name,
+                        f"--data-format=LEI16@{RATE}", text], check=True)
+        with wave.open(tmp.name) as w:
+            v = struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes()))
+    peak = max(abs(x) for x in v)
+    if not peak:
+        raise SystemExit(f"`say -v {VOICE}` produced silence")
+    return b"".join(struct.pack("<h", int(x / peak * 0.95 * 32767)) for x in v)
 
 
 def render(notes) -> bytes:
@@ -59,8 +80,11 @@ def write_wav(path, pcm: bytes) -> None:
 
 OUT.mkdir(exist_ok=True)
 SPEAKER_OUT.mkdir(exist_ok=True)
-for name, notes in CHIMES.items():
-    pcm = render(notes)
+gap = b"\0\0" * int(RATE * 0.25)
+sounds = {name: render(notes) for name, notes in CHIMES.items()}
+for name, parts in SPOKEN.items():
+    sounds[name] = gap.join(speak(p) if isinstance(p, str) else render(p) for p in parts)
+for name, pcm in sounds.items():
     with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
         write_wav(tmp.name, pcm)
         subprocess.run(["afconvert", "-f", "caff", "-d", "LEI16", tmp.name,

@@ -5120,6 +5120,7 @@ def events_page():
         "wifi_hang": "Wi-Fi Hung",
         "wifi_recovered": "Wi-Fi Recovered",
         "freezing": "Freezing",
+        "freeze_expected": "Freeze Expected",
     }
     html = """<!DOCTYPE html>
 <html lang="en">
@@ -5601,6 +5602,7 @@ const EV_LABELS = {
   wifi_hang:             ["Wi-Fi Hung",              "b-off"],
   wifi_recovered:        ["Wi-Fi Recovered",         "b-on"],
   freezing:              ["Freezing",                "b-io"],
+  freeze_expected:       ["Freeze Expected",         "b-io"],
 };
 async function loadEvents() {
   try {

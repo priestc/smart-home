@@ -2492,6 +2492,7 @@ def monitor(duration, verbose, db, no_db):
         """Once per minute, write the latest reading for every sensor to the DB
         using a single shared timestamp so all readings align in the database."""
         nonlocal _last_record_check_hour
+        _freeze_forecast_day = None
         while True:
             await asyncio.sleep(60)
             if not conn or not latest_reading:
@@ -2655,10 +2656,34 @@ def monitor(duration, verbose, db, no_db):
                     click.echo(f"[{log_ts}] Freezing outside: {freezing:.1f}°F")
                     _speaker.play_async("freeze-alarm", click.echo)
                     _push.send_notification(
-                        title="Freezing outside", body=f"It's {freezing:.1f}°F in the shade",
+                        title="Freezing outside", body=f"It's {freezing:.1f}°F on the east side",
                         sound="freeze-alarm.caf", time_sensitive=True)
             except Exception as e:
                 click.echo(f"[{log_ts}] Freezing check failed: {type(e).__name__}: {e}")
+
+            # 10 PM, before bedtime silences the speaker: will it freeze tonight?
+            if now_dt.hour == 22 and now_dt.minute < 15 and _freeze_forecast_day != now_dt.date():
+                _freeze_forecast_day = now_dt.date()
+                try:
+                    from smart_home import events as _events
+                    from smart_home import speaker as _speaker
+                    fc = _events.forecast_low(conn, now_dt)
+                    summary = (f"low around {fc['low']:.0f}°F, {fc['chance']:.0%} chance of freezing "
+                               f"(now {fc['temp']:.1f}°F, changing {fc['rate']:+.1f}°F/hour)")
+                    click.echo(f"[{log_ts}] Freeze forecast from {fc['nights']} nights: {summary}")
+                    if fc["chance"] >= _events.FORECAST_WARN_CHANCE and not conn.execute(
+                            "SELECT 1 FROM temperature_events WHERE event_type='freeze_expected' "
+                            "AND ts >= ?", (now_dt.strftime("%Y-%m-%d 21:59:00"),)).fetchone():
+                        _events._insert_event(conn, ts, "freeze_expected", fc["low"],
+                                              f"Tonight: {summary}")
+                        _speaker.play_async("freeze-warning", click.echo)
+                        _push.send_notification(
+                            title="It may freeze tonight", body=summary[0].upper() + summary[1:],
+                            sound="freeze-warning.caf", time_sensitive=True)
+                except Exception as e:
+                    click.echo(f"[{log_ts}] Freeze forecast failed: {type(e).__name__}: {e}")
+                    _push.send_notification(title="Couldn't check for a freeze tonight",
+                                            body=f"{type(e).__name__}: {e}")
 
             # Check for hourly temperature/humidity records — once per hour only
             now_hour = datetime.datetime.now().hour
