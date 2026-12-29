@@ -913,6 +913,8 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
     from smart_home.garage_auto import GarageAuto
     from smart_home.garage_auto import DEPART_LINK_S
     garage = GarageAuto(db_path, cam, log)
+    from smart_home import mail_watch as _mail
+    mail = _mail.MailWatch(db_path, cam, log) if cam["name"] == _mail.CAMERA else None
     _speaker.start_thread(log)
     jobs: queue.Queue = queue.Queue()
     threading.Thread(target=_worker, args=(db_path, jobs, log), name="driveway-worker",
@@ -941,6 +943,11 @@ def watch(db_path: str, log=print, stop: threading.Event | None = None) -> None:
                         garage.feed(t0, img, jpg)
                     except Exception as e:     # never stop the alerter; surface it
                         log(f"[garage-auto] error: {type(e).__name__}: {e}")
+                    try:
+                        if mail is not None:
+                            mail.feed(t0, img, jpg)
+                    except Exception as e:     # same
+                        log(f"[mail] error: {type(e).__name__}: {e}")
                     ep = tracker.feed(t0, img, jpg)
                     if ep is not None:
                         garage.on_episode(ep.direction, ep.start, ep.end)

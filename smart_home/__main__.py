@@ -497,6 +497,19 @@ def driveway_alert_replay(clip, db, reverse, start, save, notify):
         click.echo(f"Saved driveway_alerts rows: {ids}")
 
 
+@main.command("mail-replay")
+@click.argument("clip", type=click.Path(exists=True, dir_okay=False))
+@click.option("--start", default=None, help="Clip's first wall-clock time, 'YYYY-MM-DD HH:MM:SS'.")
+@click.option("--seek", default=0.0, help="Start this many seconds into the clip.")
+@click.option("--seconds", default=None, type=float, help="Only run this many seconds.")
+@click.option("--chime", is_flag=True, help="Play the chime on the speaker for a delivery.")
+def mail_replay(clip, start, seek, seconds, chime):
+    """Run a recorded clip through the mailman detector (for testing)."""
+    from smart_home import mail_watch as _mail
+    n = _mail.replay(clip, start=start, seek=seek, seconds=seconds, chime=chime, log=click.echo)
+    click.echo(f"{n} mail deliver{'y' if n == 1 else 'ies'}")
+
+
 @main.command("sky-scan")
 @click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
 @click.option("--night", default=None,

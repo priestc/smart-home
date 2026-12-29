@@ -1,26 +1,27 @@
 {
   "_comment": [
-    "SEED DATA for a future 'mail delivery detection' feature that does NOT exist yet.",
-    "Captured now so there is real, labelled footage to build and test against later.",
-    "The USPS truck passes the window camera's street; unlike the parked-pickup 'truck'",
-    "zone (see vehicle_detection_truth.json), this is a vehicle moving along / stopping on",
-    "the street, so the eventual detector will likely watch a street region, not the truck",
-    "zone. When that detector is built, convert these into scored labels like the vehicle",
-    "ground-truth file (evaluation rule: detection within [truth, truth + tolerance]).",
+    "Labelled mail-truck passes for the mailman chime (mail_watch.py).",
+    "Test against them with: smart-home mail-replay CLIP --start 'YYYY-MM-DD HH:MM:SS'",
+    "The truck first goes right to left serving the far side, then comes back left to right.",
+    "On the way back it can stop at the neighbour's mailbox (x~1110 px in the zone reference frame)",
+    "and then at ours (x~1380). Only a stop at ours is a delivery to us.",
     "",
     "The raw footage is kept permanently on tank2 (a sibling of the pruned recordings dir,",
     "so the 7-day prune never removes it). Times are local wall-clock, matching the burned-in",
     "recording timestamps, format 'YYYY-MM-DD HH:MM:SS'. truth_local = the user's stated time;",
     "observed_local = the moment the truck is clearly visible in the saved clip."
   ],
-  "status": "seed data; mail-delivery detector not yet built",
+  "status": "used by mail_watch.py",
   "key_signal": "The detector must distinguish an actual DELIVERY (truck stops and puts mail in the mailbox) from a DRIVE-BY (truck passes without leaving mail). On 2026-12-12 it delivered; the moment mail went in the box was 13:46:35.",
   "clips": [
     {
       "host": "tank2",
       "path": "~/camera-recordings/mail-events/mail-delivery-20261212-1343.mp4",
       "camera": "window",
-      "span_local": ["2026-12-12 13:41:30", "2026-12-12 13:48:30"],
+      "span_local": [
+        "2026-12-12 13:41:30",
+        "2026-12-12 13:48:30"
+      ],
       "resolution": "2304x1296",
       "note": "Broad 7-min context clip: both delivery passes plus the ~3-min gap between them."
     },
@@ -28,7 +29,10 @@
       "host": "tank2",
       "path": "~/camera-recordings/mail-events/mail-delivery-20261212-134635.mp4",
       "camera": "window",
-      "span_local": ["2026-12-12 13:46:25", "2026-12-12 13:46:45"],
+      "span_local": [
+        "2026-12-12 13:46:25",
+        "2026-12-12 13:46:45"
+      ],
       "resolution": "2304x1296",
       "note": "Tight 20s clip (±10s) around the exact mailbox-delivery moment; this is the clip shown for vehicle_events id 4."
     }
@@ -52,6 +56,56 @@
       "delivered": true,
       "source": "user-confirmed exact moment",
       "notes": "~3 min after the first pass the same truck came back DOWN the street and STOPPED at the mailbox. 13:46:35 is the exact moment mail was placed in the user's mailbox (user-confirmed). This is the 'my delivery' event the detector should flag — and only when mail is actually left, not on a drive-by."
+    },
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "my_side",
+      "truth_local": "2026-12-22 13:57:50",
+      "delivered": true,
+      "source": "read from footage 2026-12-29, not confirmed by the user",
+      "notes": "stopped ~4 s at our mailbox",
+      "clip": "~/camera-recordings/mail-events/mail-delivery-20261222-135750.mp4"
+    },
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "my_side",
+      "truth_local": "2026-12-23 12:48:13",
+      "delivered": false,
+      "source": "read from footage 2026-12-29, not confirmed by the user",
+      "notes": "stopped only at the neighbour's mailbox",
+      "clip": "~/camera-recordings/mail-events/mail-passed-20261223-124813.mp4"
+    },
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "my_side",
+      "truth_local": "2026-12-24 12:34:58",
+      "delivered": false,
+      "source": "read from footage 2026-12-29, not confirmed by the user",
+      "notes": "stopped only at the neighbour's mailbox",
+      "clip": "~/camera-recordings/mail-events/mail-passed-20261224-123458.mp4"
+    },
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "my_side",
+      "truth_local": "2026-12-26 14:08:08",
+      "delivered": false,
+      "source": "read from footage 2026-12-29, not confirmed by the user",
+      "notes": "stopped only at the neighbour's mailbox",
+      "clip": "~/camera-recordings/mail-events/mail-passed-20261226-140808.mp4"
+    },
+    {
+      "camera": "window",
+      "kind": "mail_delivery_pass",
+      "pass": "my_side",
+      "truth_local": "2026-12-28 15:24:13",
+      "delivered": true,
+      "source": "read from footage 2026-12-29, not confirmed by the user",
+      "notes": "stopped ~4 s at our mailbox",
+      "clip": "~/camera-recordings/mail-events/mail-delivery-20261228-152413.mp4"
     }
   ]
 }

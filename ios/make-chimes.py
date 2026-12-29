@@ -39,7 +39,12 @@ SPOKEN = {
                      ALARM, "Freezing temperature outside."],
     "freeze-warning": [[(0.0, 880.0, 0.6), (0.3, 659.3, 1.0)],
                        "Freezing temperature expected tonight."],
+    # bright three-note "ding-dong-ding": the mail truck stopped at our mailbox
+    "mail-delivery": [[(0.0, 1046.5, 0.6), (0.2, 1318.5, 0.6), (0.4, 1568.0, 1.1)],
+                      "Mail delivery."],
 }
+# Never sent to the phone, so not bundled in the app.
+SPEAKER_ONLY = {"mail-delivery"}
 
 
 def speak(text: str) -> bytes:
@@ -87,7 +92,8 @@ for name, parts in SPOKEN.items():
 for name, pcm in sounds.items():
     with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
         write_wav(tmp.name, pcm)
-        subprocess.run(["afconvert", "-f", "caff", "-d", "LEI16", tmp.name,
-                        str(OUT / f"{name}.caf")], check=True)
+        if name not in SPEAKER_ONLY:
+            subprocess.run(["afconvert", "-f", "caff", "-d", "LEI16", tmp.name,
+                            str(OUT / f"{name}.caf")], check=True)
     write_wav(SPEAKER_OUT / f"{name}.wav", b"\0\0" * int(RATE * SPEAKER_LEAD_S) + pcm)
     print(name)

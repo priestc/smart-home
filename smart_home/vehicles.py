@@ -112,6 +112,7 @@ CLIP_WINDOWS = {
     "left":       (3.0, 27.0),
     "false_left": (3.0, 27.0),   # a 'left' later found erroneous (see _retract_false_left)
     "returned":   (27.0, 3.0),
+    "mail_delivery": (20.0, 20.0),   # mail_watch.py: the whole pass
 }
 
 # --- Cross-checks against the driveway (driveway_alert.py's episodes) ---------
@@ -735,7 +736,8 @@ def _cut_event_clip(camera: str, start: datetime.datetime, end: datetime.datetim
     segs = []
     for p in sorted(rec_dir.glob(f"{camera}-*.mp4")):
         s = _segment_start(p, camera)
-        if s is None:
+        # Segments are ~5 min: don't probe a week of files that can't overlap.
+        if s is None or s >= end or s < start - datetime.timedelta(hours=1):
             continue
         d = _ffprobe_duration(p)
         if d is None:
