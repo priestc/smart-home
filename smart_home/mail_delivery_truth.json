@@ -4,7 +4,7 @@
     "Test against them with: smart-home mail-replay CLIP --start 'YYYY-MM-DD HH:MM:SS'",
     "The truck first goes right to left serving the far side, then comes back left to right.",
     "On the way back it can stop at the neighbour's mailbox (x~1110 px in the zone reference frame)",
-    "and then at ours (x~1380). Only a stop at ours is a delivery to us.",
+    "and then at ours (the camera's 'mailbox' zone; truck's middle at x~1380). Only that is a delivery to us.",
     "",
     "The raw footage is kept permanently on tank2 (a sibling of the pruned recordings dir,",
     "so the 7-day prune never removes it). Times are local wall-clock, matching the burned-in",

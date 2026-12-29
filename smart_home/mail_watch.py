@@ -3,9 +3,9 @@ plays a chime and says "Mail delivery".
 
 The carrier drives up the street serving the far side (right to left in the
 window camera), then a few minutes later comes back left to right on our side.
-There are two mailbox stops on the way back, about 270 px apart: the neighbour's
-first, then ours. Many days the truck stops only at the neighbour's and drives
-past ours, so the chime needs a stop at *our* spot.
+Several neighbours' mailboxes are in view too, and many days the truck stops only
+at one of those, so the chime needs a stop alongside *our* mailbox: the camera's
+``mailbox`` zone, drawn on the Camera page.
 
   1. Every second the street strip is compared with the median of the last
      minute, and vehicle-sized changes are linked into tracks.
@@ -33,6 +33,7 @@ from smart_home import delegated
 from smart_home import push as _push
 from smart_home import speaker as _speaker
 from smart_home.db import open_db
+from smart_home.zone_align import W_FULL
 
 CAMERA = "window"
 SOUND = "mail-delivery"
@@ -53,9 +54,11 @@ TRACK_GAP_S = 4.5         # a track with nothing seen this long is over
 MAX_SPEED = 130           # px/s
 
 # --- The stop at our mailbox ---------------------------------------------------
-FROM_LEFT_X = 1250        # the track must have been seen left of this first
-STOP_X = (1310, 1430)     # vehicle's middle while it's at our mailbox
-STOP_SECONDS = 2.5        # deliveries stay there 4 s; drive-pasts 0-1 s
+ZONE = "mailbox"
+ZONE_X = (1299, 1361)     # that zone when this was calibrated; used if it's missing
+HALF_TRUCK = 40           # alongside = the truck overlaps the zone: its middle is within
+                          # this much of it. It must have come from the left of that.
+STOP_SECONDS = 2.5        # deliveries stay there 4 s; drive-pasts 1 s
 VIEW_X = 1230             # the mouth of our driveway: no bushes in front of the truck
 # The mail truck is short: 80-87 px wide in the open on six days. Vans and pickups
 # are 100-140. The model alone isn't enough: it called a white cargo van USPS.
@@ -82,8 +85,24 @@ _SCHEMA = {
 }
 
 
+def stop_range(log=print) -> tuple[float, float]:
+    """Where a vehicle's middle is while it's alongside our mailbox."""
+    from smart_home import camera as _camera
+    x0, x1 = ZONE_X
+    # As drawn, i.e. in reference-frame coordinates like everything here.
+    cam = next((c for c in _camera.load_config() if c["name"] == CAMERA), {})
+    pts = next((z.get("points") for z in cam.get("zones", []) if z.get("name") == ZONE), None)
+    if pts:
+        xs = [p[0] * W_FULL for p in pts]
+        x0, x1 = min(xs), max(xs)
+    else:
+        log(f"[mail] camera {CAMERA!r} has no {ZONE!r} zone; using the built-in position")
+    return x0 - HALF_TRUCK, x1 + HALF_TRUCK
+
+
 class Track:
-    def __init__(self):
+    def __init__(self, stop_x: tuple[float, float]):
+        self.stop_x = stop_x
         self.pts: list[tuple[float, int, int, int, int]] = []   # t, cx, cy, w, h
         self.views: dict[str, tuple] = {}     # 'open' / 'stop' -> (score, t, jpg, box)
         self.fired = False
@@ -93,12 +112,12 @@ class Track:
         start with the truck's earlier pass the other way."""
         best, came, since = 0.0, False, None
         for t, cx, *_ in self.pts:
-            if STOP_X[0] <= cx <= STOP_X[1]:
+            if self.stop_x[0] <= cx <= self.stop_x[1]:
                 since = t if since is None else since
                 best = max(best, t - since if came else 0.0)
             else:
                 since = None
-                came = cx < FROM_LEFT_X or (came and cx < STOP_X[0])
+                came = cx < self.stop_x[0]
         return best
 
     def width(self) -> float | None:
@@ -111,7 +130,8 @@ class MailTracker:
     """Feed it a frame a second. Returns the Track that just completed a stop at
     our mailbox, else None. `on_done(track)` sees every finished track."""
 
-    def __init__(self, A=None, on_done=None):
+    def __init__(self, stop_x: tuple[float, float], A=None, on_done=None):
+        self.stop_x = stop_x
         self.A = A                       # reference px -> frame px; None = camera hasn't moved
         self.on_done = on_done
         self.buf: deque = deque(maxlen=BG_FRAMES)
@@ -166,7 +186,7 @@ class MailTracker:
                     if best is None or abs(cx - x) < abs(cx - best.pts[-1][1]):
                         best = tr
             if best is None:
-                best = Track()
+                best = Track(self.stop_x)
                 self.tracks.append(best)
             best.pts.append((now, cx, cy, w, h))
             self._keep_view(best, now, cx, cy, jpg)
@@ -185,7 +205,7 @@ class MailTracker:
         off = abs(cx - VIEW_X)
         if off < 60 and ("open" not in tr.views or off < tr.views["open"][0]):
             tr.views["open"] = (off, now, jpg, (cx, cy))
-        if STOP_X[0] <= cx <= STOP_X[1]:
+        if tr.stop_x[0] <= cx <= tr.stop_x[1]:
             tr.views["stop"] = (0, now, jpg, (cx, cy))
 
 
@@ -260,11 +280,12 @@ class MailWatch:
         self.db_path, self.log = db_path, log
         self.camera = cam["name"]
         self.A = cam.get("alignment_A")
-        self.tracker = MailTracker(self.A, self._done)
+        self.tracker = MailTracker(stop_range(log), self.A, self._done)
         self.last_chime = 0.0
         self.jobs: queue.Queue = queue.Queue()
         threading.Thread(target=self._worker, name="mail-worker", daemon=True).start()
-        log(f"[mail] watching {self.camera} for the mail truck stopping at our mailbox")
+        log(f"[mail] watching {self.camera} for the mail truck stopping at our mailbox "
+            f"(truck's middle at x {self.tracker.stop_x[0]:.0f}-{self.tracker.stop_x[1]:.0f})")
 
     def feed(self, now: float, gray, jpg: bytes) -> None:
         tr = self.tracker.feed(now, gray, jpg)
@@ -340,7 +361,7 @@ def replay(clip: str, start: str | None = None, seek: float = 0.0, seconds: floa
                 if not est["ok"]:
                     raise RuntimeError(f"can't line the clip up with the zones: {est['why']}")
                 A = est["A"] if _za.differs(est["A"], _za.IDENTITY) else None
-                tracker = MailTracker(A)
+                tracker = MailTracker(stop_range(log), A)
             jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
             now = t0 + seek + i / fps
             tr = tracker.feed(now, gray, jpg)
