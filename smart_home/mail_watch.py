@@ -75,9 +75,11 @@ VIEW_X = 1230             # the mouth of our driveway: no bushes in front of the
 WIDTH_X = (860, 1290)     # where the width is measured
 MAX_TRUCK_W = 98
 COOLDOWN_S = 600.0
+LOG_ERROR_EVERY_S = 6 * 3600.0   # at most one push this often if the log can't be kept
 
 # --- Which passes go to the model for the delivery log --------------------------
 OPEN_TOL = 100            # px from VIEW_X that still shows the vehicle in the open
+NEAR_TOL, NEAR_KEEP = 400, 8   # pictures to pick from for vans and trucks
 PASS_SPAN = 300           # it must have moved this far along the street
 MIN_PASS_W = 55           # narrower = a shadow, a walker or a bike (the mail truck is 75+)
 CLIP_PRE, CLIP_POST = 6.0, 8.0          # clip: this long before/after it was in view
@@ -105,13 +107,14 @@ _SCHEMA = {
 
 
 _CARRIER_PROMPT = (
-    "Security-camera picture of one vehicle on a residential street, partly behind "
+    "Security-camera pictures of one vehicle on a residential street, partly behind "
     "bushes. Which delivery company, if any, does it belong to? USPS: a small, boxy "
     "white truck with a tall square cargo body, a short sloped hood and a blue eagle "
     "logo. FedEx: a white box truck or van with 'FedEx' in large purple and orange "
-    "letters. UPS: a dark brown box truck. Amazon: a dark blue-gray van, or a white "
-    "van, with the light blue 'smile' arrow. DHL: a yellow van. Ordinary cars, SUVs, "
-    "pickup trucks, plain work vans, trailers and garbage trucks are 'none'. Name a "
+    "letters. UPS: a dark brown box truck with a gold shield. Amazon: a tall van "
+    "with the light blue 'smile' arrow clearly visible. DHL: a yellow van with red "
+    "letters. Ordinary cars, SUVs, minivans, "
+    "pickup trucks, plain unmarked vans, trailers and garbage trucks are 'none'. Name a "
     "company only if you can see its logo, or its unmistakable shape and color. "
     "Answer in JSON."
 )
@@ -162,6 +165,7 @@ class Track:
         self.stops = stops
         self.pts: list[tuple[float, int, int, int, int]] = []   # t, cx, cy, w, h
         self.views: dict[str, tuple] = {}     # 'open' / 'stop' -> (score, t, jpg, box)
+        self.near: list[tuple] = []           # (score, t, jpg, box, width) closest to the open
         self.fired = False
         self.mail: dict | None = None         # the model's answer, if it said mail truck
         self.stopped_at: float | None = None  # start of the longest stop at our mailbox
@@ -295,6 +299,9 @@ class MailTracker:
         off = abs(cx - VIEW_X)
         if off < OPEN_TOL and ("open" not in tr.views or off < tr.views["open"][0]):
             tr.views["open"] = (off, now, jpg, (cx, cy))
+        if off <= NEAR_TOL and (len(tr.near) < NEAR_KEEP or off < tr.near[-1][0]):
+            tr.near = sorted([*tr.near, (off, now, jpg, (cx, cy), tr.pts[-1][3])],
+                             key=lambda v: v[0])[:NEAR_KEEP]
         if tr.stops.lo <= cx <= tr.stops.hi:
             tr.views["stop"] = (0, now, jpg, (cx, cy))
 
@@ -324,11 +331,37 @@ def crops(tr: Track, A=None) -> list[bytes]:
     return out
 
 
+def long_views(tr: Track, n: int = 3) -> list[tuple]:
+    """The pictures nearest the open that show all of a van or truck: half of one
+    behind a bush is measured short and its middle is off."""
+    full = 0.8 * (tr.width() or 0)
+    return [v for v in tr.near if v[4] >= full][:n]
+
+
+def long_crops(tr: Track, A=None) -> list[bytes]:
+    import cv2
+    import numpy as np
+    out = []
+    for _, _, jpg, (cx, cy), _ in long_views(tr):
+        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+        if A is not None:
+            cx, cy = (int(v) for v in np.array(A) @ np.array([cx, cy, 1.0]))
+        c = img[max(0, cy - 60):cy + 60, max(0, cx - 110):cx + 110]
+        ok, buf = cv2.imencode(".jpg", cv2.resize(c, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC),
+                               [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if ok:
+            out.append(buf.tobytes())
+    return out
+
+
 def photo(tr: Track, A=None) -> bytes | None:
     """The vehicle and its surroundings, for the delivery log."""
     import cv2
     import numpy as np
-    view = tr.views.get("stop" if tr.fired else "open") or tr.views.get("open")
+    view = (tr.views.get("stop") if tr.fired else None) or \
+        next(iter(long_views(tr)), None) or tr.views.get("open")
     img = cv2.imdecode(np.frombuffer(view[2], np.uint8), cv2.IMREAD_COLOR) if view else None
     if img is None:
         return None
@@ -373,28 +406,30 @@ def is_pass(tr: Track) -> bool:
                         and (tr.width() or 0) >= MIN_PASS_W)
 
 
+def whose(tr: Track, A=None) -> tuple[str | None, str | None]:
+    """(carrier or None, the model's description). Raises if the model fails.
+    The vehicle's length decides which question is asked: the mail truck is short,
+    every other carrier's van or truck is long (110+ px)."""
+    if tr.mail is not None:
+        return "USPS", tr.mail.get("description")
+    small = (tr.width() or 0) <= MAX_TRUCK_W
+    photos = crops(tr, A)[:1] if small else long_crops(tr, A)
+    if not photos:
+        raise RuntimeError("no usable picture of the vehicle")
+    if small:
+        res = identify(photos)
+        return ("USPS" if is_mail(res) else None), res.get("description")
+    res = identify(photos, prompt=_CARRIER_PROMPT, schema=_CARRIER_SCHEMA)
+    carrier = res["carrier"]
+    return (None if carrier in ("none", "USPS") else carrier), res["description"]
+
+
 def log_visit(conn, tr: Track, A=None, log=print) -> int | None:
     """Put a vehicle that's out of sight in the delivery log, if it was a delivery
     vehicle. Raises if the model fails."""
-    width, mail = tr.width(), tr.mail
-    photos = crops(tr, A)
-    if not photos:
-        raise RuntimeError("no usable picture of the vehicle")
-    if mail is None and width is not None and width <= MAX_TRUCK_W:
-        # Asked outright, the model knows the mail truck better than when choosing
-        # between carriers; the size check covers the vans it mistakes for one.
-        res = identify(photos[:1])
-        mail = res if is_mail(res) else None
-    if mail is not None:
-        carrier, notes = "USPS", mail.get("description")
-    else:
-        res = identify(photos[:1], prompt=_CARRIER_PROMPT, schema=_CARRIER_SCHEMA)
-        carrier, notes = res["carrier"], res["description"]
-        if carrier == "USPS" and width is not None and width > MAX_TRUCK_W:
-            log(f"[deliveries] not the mail truck, too long ({width:.0f} px): {notes!r}")
-            return None
-        if carrier == "none":
-            return None
+    carrier, notes = whose(tr, A)
+    if carrier is None:
+        return None
     stop, right = tr.stop_seconds(), tr.rightward()
     delivered = carrier == "USPS" and stop >= STOP_SECONDS
     if stop >= STOP_SECONDS:
@@ -446,6 +481,7 @@ class MailWatch:
         self.A = cam.get("alignment_A")
         self.tracker = MailTracker(load_stops(log), self.A, self._done)
         self.last_chime = 0.0
+        self.last_log_error = 0.0
         self.jobs: queue.PriorityQueue = queue.PriorityQueue()   # the chime goes first
         self.seq = itertools.count()
         threading.Thread(target=self._worker, name="mail-worker", daemon=True).start()
@@ -489,6 +525,12 @@ class MailWatch:
                     _push.send_notification(
                         "Mail chime error", "A vehicle stopped at the mailbox, but it couldn't be "
                         f"checked: {type(e).__name__}: {e}", thread_id="mail")
+                elif now - self.last_log_error > LOG_ERROR_EVERY_S:
+                    self.last_log_error = now
+                    _push.send_notification(
+                        "Delivery log error", "A passing vehicle couldn't be checked, so a "
+                        f"delivery may be missing from the log: {type(e).__name__}: {e}",
+                        thread_id="mail")
 
     def _chime(self, now: float) -> None:
         if now - self.last_chime < COOLDOWN_S:
