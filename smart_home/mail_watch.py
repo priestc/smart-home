@@ -79,6 +79,7 @@ COOLDOWN_S = 600.0
 # --- Which passes go to the model for the delivery log --------------------------
 OPEN_TOL = 100            # px from VIEW_X that still shows the vehicle in the open
 PASS_SPAN = 300           # it must have moved this far along the street
+MIN_PASS_W = 55           # narrower = a shadow, a walker or a bike (the mail truck is 75+)
 CLIP_PRE, CLIP_POST = 6.0, 8.0          # clip: this long before/after it was in view
 CLIP_PRE_MID, CLIP_POST_MID = 25.0, 45.0  # ... if it was first/last seen mid-street (it was
                                         # standing still and blended into the background)
@@ -368,19 +369,25 @@ def is_pass(tr: Track) -> bool:
     """A vehicle worth asking the model about: it moved along the street and was
     seen in the open (cloud shadows and walkers mostly aren't)."""
     xs = [p[1] for p in tr.pts]
-    return tr.fired or ("open" in tr.views and len(xs) >= 4 and max(xs) - min(xs) >= PASS_SPAN)
+    return tr.fired or ("open" in tr.views and len(xs) >= 4 and max(xs) - min(xs) >= PASS_SPAN
+                        and (tr.width() or 0) >= MIN_PASS_W)
 
 
 def log_visit(conn, tr: Track, A=None, log=print) -> int | None:
     """Put a vehicle that's out of sight in the delivery log, if it was a delivery
     vehicle. Raises if the model fails."""
-    width = tr.width()
-    if tr.mail is not None:
-        carrier, notes = "USPS", tr.mail.get("description")
+    width, mail = tr.width(), tr.mail
+    photos = crops(tr, A)
+    if not photos:
+        raise RuntimeError("no usable picture of the vehicle")
+    if mail is None and width is not None and width <= MAX_TRUCK_W:
+        # Asked outright, the model knows the mail truck better than when choosing
+        # between carriers; the size check covers the vans it mistakes for one.
+        res = identify(photos[:1])
+        mail = res if is_mail(res) else None
+    if mail is not None:
+        carrier, notes = "USPS", mail.get("description")
     else:
-        photos = crops(tr, A)
-        if not photos:
-            raise RuntimeError("no usable picture of the vehicle")
         res = identify(photos[:1], prompt=_CARRIER_PROMPT, schema=_CARRIER_SCHEMA)
         carrier, notes = res["carrier"], res["description"]
         if carrier == "USPS" and width is not None and width > MAX_TRUCK_W:
