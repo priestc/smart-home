@@ -55,6 +55,7 @@ MAX_W, MAX_H = 260, 110
 MAX_CHANGED = 0.15        # more of the strip than this changed = light, not a vehicle
 TRACK_GAP_S = 4.5         # a track with nothing seen this long is over
 MAX_SPEED = 130           # px/s
+MAX_JOINED_W = 110        # pieces of one vehicle (a bush in between) together at most this wide
 
 # --- The stop at our mailbox ---------------------------------------------------
 ZONE = "mailbox"
@@ -155,6 +156,24 @@ class Track:
         return float(ws[len(ws) // 2]) if len(ws) >= 3 else None
 
 
+def _join_pieces(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """A bush in front of the truck can cut it in two. Left apart, the front piece
+    starts a new track that never came from the left, and the delivery is missed
+    (12/29 13:04)."""
+    out: list[tuple[int, int, int, int]] = []
+    for cx, cy, w, h in sorted(boxes, key=lambda b: b[0] - b[2] / 2):
+        if out:
+            px, py, pw, ph = out[-1]
+            l = min(px - pw / 2, cx - w / 2)
+            r = max(px + pw / 2, cx + w / 2)
+            if r - l <= MAX_JOINED_W and abs(cy - py) < 40:
+                t, b = min(py - ph / 2, cy - h / 2), max(py + ph / 2, cy + h / 2)
+                out[-1] = (int((l + r) / 2), int((t + b) / 2), int(r - l), int(b - t))
+                continue
+        out.append((cx, cy, w, h))
+    return out
+
+
 class MailTracker:
     """Feed it a frame a second. Returns the Track that just completed a stop at
     our mailbox, else None. `on_done(track)` sees every finished track."""
@@ -195,7 +214,7 @@ class MailTracker:
             if (a >= MIN_AREA and MIN_W <= w <= MAX_W and MIN_H <= h <= MAX_H
                     and abs(cy - np.interp(cx, ROAD_X, ROAD_Y)) < ROAD_TOL):
                 out.append((cx, cy, int(w), int(h)))
-        return out
+        return _join_pieces(out)
 
     def feed(self, now: float, gray, jpg: bytes) -> Track | None:
         import numpy as np
