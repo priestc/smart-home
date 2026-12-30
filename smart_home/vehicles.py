@@ -44,6 +44,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -112,7 +113,6 @@ CLIP_WINDOWS = {
     "left":       (3.0, 27.0),
     "false_left": (3.0, 27.0),   # a 'left' later found erroneous (see _retract_false_left)
     "returned":   (27.0, 3.0),
-    "mail_delivery": (20.0, 20.0),   # mail_watch.py: the whole pass
 }
 
 # --- Cross-checks against the driveway (driveway_alert.py's episodes) ---------
@@ -760,7 +760,7 @@ def _cut_event_clip(camera: str, start: datetime.datetime, end: datetime.datetim
                 ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
                  "-i", str(p), "-ss", f"{ss:.3f}", "-t", f"{to - ss:.3f}",
                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                 "-pix_fmt", "yuv420p", "-an", str(piece)],
+                 "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", str(piece)],
                 capture_output=True, text=True)
             if r.returncode != 0 or not piece.exists():
                 return f"ffmpeg cut failed on {p.name}: {r.stderr.strip()[:200]}"
@@ -818,6 +818,20 @@ def save_pending_event_clips(conn, log=print) -> int:
         log(f"[vehicles] saved event clip {out_path} "
             f"(-{pre:.0f}s/+{post:.0f}s around {r['ts']})")
     return saved
+
+
+def _delivery_clips(db_path: str, log) -> None:
+    """Thread: save the delivery log's clips (deliveries.py). Cutting takes a while,
+    so it's kept off the truck watcher's loop."""
+    from smart_home import deliveries as _del
+    conn = open_db(db_path)
+    while True:
+        try:
+            _del.save_pending_clips(conn, log)
+        except Exception as e:            # keep going; surface it
+            conn.rollback()
+            log(f"[deliveries] clip sweep failed: {type(e).__name__}: {e}")
+        time.sleep(60)
 
 
 def watch(db_path: str, once: bool = False, log=print) -> None:
@@ -879,6 +893,8 @@ def watch(db_path: str, once: bool = False, log=print) -> None:
     from smart_home import driveway_alert as _driveway
     _driveway.start_thread(db_path, log)
 
+    threading.Thread(target=_delivery_clips, args=(db_path, log), name="delivery-clips",
+                     daemon=True).start()
     try:                                  # catch up any events still missing a clip
         save_pending_event_clips(conn, log)
     except Exception as e:

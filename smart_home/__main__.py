@@ -503,10 +503,16 @@ def driveway_alert_replay(clip, db, reverse, start, save, notify):
 @click.option("--seek", default=0.0, help="Start this many seconds into the clip.")
 @click.option("--seconds", default=None, type=float, help="Only run this many seconds.")
 @click.option("--chime", is_flag=True, help="Play the chime on the speaker for a delivery.")
-def mail_replay(clip, start, seek, seconds, chime):
+@click.option("--save", is_flag=True,
+              help="Add the delivery vehicles to the delivery log (/deliveries). Needs --start.")
+@click.option("--db", default=DEFAULT_DB, show_default=True, help="SQLite database path.")
+def mail_replay(clip, start, seek, seconds, chime, save, db):
     """Run a recorded clip through the mailman detector (for testing)."""
     from smart_home import mail_watch as _mail
-    n = _mail.replay(clip, start=start, seek=seek, seconds=seconds, chime=chime, log=click.echo)
+    if save and not start:
+        raise click.UsageError("--save needs --start")
+    n = _mail.replay(clip, start=start, seek=seek, seconds=seconds, chime=chime,
+                     conn=open_db(db) if save else None, log=click.echo)
     click.echo(f"{n} mail deliver{'y' if n == 1 else 'ies'}")
 
 

@@ -17,8 +17,10 @@ the Camera page. Both are approximate (bushes hide the mailboxes).
      at the truck; only a USPS vehicle plays the chime. FedEx, UPS and pickups
      stop near there too.
 
-Each delivery is saved as a ``mail_delivery`` row in vehicle_events, so it shows
-on the Camera page with its clip. Positions below are pixels of the 2304x1296
+Once a vehicle is out of sight, the model is also asked which carrier it was, and
+every delivery vehicle goes in the delivery log with a clip (deliveries.py,
+/deliveries): "delivered" if the mail truck stopped at our mailbox, otherwise "no
+delivery". Positions below are pixels of the 2304x1296
 zone reference frame; frames are turned back to it if the camera has moved
 (zone_align). Runs inside driveway_alert.watch's 1 fps loop.
 """
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import itertools
 import json
 import queue
 import threading
@@ -33,6 +36,7 @@ from collections import deque
 from typing import NamedTuple
 
 from smart_home import delegated
+from smart_home import deliveries as _deliveries
 from smart_home import push as _push
 from smart_home import speaker as _speaker
 from smart_home.db import open_db
@@ -72,6 +76,14 @@ WIDTH_X = (860, 1290)     # where the width is measured
 MAX_TRUCK_W = 98
 COOLDOWN_S = 600.0
 
+# --- Which passes go to the model for the delivery log --------------------------
+OPEN_TOL = 100            # px from VIEW_X that still shows the vehicle in the open
+PASS_SPAN = 300           # it must have moved this far along the street
+CLIP_PRE, CLIP_POST = 6.0, 8.0          # clip: this long before/after it was in view
+CLIP_PRE_MID, CLIP_POST_MID = 25.0, 45.0  # ... if it was first/last seen mid-street (it was
+                                        # standing still and blended into the background)
+EDGE_X = (900, 1580)      # between these = mid-street
+
 _PROMPT = (
     "Security-camera pictures of one vehicle on a residential street, partly "
     "behind bushes. Is it a United States Postal Service (USPS) mail truck? "
@@ -88,6 +100,29 @@ _SCHEMA = {
         "is_usps_mail_truck": {"type": "boolean"},
     },
     "required": ["description", "carrier", "is_usps_mail_truck"],
+}
+
+
+_CARRIER_PROMPT = (
+    "Security-camera picture of one vehicle on a residential street, partly behind "
+    "bushes. Which delivery company, if any, does it belong to? USPS: a small, boxy "
+    "white truck with a tall square cargo body, a short sloped hood and a blue eagle "
+    "logo. FedEx: a white box truck or van with 'FedEx' in large purple and orange "
+    "letters. UPS: a dark brown box truck. Amazon: a dark blue-gray van, or a white "
+    "van, with the light blue 'smile' arrow. DHL: a yellow van. Ordinary cars, SUVs, "
+    "pickup trucks, plain work vans, trailers and garbage trucks are 'none'. Name a "
+    "company only if you can see its logo, or its unmistakable shape and color. "
+    "Answer in JSON."
+)
+_CARRIER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "description": {"type": "string"},
+        "vehicle_type": {"type": "string", "enum": ["mail truck", "box truck", "van",
+                                                    "pickup truck", "SUV", "car", "other"]},
+        "carrier": {"type": "string", "enum": [*_deliveries.CARRIERS, "none"]},
+    },
+    "required": ["description", "vehicle_type", "carrier"],
 }
 
 
@@ -127,6 +162,11 @@ class Track:
         self.pts: list[tuple[float, int, int, int, int]] = []   # t, cx, cy, w, h
         self.views: dict[str, tuple] = {}     # 'open' / 'stop' -> (score, t, jpg, box)
         self.fired = False
+        self.mail: dict | None = None         # the model's answer, if it said mail truck
+        self.stopped_at: float | None = None  # start of the longest stop at our mailbox
+
+    def rightward(self) -> bool:
+        return self.fired or self.pts[-1][1] > self.pts[0][1]
 
     def stop_seconds(self) -> float:
         """Longest stay at our mailbox, arriving left to right. A truck going right
@@ -140,7 +180,8 @@ class Track:
                 came = False
             if came and cx >= self.stops.lo:
                 since = t if since is None else since
-                best = max(best, t - since)
+                if t - since > best:
+                    best, self.stopped_at = t - since, since
             else:
                 since = None
         return best
@@ -251,7 +292,7 @@ class MailTracker:
     def _keep_view(tr: Track, now, cx, cy, jpg) -> None:
         """The clearest frame in the open, and the latest at the mailbox."""
         off = abs(cx - VIEW_X)
-        if off < 60 and ("open" not in tr.views or off < tr.views["open"][0]):
+        if off < OPEN_TOL and ("open" not in tr.views or off < tr.views["open"][0]):
             tr.views["open"] = (off, now, jpg, (cx, cy))
         if tr.stops.lo <= cx <= tr.stops.hi:
             tr.views["stop"] = (0, now, jpg, (cx, cy))
@@ -282,25 +323,93 @@ def crops(tr: Track, A=None) -> list[bytes]:
     return out
 
 
-def identify(photos: list[bytes], timeout: float = 90.0) -> dict:
-    """Ask the vision model whether it's the mail truck. Raises on any failure."""
+def photo(tr: Track, A=None) -> bytes | None:
+    """The vehicle and its surroundings, for the delivery log."""
+    import cv2
+    import numpy as np
+    view = tr.views.get("stop" if tr.fired else "open") or tr.views.get("open")
+    img = cv2.imdecode(np.frombuffer(view[2], np.uint8), cv2.IMREAD_COLOR) if view else None
+    if img is None:
+        return None
+    cx, cy = view[3]
+    if A is not None:
+        cx, cy = (int(v) for v in np.array(A) @ np.array([cx, cy, 1.0]))
+    y, x = max(0, cy - 90), max(0, cx - 160)
+    ok, buf = cv2.imencode(".jpg", img[y:y + 180, x:x + 320], [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return buf.tobytes() if ok else None
+
+
+def identify(photos: list[bytes], timeout: float = 90.0, prompt: str = _PROMPT,
+             schema: dict = _SCHEMA) -> dict:
+    """Ask the vision model whether it's the mail truck (or, with the carrier
+    prompt, whose vehicle it is). Raises on any failure."""
     import httpx
     resp = httpx.post(
         f"{delegated.SERVICE_DELEGATOR_URL}/api/ask",
-        json={"task": "vehicle-detector", "project": "smart-home", "prompt": _PROMPT,
+        json={"task": "vehicle-detector", "project": "smart-home", "prompt": prompt,
               "images": [base64.standard_b64encode(p).decode("ascii") for p in photos],
-              "json_schema": _SCHEMA},
+              "json_schema": schema},
         timeout=timeout)
     if resp.status_code != 200:
         raise RuntimeError(f"delegator returned HTTP {resp.status_code}: {resp.text[:200]}")
     data = json.loads(resp.json().get("text") or "")
-    if "is_usps_mail_truck" not in data:
-        raise RuntimeError(f"model answer is missing is_usps_mail_truck: {data}")
+    if missing := [k for k in schema["required"] if k not in data]:
+        raise RuntimeError(f"model answer is missing {', '.join(missing)}: {data}")
     return data
 
 
 def is_mail(res: dict) -> bool:
     return bool(res["is_usps_mail_truck"]) and res.get("carrier") == "USPS"
+
+
+# --- The delivery log --------------------------------------------------------------
+
+def is_pass(tr: Track) -> bool:
+    """A vehicle worth asking the model about: it moved along the street and was
+    seen in the open (cloud shadows and walkers mostly aren't)."""
+    xs = [p[1] for p in tr.pts]
+    return tr.fired or ("open" in tr.views and len(xs) >= 4 and max(xs) - min(xs) >= PASS_SPAN)
+
+
+def log_visit(conn, tr: Track, A=None, log=print) -> int | None:
+    """Put a vehicle that's out of sight in the delivery log, if it was a delivery
+    vehicle. Raises if the model fails."""
+    width = tr.width()
+    if tr.mail is not None:
+        carrier, notes = "USPS", tr.mail.get("description")
+    else:
+        photos = crops(tr, A)
+        if not photos:
+            raise RuntimeError("no usable picture of the vehicle")
+        res = identify(photos[:1], prompt=_CARRIER_PROMPT, schema=_CARRIER_SCHEMA)
+        carrier, notes = res["carrier"], res["description"]
+        if carrier == "USPS" and width is not None and width > MAX_TRUCK_W:
+            log(f"[deliveries] not the mail truck, too long ({width:.0f} px): {notes!r}")
+            return None
+        if carrier == "none":
+            return None
+    stop, right = tr.stop_seconds(), tr.rightward()
+    delivered = carrier == "USPS" and stop >= STOP_SECONDS
+    if stop >= STOP_SECONDS:
+        place = f"Stopped at your mailbox for about {stop:.0f} seconds"
+    elif not right:
+        place = "Went by the other way, along the far side of the street"
+    elif tr.neighbor_seconds() >= STOP_SECONDS:
+        place = "Slowed or stopped at your neighbor's mailbox, then drove past yours"
+    else:
+        place = "Drove past your mailbox without stopping"
+    (t0, x0, *_), (t1, x1, *_) = tr.pts[0], tr.pts[-1]
+    mid = lambda x: EDGE_X[0] < x < EDGE_X[1]
+    st = _deliveries.stamp
+    did = _deliveries.record(
+        conn, started=st(t0), ended=st(t1), carrier=carrier, delivered=delivered, place=place,
+        stopped_at=st(tr.stopped_at) if stop >= STOP_SECONDS else None,
+        direction="right" if right else "left", notes=notes, photo=photo(tr, A),
+        clip_start=st(t0 - (CLIP_PRE_MID if mid(x0) else CLIP_PRE)),
+        clip_end=st(t1 + (CLIP_POST_MID if mid(x1) else CLIP_POST)))
+    log(f"[deliveries] {carrier} at {st(t0)}: {'delivered' if delivered else 'no delivery'} -- "
+        f"{place} (delivery {did})")
+    return did
 
 
 # --- Live ------------------------------------------------------------------------
@@ -330,7 +439,8 @@ class MailWatch:
         self.A = cam.get("alignment_A")
         self.tracker = MailTracker(load_stops(log), self.A, self._done)
         self.last_chime = 0.0
-        self.jobs: queue.Queue = queue.Queue()
+        self.jobs: queue.PriorityQueue = queue.PriorityQueue()   # the chime goes first
+        self.seq = itertools.count()
         threading.Thread(target=self._worker, name="mail-worker", daemon=True).start()
         log(f"[mail] watching {self.camera} for the mail truck stopping at our mailbox "
             f"(truck's middle at x {self.tracker.stops.lo:.0f}-{self.tracker.stops.hi:.0f}, "
@@ -339,10 +449,13 @@ class MailWatch:
     def feed(self, now: float, gray, jpg: bytes) -> None:
         tr = self.tracker.feed(now, gray, jpg)
         if tr is not None:
-            self.jobs.put((now, tr))
+            self.jobs.put((0, next(self.seq), now, tr))
 
     def _done(self, tr: Track) -> None:
-        """Log slow drive-pasts, so a missed delivery can be looked into."""
+        """The vehicle is out of sight: queue it for the delivery log. Slow
+        drive-pasts are also printed, so a missed delivery can be looked into."""
+        if is_pass(tr):
+            self.jobs.put((1, next(self.seq), tr.pts[-1][0], tr))
         xs = [p[1] for p in tr.pts]
         secs = tr.pts[-1][0] - tr.pts[0][0]
         if not tr.fired and xs[-1] - min(xs) > 350 and secs >= 8:
@@ -353,41 +466,39 @@ class MailWatch:
     def _worker(self) -> None:
         conn = open_db(self.db_path)
         while True:
-            now, tr = self.jobs.get()
+            stage, _, now, tr = self.jobs.get()
             try:
-                res = judge(tr, self.A, self.log)
-                if res is not None:
-                    self._delivered(conn, now, tr, res)
+                if stage == 0:
+                    tr.mail = judge(tr, self.A, self.log)
+                    if tr.mail is not None:
+                        self._chime(now)
+                else:
+                    log_visit(conn, tr, self.A, self.log)
             except Exception as e:         # keep watching; tell the user
                 conn.rollback()
-                self.log(f"[mail] check failed: {type(e).__name__}: {e}")
-                _push.send_notification(
-                    "Mail chime error", "A vehicle stopped at the mailbox, but it couldn't be "
-                    f"checked: {type(e).__name__}: {e}", thread_id="mail")
+                what = "check" if stage == 0 else "delivery log"
+                self.log(f"[mail] {what} failed: {type(e).__name__}: {e}")
+                if stage == 0:
+                    _push.send_notification(
+                        "Mail chime error", "A vehicle stopped at the mailbox, but it couldn't be "
+                        f"checked: {type(e).__name__}: {e}", thread_id="mail")
 
-    def _delivered(self, conn, now: float, tr: Track, res: dict) -> None:
+    def _chime(self, now: float) -> None:
         if now - self.last_chime < COOLDOWN_S:
             self.log("[mail] same delivery as the last chime; not repeated")
             return
         self.last_chime = now
         _speaker.play_async(SOUND, self.log)
-        ts = datetime.datetime.fromtimestamp(now - STOP_SECONDS).strftime("%Y-%m-%d %H:%M:%S")
-        shot = tr.views.get("stop") or tr.views.get("open")
-        conn.execute(
-            "INSERT INTO vehicle_events (ts, camera, zone, vehicle, event, vehicle_type, notes, "
-            "screenshot) VALUES (?,?,?,?,?,?,?,?)",
-            (ts, self.camera, "mailbox", "mail truck", "mail_delivery", "USPS mail truck",
-             res.get("description"), shot[2]))
-        conn.commit()
-        self.log(f"[mail] mail delivered at {ts}")
+        self.log(f"[mail] mail delivered at {_deliveries.stamp(now - STOP_SECONDS)}")
 
 
 # --- Replay (testing on recorded footage) ------------------------------------------
 
 def replay(clip: str, start: str | None = None, seek: float = 0.0, seconds: float | None = None,
-           chime: bool = False, log=print) -> int:
+           chime: bool = False, conn=None, log=print) -> int:
     """Run a recording through the same tracker and model at the live 1 fps.
-    Returns the number of deliveries. Saves nothing; `chime` plays the sound."""
+    Returns the number of mail deliveries. `chime` plays the sound. With conn (and
+    start), the delivery vehicles go in the delivery log; otherwise nothing is saved."""
     import cv2
     from smart_home import zone_align as _za
     cap = cv2.VideoCapture(clip)
@@ -397,7 +508,10 @@ def replay(clip: str, start: str | None = None, seek: float = 0.0, seconds: floa
     if seek:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(seek * fps))
     t0 = datetime.datetime.fromisoformat(start).timestamp() if start else 0.0
+    if conn is not None and not start:
+        raise ValueError("saving to the delivery log needs the clip's start time")
     step, i, n, tracker, A = max(1, round(fps)), 0, 0, None, None
+    done: list[Track] = []
     while seconds is None or i < seconds * fps:
         if not cap.grab():
             break
@@ -411,7 +525,7 @@ def replay(clip: str, start: str | None = None, seek: float = 0.0, seconds: floa
                 if not est["ok"]:
                     raise RuntimeError(f"can't line the clip up with the zones: {est['why']}")
                 A = est["A"] if _za.differs(est["A"], _za.IDENTITY) else None
-                tracker = MailTracker(load_stops(log), A)
+                tracker = MailTracker(load_stops(log), A, done.append)
             jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
             now = t0 + seek + i / fps
             tr = tracker.feed(now, gray, jpg)
@@ -419,10 +533,15 @@ def replay(clip: str, start: str | None = None, seek: float = 0.0, seconds: floa
                 when = (datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
                         if start else f"{now:.0f}s")
                 log(f"[mail] stop at the mailbox at {when}")
-                if judge(tr, A, log):
+                tr.mail = judge(tr, A, log)
+                if tr.mail:
                     n += 1
                     log("[mail] -> MAIL DELIVERY")
                     if chime:
                         _speaker.play(SOUND, log)
         i += 1
+    if conn is not None and tracker is not None:
+        for tr in done + tracker.tracks:
+            if is_pass(tr):
+                log_visit(conn, tr, A, log)
     return n

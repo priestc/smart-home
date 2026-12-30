@@ -191,6 +191,7 @@ _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/camera/zones": ("Zones", "/camera"),
     "/garage": ("Garage Door", "/"),
     "/vehicles": ("Vehicles", "/"),
+    "/deliveries": ("Deliveries", "/"),
     "/night-sky": ("Night Sky", "/"),
     "/gpu": ("GPU Temperatures", "/"),
     "/rssi": ("Bluetooth Signal", "/"),
@@ -5479,6 +5480,7 @@ for (const id of ['cards', 'sun-widget', 'drive-widget', 'gas-widget', 'salt-wid
     <a href="/camera"            class="chart-link"><span class="cl-title">Cameras</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/garage"            class="chart-link"><span class="cl-title">Garage Door</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/vehicles"          class="chart-link"><span class="cl-title">Vehicles</span><span class="cl-arrow">&#8594;</span></a>
+    <a href="/deliveries"        class="chart-link"><span class="cl-title">Deliveries</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/night-sky"         class="chart-link"><span class="cl-title">Night Sky</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/cost-of-living"    class="chart-link"><span class="cl-title">Cost of Living</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/email-archive"     class="chart-link"><span class="cl-title">Email Archive</span><span class="cl-arrow">&#8594;</span></a>
@@ -9215,6 +9217,217 @@ setInterval(() => load().catch(() => {}), 30000);
 @app.get("/vehicles")
 def vehicles_page():
     return Response(_VEHICLES_PAGE, mimetype="text/html")
+
+
+# Delivery log (smart_home/deliveries.py)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/deliveries")
+def api_deliveries():
+    """Delivery vehicles seen by the camera, newest first."""
+    try:
+        limit = max(1, min(int(request.args.get("limit", 200)), 2000))
+    except ValueError:
+        return jsonify({"error": "limit must be a number"}), 400
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT id, started, ended, stopped_at, carrier, delivered, place, direction, notes, "
+            "clip_error, clip_path IS NOT NULL AS has_clip, photo IS NOT NULL AS has_photo "
+            "FROM deliveries ORDER BY started DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+    return jsonify({"total": total, "deliveries": [dict(r) for r in rows]})
+
+
+@app.get("/api/deliveries/<int:delivery_id>/photo.jpg")
+def api_delivery_photo(delivery_id):
+    with _conn() as conn:
+        row = conn.execute("SELECT photo FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+    if row is None or row["photo"] is None:
+        return ("No photo for this delivery.", 404)
+    return Response(row["photo"], mimetype="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/api/deliveries/<int:delivery_id>/clip")
+def api_delivery_clip(delivery_id):
+    from flask import send_file
+    with _conn() as conn:
+        row = conn.execute("SELECT clip_path FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+    if row is None or not row["clip_path"]:
+        return ("No clip saved for this delivery yet.", 404)
+    if not os.path.isfile(row["clip_path"]):
+        return ("Clip file is missing.", 404)
+    return send_file(row["clip_path"], mimetype="video/mp4", conditional=True)
+
+
+@app.delete("/api/deliveries/<int:delivery_id>")
+def api_delivery_delete(delivery_id):
+    """Remove a wrong entry and its clip."""
+    from smart_home.deliveries import clip_dir
+    with _conn() as conn:
+        row = conn.execute("SELECT clip_path FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+        if row is None:
+            return jsonify({"error": "no such delivery"}), 404
+        clip = row["clip_path"]
+        if clip and os.path.dirname(os.path.abspath(clip)) == str(clip_dir()):
+            try:
+                os.remove(clip)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                return jsonify({"error": f"could not remove the clip: {e}"}), 500
+        conn.execute("DELETE FROM deliveries WHERE id=?", (delivery_id,))
+        conn.commit()
+    return jsonify({"ok": True})
+
+
+_DELIVERIES_PAGE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deliveries &mdash; Smart Home</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #f0f4f8; color: #1a2535; padding: 1.5rem; }
+    h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: .3rem; letter-spacing: -.02em; }
+    .sub { color: #5d738a; font-size: .85rem; margin-bottom: 1rem; }
+    .filters { display: flex; gap: .4rem; margin-bottom: 1rem; flex-wrap: wrap; }
+    .filters button { border: 1px solid #d0dce8; background: #fff; border-radius: 999px; padding: .35rem .9rem;
+                      font-size: .8rem; color: #4a6080; cursor: pointer; }
+    .filters button.on { background: #2468b4; border-color: #2468b4; color: #fff; }
+    h2 { font-size: .85rem; font-weight: 700; color: #5d738a; margin: 1.2rem 0 .5rem; }
+    .row { display: flex; gap: 1rem; align-items: center; background: #fff; border-radius: 12px; padding: .7rem;
+           margin-bottom: .6rem; box-shadow: 0 1px 4px rgba(0,0,0,.08); max-width: 820px; }
+    .thumb { width: 160px; aspect-ratio: 16/9; border-radius: 8px; object-fit: cover; background: #e0e8f0; flex: none; }
+    .info { flex: 1; min-width: 0; }
+    .top { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+    .carrier { font-weight: 700; }
+    .time { color: #4a6080; font-size: .85rem; }
+    .badge { font-size: .75rem; font-weight: 700; border-radius: 6px; padding: .15rem .5rem; }
+    .badge.yes { color: #146340; background: #e0f8ea; }
+    .badge.no { color: #55687d; background: #e9eef4; }
+    .place { font-size: .85rem; margin-top: .25rem; }
+    .acts { margin-top: .4rem; display: flex; gap: 1rem; align-items: center; font-size: .85rem; }
+    .acts button { background: none; border: none; font: inherit; cursor: pointer; padding: .2rem 0; }
+    .watch { color: #2468b4; font-weight: 600; }
+    .del { color: #7a5560; }
+    .muted { color: #5d738a; } .err { color: #b00020; }
+    #empty { color: #5d738a; font-size: .9rem; }
+    dialog { border: none; border-radius: 12px; padding: .8rem; width: min(1100px, 96vw); margin: auto; }
+    dialog::backdrop { background: rgba(10,20,30,.7); }
+    #view { overflow: hidden; border-radius: 6px; background: #000; aspect-ratio: 16/9; max-height: 76vh; margin: auto; }
+    #view video { width: 100%; height: 100%; display: block; }
+    #view.zoom video { transform: scale(1.8); transform-origin: 54.7% 36.5%; cursor: pointer; }  /* the street */
+    #seek { width: 100%; margin-top: .5rem; }
+    .dhead div { display: flex; gap: .5rem; flex: none; }
+    .dhead { display: flex; justify-content: space-between; gap: 1rem; margin-bottom: .6rem; font-size: .9rem; }
+    .dhead button { border: 1px solid #d0dce8; background: #fff; border-radius: 6px; padding: .2rem .7rem; cursor: pointer; }
+    @media (max-width: 520px) { body { padding: 1rem; } .thumb { width: 110px; } .row { gap: .7rem; align-items: flex-start; } }
+  </style>
+</head>
+<body>
+  <h1>Deliveries</h1>
+  <p class="sub">Delivery vehicles seen by the window camera. Clips are kept until you delete them.</p>
+  <div class="filters" id="filters"></div>
+  <div id="list"></div>
+  <p id="empty" hidden></p>
+  <dialog id="dlg"><div class="dhead"><span id="dtitle"></span><div><button id="zbtn" onclick="setZoom(!zoomed)"></button><button onclick="dlg.close()">Close</button></div></div>
+    <div id="view"><video id="vid" muted playsinline></video></div>
+    <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Position in the clip"><p class="err" id="verr"></p></dialog>
+<script>
+const $ = id => document.getElementById(id), dlg = $('dlg'), vid = $('vid');
+let data = [], total = 0, filter = 'All', last = '';
+function showError(msg) {
+  let el = $('_net_err');
+  if (!el) {
+    el = document.createElement('div'); el.id = '_net_err'; el.setAttribute('role', 'alert');
+    el.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#b00;color:#fff;padding:8px 16px;z-index:9999;font-size:14px;text-align:center';
+    document.body.prepend(el);
+  }
+  el.textContent = '\\u26a0 ' + msg;
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const day = ts => new Date(ts).toLocaleDateString([], {weekday: 'long', month: 'long', day: 'numeric', year: 'numeric'});
+const time = ts => new Date(ts).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+const tests = {All: () => true, Delivered: d => d.delivered, 'No delivery': d => !d.delivered};
+function render() {
+  const names = [...Object.keys(tests), ...[...new Set(data.map(d => d.carrier))].sort()];
+  if (!names.includes(filter)) filter = 'All';
+  $('filters').innerHTML = names.map(n =>
+    `<button class="${n === filter ? 'on' : ''}" aria-pressed="${n === filter}" onclick="filter='${esc(n)}';render()">${esc(n)}</button>`).join('');
+  const rows = data.filter(tests[filter] || (d => d.carrier === filter));
+  let prev = '';
+  $('list').innerHTML = rows.map(d => {
+    const h = day(d.started), head = h === prev ? '' : `<h2>${esc(h)}</h2>`; prev = h;
+    const clip = d.has_clip ? `<button class="watch" onclick="play(${d.id})">&#9654; Watch clip</button>`
+      : d.clip_error ? `<span class="err">Clip not saved: ${esc(d.clip_error)}</span>`
+      : '<span class="muted">Clip is being saved&hellip;</span>';
+    return head + `<div class="row">
+      ${d.has_photo ? `<img class="thumb" loading="lazy" alt="${esc(d.carrier)} vehicle" src="/api/deliveries/${d.id}/photo.jpg">` : '<div class="thumb"></div>'}
+      <div class="info"><div class="top"><span class="carrier">${esc(d.carrier)}</span>
+        <span class="badge ${d.delivered ? 'yes">Delivered' : 'no">No delivery'}</span>
+        <span class="time">${esc(time(d.stopped_at || d.started))}</span></div>
+      <div class="place">${esc(d.place)}</div>
+      <div class="acts">${clip}<button class="del" onclick="del(${d.id})">Delete</button></div></div></div>`;
+  }).join('');
+  $('empty').hidden = rows.length > 0;
+  $('empty').textContent = data.length ? 'Nothing matches this filter.' : 'No delivery vehicles seen yet.';
+  if (total > data.length) $('list').insertAdjacentHTML('beforeend',
+    `<p class="muted">Showing the newest ${data.length} of ${total}.</p>`);
+}
+function play(id) {
+  const d = data.find(x => x.id === id);
+  $('dtitle').textContent = `${d.carrier}, ${day(d.started)} ${time(d.stopped_at || d.started)}: ${d.delivered ? 'delivered' : 'no delivery'}`;
+  $('verr').textContent = '';
+  setZoom(d.direction !== null);   // street visits; the driveway needs the full view
+  history.replaceState(null, '', '#' + id);     // a link straight to this clip
+  vid.src = `/api/deliveries/${id}/clip`; dlg.showModal();
+  vid.play().catch(() => {});   // autoplay refused: the controls still work; load errors go to onerror
+}
+// Zoomed in, the browser's own controls would be cut off: tap to pause, slider to seek.
+let zoomed = true;
+function setZoom(z) {
+  zoomed = z; $('view').className = z ? 'zoom' : ''; vid.controls = !z; $('seek').hidden = !z;
+  $('zbtn').textContent = z ? 'Full view' : 'Zoom in';
+}
+vid.onclick = () => { if (zoomed) vid.paused ? vid.play() : vid.pause(); };
+vid.ontimeupdate = () => { if (vid.duration) $('seek').value = 1000 * vid.currentTime / vid.duration; };
+$('seek').oninput = e => { if (vid.duration) vid.currentTime = vid.duration * e.target.value / 1000; };
+vid.onerror = () => { if (vid.getAttribute('src')) $('verr').textContent = 'Could not load this clip.'; };
+dlg.addEventListener('close', () => { history.replaceState(null, '', location.pathname); vid.pause(); vid.removeAttribute('src'); vid.load(); });
+async function del(id) {
+  const d = data.find(x => x.id === id);
+  if (!confirm(`Delete the ${d.carrier} entry from ${day(d.started)} ${time(d.started)} and its clip?`)) return;
+  try {
+    const r = await fetch(`/api/deliveries/${id}`, {method: 'DELETE'});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    await load();
+  } catch (e) { showError('Could not delete it: ' + e.message); }
+}
+async function load() {
+  try {
+    const r = await fetch('/api/deliveries?limit=500');
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText}`);
+    const text = await r.text(); $('_net_err')?.remove();
+    if (text === last) return;      // unchanged: don't rebuild the list
+    const j = JSON.parse(text); last = text; data = j.deliveries; total = j.total; render();
+  } catch (e) { showError('Could not load deliveries: ' + e.message); }
+}
+load().then(() => {
+  const d = data.find(x => '#' + x.id === location.hash);
+  if (d?.has_clip) play(d.id);
+  else if (location.hash) showError('There is no clip for that link.');
+});
+setInterval(load, 30000);
+</script>
+</body>
+</html>"""
+
+
+@app.get("/deliveries")
+def deliveries_page():
+    return Response(_DELIVERIES_PAGE, mimetype="text/html")
 
 
 # Night sky: meteors (etc.) found in the window camera's overnight footage

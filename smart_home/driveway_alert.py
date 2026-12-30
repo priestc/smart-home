@@ -52,6 +52,7 @@ from pathlib import Path
 
 from smart_home import camera as _camera
 from smart_home import delegated
+from smart_home import deliveries as _deliveries
 from smart_home import push as _push
 from smart_home import speaker as _speaker
 from smart_home.db import open_db
@@ -848,6 +849,11 @@ def _arrival_job(conn, ep: Episode, cfg: dict, cam: dict, log, partial: bool,
         return
     live.alert_id = aid
     status = conn.execute("SELECT status FROM driveway_alerts WHERE id=?", (aid,)).fetchone()["status"]
+    try:
+        _deliveries.record_arrival(conn, aid, log)
+    except Exception as e:                 # the alert still goes out; surface it
+        conn.rollback()
+        log(f"[deliveries] could not log arrival {aid}: {type(e).__name__}: {e}")
     if status == "alerted" or (cfg.get("alert_own_vehicles") and status in ("own_vehicle", "pending")):
         send_alert(conn, aid, log)
 

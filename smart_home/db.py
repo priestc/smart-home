@@ -117,6 +117,30 @@ def open_db(path: str) -> sqlite3.Connection:
             conn.commit()
         except sqlite3.OperationalError:
             pass  # column already exists
+    # Delivery log (smart_home/deliveries.py): delivery vehicles seen by the camera.
+    # delivered = to us; clip_start/clip_end = what the saved clip should cover
+    # (clip_end NULL while the vehicle is still here).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS deliveries (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            started    TEXT NOT NULL,
+            ended      TEXT NOT NULL,
+            stopped_at TEXT,
+            camera     TEXT NOT NULL,
+            carrier    TEXT NOT NULL,
+            delivered  INTEGER NOT NULL,
+            place      TEXT NOT NULL,
+            direction  TEXT,
+            notes      TEXT,
+            photo      BLOB,
+            alert_id   INTEGER,
+            clip_start TEXT NOT NULL,
+            clip_end   TEXT,
+            clip_path  TEXT,
+            clip_error TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS deliveries_started ON deliveries (started DESC)")
     # Last known presence per zone, so a watcher restart doesn't log a spurious
     # transition. present: 1 present, 0 absent, NULL not yet established.
     conn.execute("""
