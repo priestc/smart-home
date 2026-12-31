@@ -2,9 +2,9 @@
 title = "Outdoor sensor holder"
 kind = "test"
 revision = 1
-material = "PETG"
+material = "PLA"
 notes = """
-One holder, to test the fit. Use SUNLU PETG bone white: a dark holder would warm the sensor in the sun.
+One holder, to test the fit. PLA, as it's already loaded. The final version will be PETG.
 Afterwards drop one 5x2 magnet into the pocket in the floor, without glue: the sensor holds it in. To take it out, push a pin or paperclip up through the hole underneath."""
 
 [settings]
