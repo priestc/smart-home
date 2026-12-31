@@ -1,6 +1,6 @@
 // Magnetic holder for a Xiaomi LYWSD03MMC, for a steel ledge outdoors.
 // The sensor stands upright and lifts out. Its vents (back, near the top) and its screen stay clear.
-// One magnet drops into the floor from above, and the sensor sits on top of it. Push it out through the hole underneath. Prints as drawn, no supports.
+// Magnets drop into the floor from above, and the sensor sits on top of them. Push them out through the holes underneath. Prints as drawn, no supports.
 // Render: bash render.sh        All sizes in mm.
 
 // Sensor: 43 x 43 x 12.5 from the product listing, not measured
@@ -9,10 +9,11 @@ sensor_d = 12.5;
 clearance = 0.4;     // total, across the width and across the depth
 rib       = 0.35;    // crush ribs, sides and back: how far they stick in. Raise if loose
 
-// Magnet: one 5 x 2 disc
+// Magnets: 5 x 2 discs, in up to three pockets
 mag_d = 5;  mag_h = 2;
 mag_fit    = 0.25;   // added to the pocket's diameter
-push_d     = 2;      // hole under the magnet, to push it out
+push_d     = 2;      // hole under each magnet, to push it out
+mag_x      = [-14, 0, 14];   // for two magnets, use the outer ones
 skin       = 0.4;    // plastic between magnet and door: two 0.2 layers
 
 wall     = 2;
@@ -47,9 +48,11 @@ difference() {
     translate([-(ow/2 - post_w), 0, floor_h + back_h]) cube([ow - 2*post_w, od, 100]);
     // open the front between the posts, for the screen
     translate([-(cw/2 - lip_w), -od, floor_h + front_h]) cube([cw - 2*lip_w, od, 100]);
-    translate([0, 0, skin]) cylinder(d = mag_d + mag_fit, h = 10);
-    translate([0, 0, -1]) cylinder(d = push_d, h = 10);
+    for (x = mag_x) translate([x, 0, 0]) {
+        translate([0, 0, skin]) cylinder(d = mag_d + mag_fit, h = 10);
+        translate([0, 0, -1]) cylinder(d = push_d, h = 10);
+    }
     // drains, so rain doesn't stand under the sensor
-    for (x = [-14, 14]) translate([x, 0, -1]) cylinder(d = 1.8, h = 10);
+    for (x = [-7, 7]) translate([x, 0, -1]) cylinder(d = 1.8, h = 10);
 }
 ribs();

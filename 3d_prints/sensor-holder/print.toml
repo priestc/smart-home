@@ -1,11 +1,11 @@
 # Picked up by 3D Studio (http://3dstudio.lan). Raise `revision` for each new print.
 title = "Outdoor sensor holder"
 kind = "test"
-revision = 1
+revision = 2
 material = "PLA"
 notes = """
-One holder, to test the fit. PLA, as it's already loaded. The final version will be PETG.
-Afterwards drop one 5x2 magnet into the pocket in the floor, without glue: the sensor holds it in. To take it out, push a pin or paperclip up through the hole underneath."""
+Three magnet pockets, as one magnet wasn't enough. Otherwise the same as revision 1.
+Try two 5x2 magnets in the outer pockets first, then all three, without glue. If they jump at each other, flip every other one. To take one out, push a pin or paperclip up through the hole under it."""
 
 [settings]
 layer_height = 0.2
