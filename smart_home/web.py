@@ -16370,6 +16370,8 @@ async function loadAli() {
   if (s && !s.ok) html += `<div class="err">The last check failed: ${esc(s.error)}</div>`;
   if (d.errors.length) html += `<div class="err" style="margin-top:.4rem">Couldn\\u2019t read ${d.errors.length} (tried again at each check):</div>`
     + list(d.errors, x => `${esc(x.first_email.slice(0, 10))}, order ${esc(x.order_id)}: <span class="err">${esc(x.reason || '')}</span>`);
+  if (d.no_picture.length) html += `<div class="err" style="margin-top:.4rem">Couldn\\u2019t get the product picture for ${d.no_picture.length}:</div>`
+    + list(d.no_picture, x => `<a href="/receipts/${x.receipt_id}">${esc(x.first_email.slice(0, 10))}</a>: <span class="err">${esc(x.picture_status)}</span>`);
   if (d.cancelled.length) html += `<div style="margin-top:.4rem">Not counted:</div>`
     + list(d.cancelled, x => `${esc(x.first_email.slice(0, 10))}, order ${esc(x.order_id)}: ${esc(x.reason || '')}`);
   if (s && (s.alibaba || []).length) html += `<div class="err" style="margin-top:.4rem">Alibaba.com order emails can\\u2019t be read yet; add these by hand:</div>`
@@ -19241,7 +19243,7 @@ function readBox(p) {
   if (ph.info_status === 'reading') return '<div class="read-box muted">Reading the picture\u2026 (this page updates when it\u2019s done)</div>';
   const label = ph.info_status ? 'Read the picture again' : 'Read the picture with the model';
   return `<div class="read-box">
-    ${ph.match_source === 'amazon' && !ph.info_status ? '<div class="muted">Picture from the Amazon order page, not read yet.</div>' : ''}
+    ${['amazon', 'aliexpress'].includes(ph.match_source) && !ph.info_status ? `<div class="muted">Picture from the ${ph.match_source === 'amazon' ? 'Amazon order page' : 'AliExpress order email'}, not read yet.</div>` : ''}
     ${ph.info_status === 'error' ? `<div class="err">Reading failed: ${esc(ph.info_error || 'unknown error')}</div>` : ''}
     <button class="btn secondary" id="read-photo" data-photo="${p.photo_id}">${label}</button>
     ${ph.info_status === 'done' ? `<div class="muted">Read. <a href="/receipts/photos#photo-${p.photo_id}">Review it and Use</a> to copy it to the product.</div>` : ''}
@@ -19511,7 +19513,7 @@ function matchLine(ph) {
   switch (ph.status) {
     case 'processing': return '<div class="state warn">Matching to a product…</div>';
     case 'waiting': return '<div class="state warn">Waiting for its receipt to be scanned</div>';
-    case 'matched': return `<div class="state ok">${{manual: 'Picked by hand', receipt: 'Taken for this item after scanning its receipt', amazon: 'From the Amazon order page'}[ph.match_source] || 'Matched by the model'}</div>`;
+    case 'matched': return `<div class="state ok">${{manual: 'Picked by hand', receipt: 'Taken for this item after scanning its receipt', amazon: 'From the Amazon order page', aliexpress: 'From the AliExpress order email'}[ph.match_source] || 'Matched by the model'}</div>`;
     case 'unmatched': return '<div class="state warn">No product</div>';
     default: return `<div class="state err">Matching failed: ${esc(ph.error || 'unknown error')}</div>`;
   }
@@ -19631,8 +19633,8 @@ function render() {
   document.querySelector('[data-tab=none]').textContent = `Need a product (${photos.filter(needsProduct).length})`;
   document.querySelector('[data-tab=hidden]').textContent = `Hidden (${photos.filter(isHidden).length})`;
   document.getElementById('count').textContent = `${shown.length} of ${photos.length} photos`;
-  // Pictures from Amazon order pages are read one at a time, from the product's page
-  const unread = photos.filter(p => p.info_status == null && p.match_source !== 'amazon').length;
+  // Pictures from Amazon and AliExpress orders are read one at a time, from the product's page
+  const unread = photos.filter(p => p.info_status == null && !['amazon', 'aliexpress'].includes(p.match_source)).length;
   const rb = document.getElementById('read-unread');
   rb.hidden = !unread;
   rb.textContent = `Read ${unread} photo${unread === 1 ? '' : 's'} not read yet`;

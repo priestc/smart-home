@@ -21,7 +21,7 @@ struct ProductPhoto: Codable, Identifiable {
     let error: String?
     let product_id: Int?
     let product_name: String?
-    let match_source: String?   // model, manual, receipt (taken for the item in the app) or amazon
+    let match_source: String?   // model, manual, receipt (taken for the item in the app), amazon or aliexpress
     let model_seen: String?
     let model_notes: String?
     let kind: String?           // front, nutrition, net_weight, other; nil = from before kinds (a label)
@@ -715,7 +715,7 @@ private struct PhotoRow: View {
                 case "matched":
                     Text(photo.product_name ?? "Product #\(photo.product_id ?? 0)").font(.body)
                     Text(photo.kind.map { PhotoKind.title(of: $0) }
-                         ?? ["manual": "Picked by hand", "receipt": "Taken for this receipt item", "amazon": "From the Amazon order page"][photo.match_source ?? ""]
+                         ?? ["manual": "Picked by hand", "receipt": "Taken for this receipt item", "amazon": "From the Amazon order page", "aliexpress": "From the AliExpress order email"][photo.match_source ?? ""]
                          ?? "Matched by the model")
                         .font(.caption).foregroundColor(.secondary)
                 case "unmatched":

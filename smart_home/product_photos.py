@@ -783,8 +783,8 @@ def read_unread(db_path: str) -> int:
     try:
         with _pair_lock:
             ids = [r[0] for r in conn.execute(
-                # Pictures from Amazon's order pages are read only when asked, from the product's page
-                "SELECT id FROM product_photos WHERE info_status IS NULL AND COALESCE(match_source, '') != 'amazon' "
+                # Pictures from Amazon and AliExpress orders are read only when asked, from the product's page
+                "SELECT id FROM product_photos WHERE info_status IS NULL AND COALESCE(match_source, '') NOT IN ('amazon', 'aliexpress') "
                 "AND together IS NULL "
                 "ORDER BY id") if not is_running(r[0])]
             if not ids:
@@ -939,8 +939,8 @@ def label_is_running(product_id: int) -> bool:
 
 def _label_photo_ids(conn: sqlite3.Connection, product_id: int) -> list[int]:
     """The photos read together for a product: its newest LABEL_MAX_PHOTOS,
-    leaving out pictures from Amazon's order pages (stock photos)."""
-    rows = conn.execute("SELECT id FROM product_photos WHERE product_id=? AND COALESCE(match_source, '') != 'amazon' "
+    leaving out pictures from Amazon and AliExpress orders (stock photos)."""
+    rows = conn.execute("SELECT id FROM product_photos WHERE product_id=? AND COALESCE(match_source, '') NOT IN ('amazon', 'aliexpress') "
                         "ORDER BY id DESC LIMIT ?", (product_id, LABEL_MAX_PHOTOS)).fetchall()
     return sorted(r[0] for r in rows)
 

@@ -693,6 +693,14 @@ def open_db(path: str) -> sqlite3.Connection:
             processed_at TEXT
         )
     """)
+    # picture_status is 'done' once its products' pictures were saved, or why
+    # one couldn't be; NULL if not tried yet
+    for col in ("picture_status TEXT", "picture_tries INTEGER NOT NULL DEFAULT 0"):
+        try:
+            conn.execute(f"ALTER TABLE aliexpress_orders ADD COLUMN {col}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # column already exists
     # Money coming in (see income.py). received_on is the day it was paid;
     # email_id is the Gmail message it was read from, NULL if entered by hand.
     conn.execute("""

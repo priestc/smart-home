@@ -19,6 +19,9 @@ An order that's "closed" was cancelled or fully refunded, and gets no receipt
 (or loses the one it had). A dispute that ends in a partial refund puts a
 negative line on the receipt.
 
+The emails also show each item's picture. It's fetched from AliExpress's image
+servers and becomes the product's photo, unless the product already has one.
+
 Every order is kept in aliexpress_orders with what happened to it, so a
 receipt deleted by hand isn't brought back. scan() runs after each archive
 sync, and from /receipts.
@@ -34,8 +37,11 @@ import json
 import re
 import sqlite3
 import threading
+import urllib.parse
 
-from smart_home import amazon, db, email_archive, receipts
+import httpx
+
+from smart_home import amazon, db, email_archive, gmail, product_photos, receipts
 
 SOURCE = "aliexpress"
 MERCHANT = "AliExpress"
@@ -57,8 +63,64 @@ _BUTTONS = ("Track order", "Confirm received", "Write a review")
 _ALIBABA_ORDER_RE = re.compile(r"\d{9,}")
 
 
+# Only pictures on AliExpress's own image servers are fetched, and only a
+# product's ("/kf/<id>.jpg"; the emails' logos and icons have a size after it)
+IMAGE_HOSTS = ("alicdn.com", "aliexpress-media.com")
+# Older emails point to ae01.alicdn.com, which refuses this program (HTTP 403).
+# The server newer emails use has the same files and doesn't.
+IMAGE_SERVER = "ae-pic-a1.aliexpress-media.com"
+_IMAGE_PATH_RE = re.compile(r"^/kf/\w+\.(?:jpe?g|png|webp)$", re.I)
+# How many scans try to get an order's pictures before giving up
+PICTURE_TRIES = 5
+
+
 class AliExpressError(Exception):
     pass
+
+
+class _TextAndImages(gmail._HTMLText):
+    """The email's text with each picture's address on a line of its own."""
+    MARK = "\x00img "
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag == "img" and not self._skip:
+            self.parts.append(f"\n{self.MARK}{dict(attrs).get('src') or ''}\n")
+
+
+def _image_url(u: str) -> str | None:
+    """Where to fetch it, if it's a product picture on AliExpress's servers."""
+    try:
+        p = urllib.parse.urlparse(u.strip())
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return None
+    if p.scheme != "https" or not any(host.endswith("." + h) for h in IMAGE_HOSTS) or not _IMAGE_PATH_RE.match(p.path):
+        return None
+    return f"https://{IMAGE_SERVER}{p.path}"
+
+
+def _read_lines(msg) -> tuple[list[str], dict[int, str]]:
+    """(the email's lines of text, {line number: product picture just above it})"""
+    for part in msg.walk():
+        if part.get_content_type() == "text/html":
+            p = _TextAndImages()
+            p.feed(email_archive._part_text(part))
+            lines: list[str] = []
+            images: dict[int, str] = {}
+            above = None
+            for ln in p.text().splitlines():
+                if ln.startswith(p.MARK):
+                    above = above or _image_url(ln[len(p.MARK):])
+                    continue
+                ln = amazon._INVISIBLE_RE.sub("", ln).strip()
+                if ln and ln != ".":
+                    if above:
+                        images[len(lines)] = above
+                    above = None
+                    lines.append(ln)
+            return lines, images
+    return [], {}
 
 
 _now = amazon._now
@@ -69,10 +131,11 @@ def _num(s: str) -> float:
 
 
 def parse(msg) -> dict:
-    """{placed_on, total, items: [{name, variant, quantity, each}]} from an
-    order email; each (the price of one) is None in the layout without prices.
+    """{placed_on, total, items: [{name, variant, quantity, each, image}]} from
+    an order email; each (the price of one) is None in the layout without
+    prices, and image None if there's no picture above the name.
     Raises AliExpressError if the items or total can't be read."""
-    lines = [ln for ln in amazon._html_lines(msg) if ln != "."]
+    lines, images = _read_lines(msg)
     if not lines:
         raise AliExpressError("The email has no HTML part to read")
     end = next((i for i, ln in enumerate(lines) if ln == "Order total"), None)
@@ -93,17 +156,19 @@ def parse(msg) -> dict:
             raise AliExpressError("Couldn't find the items in the email; its layout may have changed")
         start, stop = button + 1, end
     pending: list[str] = []
-    for ln in lines[start:stop]:
+    image = None
+    for i, ln in enumerate(lines[start:stop], start):
         priced, qty = _PRICED_RE.match(ln), _QTY_RE.match(ln)
         if not priced and not qty:
+            image = image or images.get(i)
             pending.append(ln)
             continue
         if not pending:
             raise AliExpressError(f"No product name before {ln!r}")
         out["items"].append({"name": pending[0].rstrip(". \u2026"), "variant": " ".join(pending[1:]).rstrip(". \u2026") or None,
                              "quantity": int((priced or qty)[2 if priced else 1]),
-                             "each": _num(priced[1]) if priced else None})
-        pending = []
+                             "each": _num(priced[1]) if priced else None, "image": image})
+        pending, image = [], None
     if pending or not out["items"]:
         raise AliExpressError(f"Couldn't read the items: {' / '.join(lines[start:stop])[:200]}")
     return out
@@ -241,7 +306,8 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
         if refund:
             _add_refund(conn, rid, refund)
         db.prune_products(conn)
-        _set(conn, oid, "imported", None, receipt_id=rid)
+        # Products without a photo get their picture at the end of the scan
+        _set(conn, oid, "imported", None, receipt_id=rid, picture_status=None, picture_tries=0)
         groceries = categories.unsorted_groceries(conn, rid)
     except Exception as e:
         msg = str(e) if isinstance(e, (AliExpressError, amazon.AmazonError)) else f"{type(e).__name__}: {e}"
@@ -286,6 +352,45 @@ def _update(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[dict]
         _add_refund(conn, rid, refund)
         return True
     return False
+
+
+def _save_pictures(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[dict]) -> None:
+    """Make the email's pictures the photos of an order's products that have
+    none, and record the outcome on its aliexpress_orders row. Not read by the
+    model, like Amazon's: the product's page has a button for that."""
+    errors = []
+    rid = _receipt_id(conn, oid)
+    try:
+        items = _best(db_path, emails)[0]["items"] if rid is not None else []
+    except AliExpressError as e:
+        items, errors = [], [str(e)]
+    for it in items:
+        row = conn.execute("SELECT product_id FROM receipt_items WHERE receipt_id=? AND raw_text=? AND product_id IS NOT NULL",
+                           (rid, _name(it))).fetchone()
+        if row is None or conn.execute("SELECT 1 FROM product_photos WHERE product_id=? AND COALESCE(kind, 'front') = 'front'",
+                                       (row[0],)).fetchone():
+            continue
+        try:
+            if not it["image"]:
+                raise AliExpressError("no picture in the emails")
+            resp = httpx.get(it["image"], timeout=30, follow_redirects=False)
+            ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if resp.status_code != 200:
+                raise AliExpressError(f"HTTP {resp.status_code}")
+            if ctype not in ("image/jpeg", "image/png", "image/webp"):
+                raise AliExpressError(f"not a picture ({ctype or 'no type'})")
+            if len(resp.content) > amazon.IMAGE_MAX_BYTES:
+                raise AliExpressError("larger than 10 MB")
+            photo = product_photos.save_upload(db_path, resp.content, ctype)
+            conn.execute("UPDATE product_photos SET status='matched', product_id=?, match_source=?, receipt_id=?, "
+                         "processed_at=? WHERE id=?", (row[0], SOURCE, rid, _now(), photo))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            errors.append(f"{it['name']}: " + (str(e) if isinstance(e, AliExpressError) else f"{type(e).__name__}: {e}"))
+    conn.execute("UPDATE aliexpress_orders SET picture_status=?, picture_tries=picture_tries + 1 WHERE order_id=?",
+                 ("; ".join(errors) or "done", oid))
+    conn.commit()
 
 
 def _orders(db_path: str) -> tuple[dict[str, list[dict]], list[dict]]:
@@ -352,6 +457,10 @@ def scan(db_path: str) -> dict:
                     if row and row["status"] == "imported":  # read_order records its own
                         _set(conn, oid, "error", f"{type(e).__name__}: {e}")
                         conn.commit()
+            for r in conn.execute("SELECT order_id FROM aliexpress_orders WHERE status='imported' "
+                                  "AND COALESCE(picture_status, '') != 'done' AND picture_tries < ?", (PICTURE_TRIES,)).fetchall():
+                if r[0] in orders:
+                    _save_pictures(conn, db_path, r[0], orders[r[0]])
             result = {"ok": True, "ts": _now(), "n_new": n_new, "n_errors": n_errors, "alibaba": alibaba}
         except Exception as e:
             result = {"ok": False, "ts": _now(), "error": f"{type(e).__name__}: {e}", "n_new": n_new,
@@ -366,10 +475,12 @@ def scan(db_path: str) -> dict:
 def status(conn: sqlite3.Connection) -> dict:
     """The last scan, and the orders that were cancelled or couldn't be read."""
     row = conn.execute("SELECT value FROM settings WHERE key='aliexpress_scan'").fetchone()
-    found = [dict(r) for r in conn.execute("SELECT order_id, first_email, status, reason FROM aliexpress_orders "
+    found = [dict(r) for r in conn.execute("SELECT order_id, first_email, status, reason, picture_status, "
+                                           "receipt_id FROM aliexpress_orders "
                                            "ORDER BY first_email DESC")]
     return {"last_scan": json.loads(row[0]) if row else None, "scanning": _lock.locked(),
             "n_imported": sum(o["status"] == "imported" for o in found),
+            "no_picture": [o for o in found if o["status"] == "imported" and o["picture_status"] not in (None, "done")],
             "cancelled": [o for o in found if o["status"] == "cancelled"],
             "errors": [o for o in found if o["status"] == "error"]}
 
