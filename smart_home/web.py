@@ -17781,10 +17781,8 @@ _UTILITIES_PAGE = """\\
   <title>Utilities &mdash; Smart Home</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
   <style>__COMMON_CSS__
-    .periods { display: flex; gap: .4rem; flex-wrap: wrap; margin-bottom: 1rem; }
-    .periods button { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .35rem 1rem; cursor: pointer; font-size: .85rem; font-weight: 500; }
-    .periods button.active { background: #e07820; color: #fff; border-color: #e07820; }
-    .grand { font-size: 2rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .averages { display: flex; gap: 1.2rem 2.4rem; flex-wrap: wrap; margin: .4rem 0; }
+    .averages .v { font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); gap: 1.2rem; align-items: start; }
     @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
     .swatch { display: inline-block; width: .7rem; height: .7rem; border-radius: 2px; margin-right: .5rem; vertical-align: middle; }
@@ -17806,18 +17804,15 @@ _UTILITIES_PAGE = """\\
 </head>
 <body>
   <h1>Utilities</h1>
-  <div class="periods" id="periods">
-    <button data-months="1">This month</button>
-    <button data-months="3">3 months</button>
-    <button data-months="6">6 months</button>
-    <button data-months="12" class="active">12 months</button>
-    <button data-months="120">All</button>
-  </div>
   <div class="layout">
     <div>
       <div class="card">
         <h2 id="spent-title">Spent on utilities</h2>
-        <div class="grand" id="grand">&hellip;</div>
+        <div class="averages">
+          <div><div class="v" id="avg-month">&hellip;</div><div class="muted">Monthly average</div></div>
+          <div><div class="v" id="avg-year">&hellip;</div><div class="muted">Yearly average</div></div>
+          <div><div class="v" id="avg-day">&hellip;</div><div class="muted">Average per day</div></div>
+        </div>
         <div class="muted" id="n-bills"></div>
         <div id="chart-wrap" style="margin-top:1rem;display:none"><canvas id="chart" height="110"></canvas></div>
       </div>
@@ -17883,7 +17878,7 @@ _UTILITIES_PAGE = """\\
     </div>
   </div>
 <script>__COMMON_JS____UTILITY_JS__
-let months = 12, chart = null, bills = [], spans = {}, fuel = [], summary = null;
+let chart = null, bills = [], spans = {}, fuel = [], summary = null;
 // The utility picked under "By utility", or null for all of them. Kept in the
 // address so it's still there after opening a bill and going back.
 let filter = new URLSearchParams(location.search).get('utility') || null;
@@ -17895,23 +17890,45 @@ function setFilter(u) {
   if (summary) renderSummary(summary);
 }
 
+// Average a month for each utility: its last 12 full months, or the ones since
+// its first bill. This month is left out, as its bills may not all be in (a
+// utility first billed this month has nothing else, so there it's used).
+function monthlyAverages(rows) {
+  const now = new Date(), index = m => +m.slice(0, 4) * 12 + +m.slice(5, 7) - 1;
+  const current = now.getFullYear() * 12 + now.getMonth(), out = {};
+  for (const u of new Set(rows.map(r => r.utility))) {
+    const mine = rows.filter(r => r.utility === u);
+    const first = Math.min(...mine.map(r => index(r.month)));
+    const months = Math.min(12, current - first);
+    const used = mine.filter(r => months > 0 ? index(r.month) >= current - months && index(r.month) < current
+                                             : index(r.month) === current);
+    out[u] = {months, amount: used.reduce((a, r) => a + r.amount, 0) / Math.max(1, months)};
+  }
+  return out;
+}
+
 function renderSummary(s) {
+  const averages = monthlyAverages(s.rows);
   const shown = s.totals.filter(t => !filter || t.utility === filter);
-  const spent = filter ? shown.reduce((a, t) => a + t.amount, 0) : s.grand_total;
-  const nBills = filter ? shown.reduce((a, t) => a + t.n_bills, 0) : s.n_bills;
+  const nBills = shown.reduce((a, t) => a + t.n_bills, 0);
+  const perMonth = shown.reduce((a, t) => a + averages[t.utility].amount, 0);
   document.getElementById('spent-title').textContent = `Spent on ${filter || 'utilities'}`;
-  document.getElementById('grand').textContent = money(spent);
+  document.getElementById('avg-month').textContent = money(perMonth);
+  document.getElementById('avg-year').textContent = money(perMonth * 12);
+  document.getElementById('avg-day').textContent = money(perMonth * 12 / 365.25);
   const monthsSeen = [...new Set(s.rows.filter(r => !filter || r.utility === filter).map(r => r.month))].sort();
-  const avg = monthsSeen.length > 1 ? ` \\u00b7 ${money(spent / monthsSeen.length)} a month on average` : '';
-  document.getElementById('n-bills').textContent = `${nBills} bill${nBills === 1 ? '' : 's'} since ${s.start}${avg}`;
-  document.getElementById('totals').innerHTML = s.totals.length ? s.totals.map(t => {
+  const n = filter && shown.length ? averages[filter].months : 12;
+  const over = filter ? (n ? `the last ${n === 1 ? 'full month' : n + ' full months'}` : 'this month so far')
+    : 'the last 12 full months, or since a utility\\u2019s first bill if that\\u2019s more recent';
+  document.getElementById('n-bills').textContent = shown.length ? `${nBills} bill${nBills === 1 ? '' : 's'}. Averaged over ${over}.` : 'No bills yet.';
+  document.getElementById('totals').innerHTML = s.totals.length ? [...s.totals].sort((x, y) => averages[y.utility].amount - averages[x.utility].amount).map(t => {
     const latest = bills.find(b => b.status === 'done' && (b.utility || 'Other') === t.utility);
     return `<tr data-utility="${esc(t.utility)}" class="${t.utility === filter ? 'selected' : ''}" tabindex="0" role="button" aria-pressed="${t.utility === filter}">
       <td><span class="swatch" style="background:${UTILITY_COLORS[t.utility] || '#34495e'}"></span>${esc(t.utility)}
         ${latest ? `<div class="muted">Last: ${money(latest.total)}${latest.usage_amount != null ? ' for ' + fmtUsage(latest) : ''}</div>` : ''}</td>
       <td class="num muted">${t.n_bills} bill${t.n_bills === 1 ? '' : 's'}</td>
-      <td class="num">${money(t.amount)}</td></tr>`;
-  }).join('') : '<tr><td class="muted">No bills in this period.</td></tr>';
+      <td class="num">${money(averages[t.utility].amount)}<div class="muted">a month</div></td></tr>`;
+  }).join('') : '<tr><td class="muted">No bills yet.</td></tr>';
 
   const wrap = document.getElementById('chart-wrap');
   if (monthsSeen.length < 2) { wrap.style.display = 'none'; return; }
@@ -17975,7 +17992,7 @@ async function load() {
   try {
     const [list, s] = await Promise.all([
       fetchJSON('/api/receipts?kind=bill&limit=1000'),
-      fetchJSON(`/api/utilities/summary?months=${months}`),
+      fetchJSON('/api/utilities/summary?months=120'),
     ]);
     clearNetworkError();
     bills = list.receipts;
@@ -17999,13 +18016,6 @@ totalsEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickUtility(e); }
 });
 document.getElementById('filter-clear').addEventListener('click', () => setFilter(null));
-document.getElementById('periods').addEventListener('click', e => {
-  const b = e.target.closest('button[data-months]');
-  if (!b) return;
-  months = +b.dataset.months;
-  document.querySelectorAll('#periods button').forEach(x => x.classList.toggle('active', x === b));
-  load();
-});
 const EMAIL_RESULTS = {imported: 'Added', skipped: 'Skipped', error: 'Failed', processing: 'Reading\\u2026'};
 let emailTimer = null;
 async function loadEmail() {
