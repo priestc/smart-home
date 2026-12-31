@@ -1,6 +1,6 @@
 // Magnetic holder for a Xiaomi LYWSD03MMC, for a steel ledge outdoors.
 // The sensor stands upright and lifts out. Its vents (back, near the top) and its screen stay clear.
-// Magnets drop into the floor from above, and the sensor sits on top of them. Push them out through the holes underneath. Prints as drawn, no supports.
+// Three magnets are sealed in the floor: the print stops when their pockets are done, and prints over them once they're in. Prints as drawn, no supports.
 // Render: bash render.sh        All sizes in mm.
 
 // Sensor: 43 x 43 x 12.5 from the product listing, not measured
@@ -9,12 +9,13 @@ sensor_d = 12.5;
 clearance = 0.4;     // total, across the width and across the depth
 rib       = 0.35;    // crush ribs, sides and back: how far they stick in. Raise if loose
 
-// Magnets: 5 x 2 discs, in up to three pockets
+// Magnets: 5 x 2 discs
 mag_d = 5;  mag_h = 2;
 mag_fit    = 0.25;   // added to the pocket's diameter
-push_d     = 2;      // hole under each magnet, to push it out
-mag_x      = [-14, 0, 14];   // for two magnets, use the outer ones
+mag_x      = [-14, 0, 14];
+mag_gap    = 0.2;    // above the magnet, so the nozzle clears it
 skin       = 0.4;    // plastic between magnet and door: two 0.2 layers
+lid        = 0.8;    // plastic over the magnets
 
 wall     = 2;
 front_h  = 5.5;      // above the sensor's bottom edge; the screen starts at about 7
@@ -26,8 +27,9 @@ lip_w    = 4;        // how far the front posts cover the sensor's face; the scr
 $fn = 64;
 cw = sensor_w + clearance;  cd = sensor_d + clearance;
 ow = cw + 2*wall;           od = cd + 2*wall;
-floor_h = skin + mag_h + 0.2;
-echo(str("Holder: ", ow, " wide, ", od, " deep, ", floor_h + post_h, " tall"));
+pause_h = skin + mag_h + mag_gap;     // print.toml's pause is one 0.2 layer above this: the first layer of the lid
+floor_h = pause_h + lid;
+echo(str("Holder: ", ow, " wide, ", od, " deep, ", floor_h + post_h, " tall; pause after ", pause_h));
 
 module body() {
     linear_extrude(floor_h + post_h) offset(2) square([ow - 4, od - 4], center = true);
@@ -48,10 +50,7 @@ difference() {
     translate([-(ow/2 - post_w), 0, floor_h + back_h]) cube([ow - 2*post_w, od, 100]);
     // open the front between the posts, for the screen
     translate([-(cw/2 - lip_w), -od, floor_h + front_h]) cube([cw - 2*lip_w, od, 100]);
-    for (x = mag_x) translate([x, 0, 0]) {
-        translate([0, 0, skin]) cylinder(d = mag_d + mag_fit, h = 10);
-        translate([0, 0, -1]) cylinder(d = push_d, h = 10);
-    }
+    for (x = mag_x) translate([x, 0, skin]) cylinder(d = mag_d + mag_fit, h = mag_h + mag_gap);
     // drains, so rain doesn't stand under the sensor
     for (x = [-7, 7]) translate([x, 0, -1]) cylinder(d = 1.8, h = 10);
 }

@@ -1,11 +1,10 @@
 # Picked up by 3D Studio (http://3dstudio.lan). Raise `revision` for each new print.
 title = "Outdoor sensor holder"
-kind = "test"
-revision = 2
-material = "PLA"
+kind = "final"
+revision = 3
+material = "PETG"
 notes = """
-Three magnet pockets, as one magnet wasn't enough. Otherwise the same as revision 1.
-Try two 5x2 magnets in the outer pockets first, then all three, without glue. If they jump at each other, flip every other one. To take one out, push a pin or paperclip up through the hole under it."""
+The final version: PETG, with three magnets sealed inside each holder. Have six 5x2 magnets ready for the two holders, and stay near: the print stops for them early on."""
 
 [settings]
 layer_height = 0.2
@@ -16,4 +15,5 @@ infill_pattern = "gyroid"
 [[parts]]
 name = "Sensor holder"
 file = "sensor_holder.stl"
-count = 1
+count = 2
+pauses = [{ at = 2.8, note = "Drop a 5x2 magnet into each of the three pockets of each holder, flat and all the way down, turning every other one over. Careful: the bed and nozzle are hot. Nothing may stick up above the plastic" }]
