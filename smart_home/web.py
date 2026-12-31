@@ -15068,7 +15068,7 @@ setInterval(refresh, 60 * 1000);
 _RECEIPT_COLS = ("id, uploaded_at, status, error, processed_at, merchant, purchase_date, "
                  "subtotal, tax, total, notes, image_path = '' AND email_id IS NULL AS manual, "
                  "kind, utility, usage_amount, usage_unit, source, email_id, period_months, unit_price, lease_fee, reconnect_fee, "
-                 "COALESCE(pdf_path, '') != '' AS has_pdf, pdf_error")
+                 "COALESCE(pdf_path, '') != '' AS has_pdf, pdf_error, COALESCE(one_time, 0) AS one_time")
 
 
 def _receipt_json(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -15541,8 +15541,8 @@ def _bill_money_fields(data: dict) -> tuple[dict, str | None]:
 @app.patch("/api/receipts/<int:rid>")
 def api_receipt_update(rid):
     """Correct the receipt header: merchant, purchase_date, subtotal, tax, total,
-    and kind ('receipt' or 'bill'). A bill also has utility and usage_amount +
-    usage_unit. Items stay with the receipt when it's switched to a bill
+    and kind ('receipt' or 'bill'). A bill also has utility, usage_amount +
+    usage_unit, and one_time (true for a charge that isn't a regular bill). Items stay with the receipt when it's switched to a bill
     (they're hidden), so switching back restores them."""
     from smart_home import receipts as _receipts
     data = request.get_json(silent=True) or {}
@@ -15576,6 +15576,10 @@ def api_receipt_update(rid):
     if err:
         return jsonify({'error': err}), 400
     fields.update(money_fields)
+    if 'one_time' in data:
+        if not isinstance(data['one_time'], bool):
+            return jsonify({'error': 'one_time must be true or false'}), 400
+        fields['one_time'] = int(data['one_time'])
     if 'merchant' in data:
         fields['merchant'] = (data['merchant'] or '').strip() or None
     if 'purchase_date' in data:
@@ -17922,7 +17926,7 @@ function renderSummary(s) {
     : 'the last 12 full months, or since a utility\\u2019s first bill if that\\u2019s more recent';
   document.getElementById('n-bills').textContent = shown.length ? `${nBills} bill${nBills === 1 ? '' : 's'}. Averaged over ${over}.` : 'No bills yet.';
   document.getElementById('totals').innerHTML = s.totals.length ? [...s.totals].sort((x, y) => averages[y.utility].amount - averages[x.utility].amount).map(t => {
-    const latest = bills.find(b => b.status === 'done' && (b.utility || 'Other') === t.utility);
+    const latest = bills.find(b => b.status === 'done' && !b.one_time && (b.utility || 'Other') === t.utility);
     return `<tr data-utility="${esc(t.utility)}" class="${t.utility === filter ? 'selected' : ''}" tabindex="0" role="button" aria-pressed="${t.utility === filter}">
       <td><span class="swatch" style="background:${UTILITY_COLORS[t.utility] || '#34495e'}"></span>${esc(t.utility)}
         ${latest ? `<div class="muted">Last: ${money(latest.total)}${latest.usage_amount != null ? ' for ' + fmtUsage(latest) : ''}</div>` : ''}</td>
@@ -17976,6 +17980,7 @@ function renderBills() {
       <td class="num">${fmtUsage(b)}</td>
       <td class="num muted">${unitCost(b)}</td>
       <td class="num">${money(b.total)}${fmtPeriod(b) ? `<div class="muted">${fmtPeriod(b)}</div>` : ''}${
+        b.one_time ? '<div class="muted">One-time charge, not in the averages</div>' : ''}${
         spans[b.id] ? `<div class="muted">${fmtSpan(spans[b.id], b)}</div>`
         : b.utility === 'Propane' && b.usage_amount === 0 ? '<div class="muted">Fees only, no delivery</div>' : ''}</td></tr>`).join('');
   // Companies already billed for the chosen utility, for the hand-entry form
@@ -17992,7 +17997,7 @@ async function load() {
   try {
     const [list, s] = await Promise.all([
       fetchJSON('/api/receipts?kind=bill&limit=1000'),
-      fetchJSON('/api/utilities/summary?months=120'),
+      fetchJSON('/api/utilities/summary?months=120&one_time=0'),
     ]);
     clearNetworkError();
     bills = list.receipts;
@@ -18273,6 +18278,7 @@ _UTILITY_BILL_PAGE = """\\
           <div class="propane-only"><label for="tax">Tax</label><input type="text" id="tax" inputmode="decimal" placeholder="0.00"></div>
           <div><label for="total">Amount</label><input type="text" id="total" inputmode="decimal" placeholder="0.00"></div>
           <div><label for="period_months">Months covered</label><input type="number" id="period_months" min="1" max="24"></div>
+          <div><label for="one_time">Type of charge</label><select id="one_time"><option value="0">Regular bill</option><option value="1">One-time charge (not in averages)</option></select></div>
         </div>
         <div class="actions">
           <button class="btn" id="save" disabled>Save</button>
@@ -18305,7 +18311,7 @@ _UTILITY_BILL_PAGE = """\\
 <script>__COMMON_JS____UTILITY_JS__
 const RID = __RID__;
 const FIELDS = ['utility', 'merchant', 'purchase_date', 'usage_amount', 'usage_unit', 'unit_price', 'lease_fee',
-                'reconnect_fee', 'tax', 'total', 'period_months'];
+                'reconnect_fee', 'tax', 'total', 'period_months', 'one_time'];
 const MONEY_FIELDS = ['total', 'lease_fee', 'reconnect_fee', 'tax'];
 let bill = null, pollTimer = null, spans = {};
 
@@ -18325,7 +18331,7 @@ async function renderCompare() {
   try {
     const {receipts} = await fetchJSON('/api/receipts?kind=bill&limit=1000');
     const day = b => b.purchase_date || b.uploaded_at.slice(0, 10);
-    const prev = receipts.filter(b => b.id !== bill.id && b.status === 'done' && b.utility === bill.utility
+    const prev = receipts.filter(b => b.id !== bill.id && b.status === 'done' && !b.one_time && b.utility === bill.utility
                                       && day(b) < day(bill)).sort((a, b) => day(b).localeCompare(day(a)))[0];
     if (!prev || prev.total == null || bill.total == null) { el.textContent = ''; return; }
     const diff = bill.total - prev.total;
@@ -18493,7 +18499,7 @@ document.getElementById('save').addEventListener('click', async () => {
       utility: val('utility'), merchant: val('merchant'), purchase_date: val('purchase_date') || null,
       usage_amount: usage, usage_unit: val('usage_unit'),
       ...(propane ? {unit_price: unitPrice, lease_fee: lease, reconnect_fee: reconnect, tax} : {}),
-      total, period_months: val('period_months') || null});
+      total, period_months: val('period_months') || null, one_time: val('one_time') === '1'});
     status.textContent = 'Saved';
     await load();
   } catch (e) {
@@ -20378,7 +20384,9 @@ def api_utilities_summary():
     softener salt) count in the month bought; fuel_purchases lists them. A
     propane bill is spread by day until the next one
     (see _delivery_spans), counting only the days so far, and its lease fee
-    over 12 months; spans gives how each was spread."""
+    over 12 months; spans gives how each was spread. With one_time=0, one-time
+    charges (e.g. a solar application fee) are left out."""
+    regular_only = request.args.get('one_time') == '0'
     months = max(1, min(int(request.args.get('months', 12)), 120))
     start = _months_start(months)[:7]
     today = datetime.date.today()
@@ -20392,6 +20400,7 @@ def api_utilities_summary():
             f"r.usage_amount, r.lease_fee, r.reconnect_fee, r.tax, COALESCE(r.period_months, 1) AS n "
             f"FROM receipts r "
             f"WHERE r.status='done' AND r.kind='bill'"
+            + (" AND COALESCE(r.one_time, 0) = 0" if regular_only else "")
         ).fetchall()
         tank_gallons, readings = _propane_tank(conn)
         fuel = _utility_item_purchases(conn)
