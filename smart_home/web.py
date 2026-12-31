@@ -18198,6 +18198,9 @@ _UTILITY_BILL_PAGE = """\\
     .charges td.amt { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .charges .detail { font-size: .76rem; color: #7a90a8; }
     .charges tr.total td { font-weight: 700; border-bottom: none; border-top: 2px solid #e8eef4; }
+    .charges tr.meter td { font-weight: 700; padding-top: 1rem; }
+    .charges tr.meter .detail { font-weight: 400; }
+    .charges tr.subtotal td { font-weight: 600; }
   </style>
 </head>
 <body>
@@ -18214,7 +18217,6 @@ _UTILITY_BILL_PAGE = """\\
       <div class="card" id="charges-card" style="display:none">
         <div class="charges-head"><h2>Charges</h2><a id="pdf-link" target="_blank" style="display:none">View the bill PDF</a></div>
         <table class="charges" id="charges"></table>
-        <table class="charges" id="meters" style="margin-top:1rem"></table>
       </div>
       <div class="card" id="edit-card">
         <h2>Correct the bill</h2>
@@ -18366,18 +18368,29 @@ function renderCharges() {
   link.style.display = b.has_pdf ? '' : 'none';
   link.href = `/api/receipts/${RID}/pdf`;
   const sum = items.reduce((a, i) => a + i.total_price, 0);
-  document.getElementById('charges').innerHTML = items.map(i => {
+  const line = i => {
     const parts = (i.raw_text || '').split('  '), detail = parts.length === 3 ? parts[1] : '';
     return `<tr><td>${esc(i.description)}${detail ? `<div class="detail">${esc(detail)}</div>` : ''}</td>
       <td class="amt">${money(i.total_price)}</td></tr>`;
-  }).join('') + (items.length ? `<tr class="total"><td>Total</td><td class="amt">${money(sum)}</td></tr>` : '');
-  // Each meter's part of the bill, with net metering or when the meter was exchanged
+  };
+  // With net metering or an exchanged meter, the charges are grouped under the
+  // meter they belong to: each meter's n_items lines, in the bill's order.
+  // Lines after those (adjustments) belong to no meter.
   const meters = b.meters || [], kwh = v => v == null ? '\\u2014' : `${v.toLocaleString()} kWh`;
-  document.getElementById('meters').innerHTML = meters.length > 1 || meters.some(m => m.kwh_received != null)
-    ? meters.map(m => `<tr><td>Meter ${esc(m.meter || '')}
-        <div class="detail">${esc(m.period_start || '?')} to ${esc(m.period_end || '?')}</div>
-        <div class="detail">${kwh(m.kwh_delivered)} from the grid${m.kwh_received != null ? `, ${kwh(m.kwh_received)} sent` : ''}${m.kwh_net != null ? `, ${kwh(m.kwh_net)} net` : ''}</div></td>
-        <td class="amt">${money(m.total)}</td></tr>`).join('') : '';
+  const split = (meters.length > 1 || meters.some(m => m.kwh_received != null)) && meters.every(m => m.n_items)
+    && meters.reduce((a, m) => a + m.n_items, 0) <= items.length;
+  let rows = '', at = 0;
+  if (split) meters.forEach(m => {
+    const kind = meters.length < 2 ? '' : m.exchanged ? ' (old meter, replaced)' : meters.some(x => x.exchanged) ? ' (new meter)' : '';
+    rows += `<tr class="meter"><td colspan="2">Meter ${esc(m.meter || '?')}${kind}
+      <div class="detail">${esc(m.period_start || '?')} to ${esc(m.period_end || '?')} \\u00b7 ${kwh(m.kwh_delivered)} from the grid${m.kwh_received != null ? `, ${kwh(m.kwh_received)} sent` : ''}${m.kwh_net != null ? `, ${kwh(m.kwh_net)} net` : ''}</div></td></tr>`
+      + items.slice(at, at + m.n_items).map(line).join('')
+      + (meters.length > 1 ? `<tr class="subtotal"><td>Subtotal for this meter</td><td class="amt">${money(m.total)}</td></tr>` : '');
+    at += m.n_items;
+  });
+  rows += items.slice(at).map(line).join('');
+  document.getElementById('charges').innerHTML = rows
+    + (items.length ? `<tr class="total"><td>Total</td><td class="amt">${money(sum)}</td></tr>` : '');
 }
 
 async function load() {

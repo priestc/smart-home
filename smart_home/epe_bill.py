@@ -251,7 +251,7 @@ def _kwh(label: str, text: str) -> float | None:
 
 def _parse_meter(text: str) -> dict:
     """The meter table above a section's charges."""
-    out = {"meter": None, "period_start": None, "period_end": None}
+    out = {"meter": None, "exchanged": False, "period_start": None, "period_end": None}
     m = re.search(r"Start Date", text, re.I)
     if m:
         after = text[m.start():m.start() + 2000]
@@ -261,6 +261,8 @@ def _parse_meter(text: str) -> dict:
         m = (re.search(rf"(\S+)(?:\s+\(Exchanged\))?\s+{_DATE}\s+{_DATE}", after)
              or re.search(r"MTR#:\s*(\w+)", text))
         out["meter"] = m[1] if m else None
+        # The meter that was replaced is marked "(Exchanged)"
+        out["exchanged"] = "(Exchanged)" in after
     # DEL is energy delivered to the house; RCVD (with net metering) is what
     # the solar sent back; NET is the first minus the second
     out["kwh_delivered"] = _kwh("DEL", text)
@@ -286,7 +288,7 @@ def parse_text(text: str) -> dict:
         items += found
         # A section's meter table is between the previous section's charges and its own
         above = "\n".join(lines[starts[n - 1] if n else 0:start])
-        sections.append({**_parse_meter(above), "total": total})
+        sections.append({**_parse_meter(above), "total": total, "n_items": len(found)})
     if len(sections) == 1:
         # The older layout may print the meter table elsewhere on the page
         sections[0].update(_parse_meter(text))
