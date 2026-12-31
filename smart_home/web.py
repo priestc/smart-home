@@ -16004,8 +16004,10 @@ _RECEIPTS_PAGE = """\\
     tr.receipt:hover td { background: #f7fafc; }
     tr.has-items td { border-bottom: none; }
     tr.zone-items td { padding-top: 0; }
-    .zone-item { display: flex; justify-content: space-between; gap: 1rem; font-size: .85rem; color: #4a6080; padding: .15rem 0 .15rem 1rem; }
-    .zone-item span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .zone-item { display: flex; align-items: center; gap: .7rem; font-size: .85rem; color: #4a6080; padding: .15rem 0 .15rem 1rem; }
+    .zone-item .name { flex: 1; min-width: 0; }
+    .zone-item .thumb { width: 44px; height: 44px; flex: none; object-fit: cover; border-radius: 6px; background: #eef2f6; font-size: .6rem; }
+    .zone-item .price { white-space: nowrap; font-variant-numeric: tabular-nums; }
     #totals tr[data-zone] { cursor: pointer; }
     #totals tr[data-zone]:hover td { background: #f7fafc; }
     #totals tr.selected td { background: #fdf1e6; font-weight: 600; }
@@ -16039,6 +16041,8 @@ _RECEIPTS_PAGE = """\\
           <thead><tr><th>Date</th><th>Store</th><th class="num">Items</th><th class="num">Total</th><th></th></tr></thead>
           <tbody id="receipts"><tr><td colspan="5" class="muted">Loading&hellip;</td></tr></tbody>
         </table>
+        <div id="pager" class="actions" style="display:none;margin-top:.8rem"><button class="btn secondary" id="page-prev">Newer</button>
+          <span class="muted" id="page-info"></span><button class="btn secondary" id="page-next">Older</button></div>
       </div>
     </div>
     <div>
@@ -16068,13 +16072,27 @@ _RECEIPTS_PAGE = """\\
 const COLORS = ['#2e7dd4','#e07820','#2db37a','#9b59b6','#e74c3c','#1abc9c','#f39c12','#34495e',
                 '#d35400','#16a085','#8e44ad','#c0392b','#27ae60','#7f8c8d','#f1c40f','#2c3e50','#e84393'];
 let chart = null, pollTimer = null, categoryOrder = [], summary = null, receipts = [];
-// The zone picked under "By zone", or null for all of them. Kept in the
-// address so it's still there after opening a receipt and going back.
-let filter = new URLSearchParams(location.search).get('zone') || null;
+const RECEIPTS_PER_PAGE = 20;
+// The zone picked under "By zone", or null for all of them, and the page of
+// the receipts list (from 1). Kept in the address so they're still there after
+// opening a receipt and going back.
+const query = new URLSearchParams(location.search);
+let filter = query.get('zone') || null, page = Math.max(1, parseInt(query.get('page'), 10) || 1);
 
+function saveAddress() {
+  const q = [filter && 'zone=' + encodeURIComponent(filter), page > 1 && 'page=' + page].filter(Boolean).join('&');
+  history.replaceState(null, '', q ? '?' + q : location.pathname);
+}
+function setPage(n) {
+  page = n;
+  renderReceipts();
+  saveAddress();
+  document.getElementById('receipts-title').scrollIntoView({block: 'nearest'});
+}
 function setFilter(zone) {
   filter = zone;
-  history.replaceState(null, '', zone ? '?zone=' + encodeURIComponent(zone) : location.pathname);
+  page = 1;
+  saveAddress();
   renderReceipts();
   if (summary) renderSummary(summary);
 }
@@ -16146,6 +16164,7 @@ function renderReceipts() {
   const tbody = document.getElementById('receipts');
   document.getElementById('receipts-title').textContent = filter ? `Receipts: ${filter}` : 'Receipts';
   document.getElementById('filter-bar').style.display = filter ? '' : 'none';
+  document.getElementById('pager').style.display = 'none';
   const list = receipts.filter(r => !filter || filter in r.zones);
   if (filter && !list.length) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted">No receipts with anything in ${esc(filter)}.</td></tr>`;
@@ -16155,7 +16174,14 @@ function renderReceipts() {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">No receipts yet. Take a photo of one in the app, or upload photos or screenshots here (you can also paste or drop them on the page).</td></tr>';
     return;
   }
-  tbody.innerHTML = list.map(r => {
+  const pages = Math.ceil(list.length / RECEIPTS_PER_PAGE);
+  page = Math.min(page, pages);
+  const from = (page - 1) * RECEIPTS_PER_PAGE, rows = list.slice(from, from + RECEIPTS_PER_PAGE);
+  document.getElementById('pager').style.display = pages > 1 ? '' : 'none';
+  document.getElementById('page-info').textContent = `${from + 1}\\u2013${from + rows.length} of ${list.length}`;
+  document.getElementById('page-prev').disabled = page <= 1;
+  document.getElementById('page-next').disabled = page >= pages;
+  tbody.innerHTML = rows.map(r => {
     let badge = '';
     if (r.status === 'processing') badge = '<span class="badge processing">Reading&hellip;</span>';
     else if (r.status === 'error') badge = `<span class="badge error" title="${esc(r.error)}">Couldn\\u2019t read</span>`;
@@ -16170,7 +16196,8 @@ function renderReceipts() {
       <td class="num">${r.status === 'done' ? r.n_items : ''}</td>
       <td class="num">${filter ? `${money(r.zones[filter])}<div class="muted">of ${money(r.total)}</div>` : r.status === 'done' ? money(r.total) : ''}</td>
       <td>${badge}</td></tr>` + (items.length ? `<tr class="receipt zone-items" data-id="${r.id}"><td colspan="5">${items.map(it =>
-      `<div class="zone-item"><span>${esc(it.name)}${it.quantity ? ` <span class="muted">${esc(it.quantity)} ${esc(it.unit || '')}</span>` : ''}</span><span>${money(it.total_price)}</span></div>`).join('')}</td></tr>` : '');
+      `<div class="zone-item">${it.photo_id ? `<img class="thumb" loading="lazy" src="/api/product-photos/${it.photo_id}/image" alt="Photo didn\\u2019t load">`
+        : '<span class="thumb" title="No photo of this product yet"></span>'}<span class="name">${esc(it.name)}${it.quantity ? ` <span class="muted">${esc(it.quantity)} ${esc(it.unit || '')}</span>` : ''}</span><span class="price">${money(it.total_price)}</span></div>`).join('')}</td></tr>` : '');
   }).join('');
 }
 
@@ -16370,6 +16397,8 @@ document.getElementById('totals').addEventListener('click', pickZone);
 document.getElementById('totals').addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickZone(e); }
 });
+document.getElementById('page-prev').addEventListener('click', () => setPage(page - 1));
+document.getElementById('page-next').addEventListener('click', () => setPage(page + 1));
 document.getElementById('filter-clear').addEventListener('click', () => setFilter(null));
 document.getElementById('receipts').addEventListener('click', e => {
   const tr = e.target.closest('tr.receipt');
@@ -20286,13 +20315,14 @@ def _receipt_zone_items(conn: sqlite3.Connection) -> dict[int, dict[str, list[di
     from smart_home import receipts as _receipts
     cats = _receipts.UTILITY_ITEM_CATEGORIES
     out: dict[int, dict[str, list[dict]]] = {}
-    for rid, zone, name, qty, unit, price in conn.execute(
-            f"SELECT r.id, {_zone_group_sql()}, COALESCE(p.name, i.description), i.quantity, i.unit, i.total_price "
+    for rid, zone, name, qty, unit, price, photo_id in conn.execute(
+            f"SELECT r.id, {_zone_group_sql()}, COALESCE(p.name, i.description), i.quantity, i.unit, i.total_price, "
+            f"(SELECT MAX(ph.id) FROM product_photos ph WHERE ph.product_id = p.id AND COALESCE(ph.kind, 'front') = 'front') "
             f"FROM receipt_items i JOIN receipts r ON r.id = i.receipt_id LEFT JOIN products p ON p.id = i.product_id "
             f"WHERE r.status='done' AND r.kind='receipt' AND i.category NOT IN ({','.join('?' * len(cats))}) "
             f"ORDER BY r.id, i.position", cats):
         out.setdefault(rid, {}).setdefault(zone, []).append(
-            {'name': name, 'quantity': qty, 'unit': unit, 'total_price': price})
+            {'name': name, 'quantity': qty, 'unit': unit, 'total_price': price, 'photo_id': photo_id})
     return out
 
 
