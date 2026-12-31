@@ -23,7 +23,10 @@ from urllib.parse import urlencode, urlsplit
 from flask import Blueprint, Response, jsonify, redirect, request
 
 SCOPES = {"filament": "Your 3D printer filament purchases: product name, date, store and quantity. "
-                      "No prices, order numbers, or anything else you bought."}
+                      "No prices, order numbers, or anything else you bought.",
+          "projects": "The products in your Projects zone, except filament: name, picture, and the dates and quantities you bought. "
+                      "No prices, stores, order numbers, or products in other zones."}
+PROJECTS_ZONE = "Projects"
 CODE_LIFE = 300  # seconds
 
 
@@ -52,7 +55,7 @@ def _now() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ---- Filament -----------------------------------------------------------------------
+# ---- What was bought -----------------------------------------------------------------
 
 _MATERIAL = re.compile(r"\b(PLA|PETG|PCTG|TPU|ABS|ASA|PA\d*|PC|PVA|HIPS|Nylon)\b", re.I)
 _ACCESSORY = re.compile(r"\b(dryer|dehydrator|storage box|holder|rack|cutter|sensor|welder|connector|winder|desiccant|ptfe|"
@@ -66,20 +69,21 @@ def is_filament(name: str) -> bool:
     return not _ACCESSORY.search(name)
 
 
-def filament(conn: sqlite3.Connection) -> list[dict]:
-    """Filament purchases from every store, newest first. An item refunded in full isn't there."""
-    rows = conn.execute("""
-        SELECT i.id, i.receipt_id, COALESCE(i.raw_text, i.description) AS name, i.quantity, i.unit, i.total_price,
+def _bought(conn: sqlite3.Connection, where: str, *args) -> list[dict]:
+    """The receipt lines `where` picks, newest first, each with its count. An item refunded in full isn't there."""
+    rows = conn.execute(f"""
+        SELECT i.id, i.receipt_id, i.product_id, COALESCE(i.raw_text, i.description) AS name, i.quantity, i.unit, i.total_price,
                r.merchant, COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10)) AS date
         FROM receipt_items i JOIN receipts r ON r.id = i.receipt_id
-        WHERE r.status = 'done' AND (i.raw_text LIKE '%filament%' OR i.description LIKE '%filament%')
-        ORDER BY date DESC, i.receipt_id DESC, i.position""").fetchall()
+        WHERE r.status = 'done' AND (({where}) OR COALESCE(i.raw_text, i.description) LIKE 'refund:%')
+        ORDER BY date DESC, i.receipt_id DESC, i.position""", args).fetchall()
     key = lambda s: re.sub(r"[^0-9a-z]", "", s.lower())
+    refund = lambda r: re.match(r"refund\b", r["name"], re.I)
     refunds = [(r["receipt_id"], key(re.sub(r"^refund[^:]*:", "", r["name"], flags=re.I)), -r["total_price"])
                for r in rows if re.match(r"refund:", r["name"], re.I)]
     out = []
     for r in rows:
-        if not is_filament(r["name"]):
+        if refund(r):
             continue
         k = key(r["name"])
         if any(rid == r["receipt_id"] and len(f) >= 10 and (k.startswith(f) or f.startswith(k)) and paid >= r["total_price"] - .01
@@ -87,8 +91,27 @@ def filament(conn: sqlite3.Connection) -> list[dict]:
             continue
         # A quantity is a count of the product only when its unit says so (or there is none), not e.g. "1 kg"
         n = r["quantity"] if r["unit"] in (None, "", "ea") else None
-        out.append({"name": r["name"], "date": r["date"], "store": r["merchant"], "quantity": int(n) if n and n >= 1 else 1})
+        out.append({"product_id": r["product_id"], "name": r["name"], "date": r["date"], "store": r["merchant"],
+                    "quantity": int(n) if n and n >= 1 else 1})
     return out
+
+
+def filament(conn: sqlite3.Connection) -> list[dict]:
+    """Filament purchases from every store, newest first."""
+    return [{k: b[k] for k in ("name", "date", "store", "quantity")}
+            for b in _bought(conn, "i.raw_text LIKE '%filament%' OR i.description LIKE '%filament%'") if is_filament(b["name"])]
+
+
+def projects(conn: sqlite3.Connection) -> list[dict]:
+    """The products in the Projects zone that aren't filament, by name, each with its purchases, newest first."""
+    bought: dict[int, list[dict]] = {}
+    for b in _bought(conn, "i.product_id IN (SELECT id FROM products WHERE zone = ?)", PROJECTS_ZONE):
+        bought.setdefault(b["product_id"], []).append({"date": b["date"], "quantity": b["quantity"]})
+    rows = conn.execute("""
+        SELECT p.id, p.name, EXISTS (SELECT 1 FROM product_photos ph WHERE ph.product_id = p.id AND COALESCE(ph.kind, 'front') = 'front') AS photo
+        FROM products p WHERE p.zone = ? ORDER BY p.name COLLATE NOCASE""", (PROJECTS_ZONE,)).fetchall()
+    return [{"id": p["id"], "name": p["name"], "photo": f"/api/products/{p['id']}/photo" if p["photo"] else None, "purchases": bought[p["id"]]}
+            for p in rows if p["id"] in bought and not is_filament(p["name"])]
 
 
 # ---- Pages and addresses --------------------------------------------------------------
@@ -146,7 +169,7 @@ async function load() {
     document.getElementById('list').innerHTML = apps.length ? '<table><tr><th>App</th><th>Can read</th><th>Granted</th><th>Last used</th><th></th></tr>'
       + apps.map(a => `<tr><td><strong>${esc(a.name)}</strong><div class="muted">${esc(a.address)}</div></td><td>${esc(a.can_read)}</td><td>${new Date(a.granted_at).toLocaleDateString()}</td>
         <td>${a.last_used_at ? new Date(a.last_used_at).toLocaleString() : 'never'}</td><td><button class="btn danger" data-id="${a.id}">Revoke</button></td></tr>`).join('') + '</table>'
-      : 'No apps are connected. An app asks for access from its own page, such as 3D Studio under Filament.';
+      : 'No apps are connected. An app asks for access from its own page, such as 3D Studio under Filament or Inventory.';
     clearNetworkError();
   } catch (e) { showNetworkError(`Could not load the apps: ${e.message}`); }
 }
@@ -218,14 +241,26 @@ load();
         row = conn.execute("SELECT * FROM apps WHERE key_hash=?", (_hash(auth[len("Bearer "):]),)).fetchone()
         return row if row and scope in (None, row["scope"]) else None
 
-    @bp.get("/api/apps/filament")
-    def filament_purchases():
+    def read(scope: str, get):
+        """What the key's scope opens, or why not."""
         with connect() as conn:
-            row = app_for(conn, "filament")
+            row = app_for(conn, scope)
             if not row:
                 return jsonify({"error": "This key isn't valid. It may have been revoked."}), 401
             conn.execute("UPDATE apps SET last_used_at=? WHERE id=?", (_now(), row["id"]))
-            return jsonify({"purchases": filament(conn)})
+            return get(conn)
+
+    @bp.get("/api/apps/filament")
+    def filament_purchases():
+        return read("filament", lambda conn: jsonify({"purchases": filament(conn)}))
+
+    @bp.get("/api/apps/projects")
+    def project_products():
+        def get(conn):
+            if not conn.execute("SELECT 1 FROM wc_zones WHERE name=?", (PROJECTS_ZONE,)).fetchone():
+                return jsonify({"error": f"There is no zone called {PROJECTS_ZONE} any more."}), 404
+            return jsonify({"products": projects(conn)})
+        return read("projects", get)
 
     @bp.delete("/api/apps/self")
     def disconnect():
