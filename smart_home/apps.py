@@ -24,6 +24,8 @@ from flask import Blueprint, Response, jsonify, redirect, request
 
 SCOPES = {"filament": "Your 3D printer filament purchases: product name, date, store and quantity. "
                       "No prices, order numbers, or anything else you bought.",
+          "filament_prices": "What you paid for your 3D printer filament: product name, date, store, quantity and price before tax. "
+                             "No order numbers, or anything else you bought.",
           "projects": "The products in your Projects zone, except filament: name, picture, and the dates and quantities you bought. "
                       "No prices, stores, order numbers, or products in other zones."}
 PROJECTS_ZONE = "Projects"
@@ -92,13 +94,13 @@ def _bought(conn: sqlite3.Connection, where: str, *args) -> list[dict]:
         # A quantity is a count of the product only when its unit says so (or there is none), not e.g. "1 kg"
         n = r["quantity"] if r["unit"] in (None, "", "ea") else None
         out.append({"product_id": r["product_id"], "name": r["name"], "date": r["date"], "store": r["merchant"],
-                    "quantity": int(n) if n and n >= 1 else 1})
+                    "quantity": int(n) if n and n >= 1 else 1, "price": r["total_price"]})
     return out
 
 
-def filament(conn: sqlite3.Connection) -> list[dict]:
-    """Filament purchases from every store, newest first."""
-    return [{k: b[k] for k in ("name", "date", "store", "quantity")}
+def filament(conn: sqlite3.Connection, prices: bool = False) -> list[dict]:
+    """Filament purchases from every store, newest first. A price is for the whole line, not each."""
+    return [{k: b[k] for k in ("name", "date", "store", "quantity") + (("price",) if prices else ())}
             for b in _bought(conn, "i.raw_text LIKE '%filament%' OR i.description LIKE '%filament%'") if is_filament(b["name"])]
 
 
@@ -253,6 +255,10 @@ load();
     @bp.get("/api/apps/filament")
     def filament_purchases():
         return read("filament", lambda conn: jsonify({"purchases": filament(conn)}))
+
+    @bp.get("/api/apps/filament-prices")
+    def filament_prices():
+        return read("filament_prices", lambda conn: jsonify({"purchases": filament(conn, prices=True)}))
 
     @bp.get("/api/apps/projects")
     def project_products():

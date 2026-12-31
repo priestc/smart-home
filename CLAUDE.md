@@ -48,7 +48,7 @@ bash "$(smart-home firmware-dir)/setup.sh"
 
 ## Connected apps
 
-`smart_home/apps.py` lets other apps on the home network read one small part of the data with their own key (`/apps` lists and revokes them). 3D Studio (`3dstudio.lan`) uses the `filament` scope, and the `projects` scope for its inventory (products in the Projects zone); each has its own key. Never widen a scope's data without asking the user: an app gets only what its Grant access page said.
+`smart_home/apps.py` lets other apps on the home network read one small part of the data with their own key (`/apps` lists and revokes them). 3D Studio (`3dstudio.lan`) uses the `filament` scope, `filament_prices` for what each print costs, and `projects` for its inventory (products in the Projects zone); each has its own key. Never widen a scope's data without asking the user: an app gets only what its Grant access page said.
 
 ## Error handling principle
 
