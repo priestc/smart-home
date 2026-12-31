@@ -46,6 +46,10 @@ bash "$(smart-home firmware-dir)/setup.sh"
 
 `chrome_extension/` reads order pages on amazon.com and posts them to `/api/receipts/amazon/order` (see its README). It's loaded unpacked in Chrome; after changing it, the user must click reload on its card in `chrome://extensions`. Pages it couldn't read are saved on tank2 in `~/.local/share/smart-home/amazon-extension/` for fixing `parse.js`.
 
+## Connected apps
+
+`smart_home/apps.py` lets other apps on the home network read one small part of the data with their own key (`/apps` lists and revokes them). 3D Studio (`3dstudio.lan`) uses the `filament` scope. Never widen a scope's data without asking the user: an app gets only what its Grant access page said.
+
 ## Error handling principle
 
 Never silently swallow errors. Whenever something goes wrong — a failed network request, an unexpected API response, a caught exception — always surface it visibly in the UI so the user knows what's happening. This applies to:

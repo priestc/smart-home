@@ -197,6 +197,8 @@ _CRUMBS: dict[str, tuple[str, str | None]] = {
     "/rssi": ("Bluetooth Signal", "/"),
     "/water-chemistry": ("Water Chemistry", "/"),
     "/email-archive": ("Email Archive", "/"),
+    "/apps": ("Connected Apps", "/"),
+    "/apps/connect": ("Give Access", "/apps"),
     "/cost-of-living": ("Cost of Living", "/"),
     "/receipts": ("Receipts", "/cost-of-living"),
     "/receipts/items": ("Products", "/receipts"),
@@ -5484,6 +5486,7 @@ for (const id of ['cards', 'sun-widget', 'drive-widget', 'gas-widget', 'salt-wid
     <a href="/night-sky"         class="chart-link"><span class="cl-title">Night Sky</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/cost-of-living"    class="chart-link"><span class="cl-title">Cost of Living</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/email-archive"     class="chart-link"><span class="cl-title">Email Archive</span><span class="cl-arrow">&#8594;</span></a>
+    <a href="/apps"              class="chart-link"><span class="cl-title">Connected Apps</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/solar"             class="chart-link"><span class="cl-title">Solar</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/gpu"               class="chart-link"><span class="cl-title">GPU Temperatures</span><span class="cl-arrow">&#8594;</span></a>
     <a href="/water-chemistry"   class="chart-link" id="pool-link" style="display:none"><span class="cl-title">Water Chemistry</span><span class="cl-arrow">&#8594;</span></a>
@@ -21562,6 +21565,10 @@ def email_archive_page():
 @app.get("/email-archive/<message_id>")
 def email_archive_message_page(message_id):
     return Response(_EMAIL_MESSAGE_PAGE, mimetype="text/html")
+
+
+from smart_home import apps as _apps  # noqa: E402 - needs the shared page styles above
+app.register_blueprint(_apps.blueprint(lambda: _conn(), _RECEIPTS_COMMON_CSS, _RECEIPTS_COMMON_JS))
 
 
 def run(db_path: str, host: str, port: int, debug: bool) -> None:

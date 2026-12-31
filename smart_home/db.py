@@ -823,6 +823,8 @@ def open_db(path: str) -> sqlite3.Connection:
         except sqlite3.OperationalError:
             pass  # column already exists
     detect_variable_label(conn)
+    from smart_home import apps as _apps
+    _apps.ensure_tables(conn)
     conn.commit()
     # Products are sorted into the zones on /zones (wc_zones; see
     # receipts.zones). The zones for products were added there once.
