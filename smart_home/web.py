@@ -15167,7 +15167,8 @@ def api_receipts_upload():
 def api_receipts_list():
     """?kind=receipt or ?kind=bill limits the list to one kind. A photo that
     hasn't been read yet (or failed) is listed as a receipt. With ?zones=1,
-    each has zones: how much of it went to each zone."""
+    each has zones (how much of it went to each zone) and zone_items (the
+    lines in each zone)."""
     limit = min(int(request.args.get('limit', 200)), 1000)
     kind = request.args.get('kind')
     if kind not in (None, 'receipt', 'bill'):
@@ -15180,9 +15181,10 @@ def api_receipts_list():
         ).fetchall()
         found = [_receipt_json(conn, r) for r in rows]
         if request.args.get('zones') == '1':
-            zones = _receipt_zones(conn)
+            zones, items = _receipt_zones(conn), _receipt_zone_items(conn)
             for r in found:
                 r['zones'] = zones.get(r['id'], {})
+                r['zone_items'] = items.get(r['id'], {})
         return jsonify({'receipts': found})
 
 
@@ -16000,6 +16002,10 @@ _RECEIPTS_PAGE = """\\
     .swatch { display: inline-block; width: .7rem; height: .7rem; border-radius: 2px; margin-right: .5rem; vertical-align: middle; }
     tr.receipt { cursor: pointer; }
     tr.receipt:hover td { background: #f7fafc; }
+    tr.has-items td { border-bottom: none; }
+    tr.zone-items td { padding-top: 0; }
+    .zone-item { display: flex; justify-content: space-between; gap: 1rem; font-size: .85rem; color: #4a6080; padding: .15rem 0 .15rem 1rem; }
+    .zone-item span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
     #totals tr[data-zone] { cursor: pointer; }
     #totals tr[data-zone]:hover td { background: #f7fafc; }
     #totals tr.selected td { background: #fdf1e6; font-weight: 600; }
@@ -16154,13 +16160,17 @@ function renderReceipts() {
     if (r.status === 'processing') badge = '<span class="badge processing">Reading&hellip;</span>';
     else if (r.status === 'error') badge = `<span class="badge error" title="${esc(r.error)}">Couldn\\u2019t read</span>`;
     else if (r.mismatch != null) badge = `<span class="badge mismatch" title="Items + tax are off from the total by ${money(r.mismatch)}">Doesn\\u2019t add up</span>`;
-    return `<tr class="receipt" data-id="${r.id}">
+    // With a zone picked, what was bought for it goes under the receipt
+    // (none for the tax group, which has no lines of its own)
+    const items = filter ? r.zone_items[filter] || [] : [];
+    return `<tr class="receipt${items.length ? ' has-items' : ''}" data-id="${r.id}">
       <td>${esc(r.purchase_date || r.uploaded_at.slice(0, 10))}</td>
       <td>${esc(r.merchant || (r.status === 'done' ? 'Unknown store' : ''))}
           ${r.status === 'error' ? `<div class="muted err">${esc(r.error)}</div>` : ''}</td>
       <td class="num">${r.status === 'done' ? r.n_items : ''}</td>
       <td class="num">${filter ? `${money(r.zones[filter])}<div class="muted">of ${money(r.total)}</div>` : r.status === 'done' ? money(r.total) : ''}</td>
-      <td>${badge}</td></tr>`;
+      <td>${badge}</td></tr>` + (items.length ? `<tr class="receipt zone-items" data-id="${r.id}"><td colspan="5">${items.map(it =>
+      `<div class="zone-item"><span>${esc(it.name)}${it.quantity ? ` <span class="muted">${esc(it.quantity)} ${esc(it.unit || '')}</span>` : ''}</span><span>${money(it.total_price)}</span></div>`).join('')}</td></tr>` : '');
   }).join('');
 }
 
@@ -20268,6 +20278,22 @@ def _zone_group_sql() -> str:
     return (f"CASE WHEN i.product_id IS NULL THEN (CASE WHEN i.total_price < 0 THEN '{_receipts.REFUNDS_GROUP}' "
             f"ELSE '{_receipts.SHIPPING_GROUP}' END) WHEN p.zone IS NULL THEN '{_receipts.UNSORTED}' "
             f"WHEN p.zone = '{_receipts.NO_ZONE}' THEN '{_receipts.NO_ZONE_LABEL}' ELSE p.zone END")
+
+
+def _receipt_zone_items(conn: sqlite3.Connection) -> dict[int, dict[str, list[dict]]]:
+    """{receipt id: {zone: its lines}}, in the receipt's order, for the lines
+    counted by _receipt_zones. name is the product's, or the line's own."""
+    from smart_home import receipts as _receipts
+    cats = _receipts.UTILITY_ITEM_CATEGORIES
+    out: dict[int, dict[str, list[dict]]] = {}
+    for rid, zone, name, qty, unit, price in conn.execute(
+            f"SELECT r.id, {_zone_group_sql()}, COALESCE(p.name, i.description), i.quantity, i.unit, i.total_price "
+            f"FROM receipt_items i JOIN receipts r ON r.id = i.receipt_id LEFT JOIN products p ON p.id = i.product_id "
+            f"WHERE r.status='done' AND r.kind='receipt' AND i.category NOT IN ({','.join('?' * len(cats))}) "
+            f"ORDER BY r.id, i.position", cats):
+        out.setdefault(rid, {}).setdefault(zone, []).append(
+            {'name': name, 'quantity': qty, 'unit': unit, 'total_price': price})
+    return out
 
 
 def _receipt_zones(conn: sqlite3.Connection) -> dict[int, dict[str, float]]:
