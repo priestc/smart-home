@@ -26,6 +26,9 @@ the receipt's notes say, as the card may have been charged a little differently.
 The emails also show each item's picture. It's fetched from AliExpress's image
 servers and becomes the product's photo, unless the product already has one.
 
+A product first bought on AliExpress is put in "No zone" rather than left to be
+sorted; one that's already known keeps its zone.
+
 Every order is kept in aliexpress_orders with what happened to it, so a
 receipt deleted by hand isn't brought back. scan() runs after each archive
 sync, and from /receipts.
@@ -295,9 +298,7 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
     """Read one order from its emails (oldest first) into a receipt, replacing
     the one it had, and record the outcome on its aliexpress_orders row.
     Raises on failure (also recorded there and on the receipt)."""
-    from smart_home import categories
     rid = _receipt_id(conn, oid)
-    groceries: list[int] = []
     try:
         if any(_CLOSED_RE.search(em["subject"]) for em in emails):
             _cancel(conn, oid, rid, "AliExpress closed the order (cancelled or refunded)")
@@ -329,10 +330,13 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
         else:
             conn.execute(f"UPDATE receipts SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), rid))
             conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
+        newest = conn.execute("SELECT COALESCE(MAX(id), 0) FROM products").fetchone()[0]
         for i, (ln, cat) in enumerate(zip(lines, cats)):
             product = ln["price"] >= 0 and not combined
             key = receipts.name_key(ln["name"], None) if product else None
             pid = db.match_product(conn, key, ln["name"]) if key else None
+            if pid is not None and pid > newest:  # just made for this line
+                conn.execute("UPDATE products SET zone=? WHERE id=?", (receipts.NO_ZONE, pid))
             qty = ln["quantity"] if (ln["quantity"] or 1) > 1 else None
             conn.execute(
                 "INSERT INTO receipt_items (receipt_id, position, description, quantity, unit, total_price, category, "
@@ -343,7 +347,6 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
         db.prune_products(conn)
         # Products without a photo get their picture at the end of the scan
         _set(conn, oid, "imported", None, receipt_id=rid, picture_status=None, picture_tries=0)
-        groceries = categories.unsorted_groceries(conn, rid)
     except Exception as e:
         msg = str(e) if isinstance(e, (AliExpressError, amazon.AmazonError)) else f"{type(e).__name__}: {e}"
         conn.rollback()
@@ -353,7 +356,6 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
         raise
     finally:
         conn.commit()
-    categories.categorize_groceries_in_background(db_path, groceries)
 
 
 def _receipt_id(conn: sqlite3.Connection, oid: str) -> int | None:
