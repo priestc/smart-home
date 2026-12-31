@@ -15166,7 +15166,8 @@ def api_receipts_upload():
 @app.get("/api/receipts")
 def api_receipts_list():
     """?kind=receipt or ?kind=bill limits the list to one kind. A photo that
-    hasn't been read yet (or failed) is listed as a receipt."""
+    hasn't been read yet (or failed) is listed as a receipt. With ?zones=1,
+    each has zones: how much of it went to each zone."""
     limit = min(int(request.args.get('limit', 200)), 1000)
     kind = request.args.get('kind')
     if kind not in (None, 'receipt', 'bill'):
@@ -15177,7 +15178,12 @@ def api_receipts_list():
             "ORDER BY COALESCE(purchase_date, substr(uploaded_at, 1, 10)) DESC, id DESC LIMIT ?",
             (kind, limit) if kind else (limit,),
         ).fetchall()
-        return jsonify({'receipts': [_receipt_json(conn, r) for r in rows]})
+        found = [_receipt_json(conn, r) for r in rows]
+        if request.args.get('zones') == '1':
+            zones = _receipt_zones(conn)
+            for r in found:
+                r['zones'] = zones.get(r['id'], {})
+        return jsonify({'receipts': found})
 
 
 @app.get("/api/receipts/amazon")
@@ -15987,15 +15993,16 @@ _RECEIPTS_PAGE = """\\
   <title>Receipts &mdash; Smart Home</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
   <style>__COMMON_CSS__
-    .periods { display: flex; gap: .4rem; flex-wrap: wrap; margin-bottom: 1rem; }
-    .periods button { background: #fff; color: #4a6080; border: 1px solid #d0dce8; border-radius: 6px; padding: .35rem 1rem; cursor: pointer; font-size: .85rem; font-weight: 500; }
-    .periods button.active { background: #e07820; color: #fff; border-color: #e07820; }
-    .grand { font-size: 2rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .averages { display: flex; gap: 1.2rem 2.4rem; flex-wrap: wrap; margin: .4rem 0; }
+    .averages .v { font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); gap: 1.2rem; align-items: start; }
     @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
     .swatch { display: inline-block; width: .7rem; height: .7rem; border-radius: 2px; margin-right: .5rem; vertical-align: middle; }
     tr.receipt { cursor: pointer; }
     tr.receipt:hover td { background: #f7fafc; }
+    #totals tr[data-zone] { cursor: pointer; }
+    #totals tr[data-zone]:hover td { background: #f7fafc; }
+    #totals tr.selected td { background: #fdf1e6; font-weight: 600; }
     .badge { font-size: .75rem; padding: .1rem .5rem; border-radius: 999px; white-space: nowrap; }
     .badge.processing { background: #e8f1fb; color: #2e7dd4; }
     .badge.error { background: #fdeaea; color: #b00; }
@@ -16007,23 +16014,21 @@ _RECEIPTS_PAGE = """\\
   <div class="nav"><a href="/receipts/items">Products &rarr;</a><a href="/receipts/sort">Sort into zones &rarr;</a><a href="/receipts/new">+ Add receipt by hand</a>
     <a href="#" id="upload-link">+ Upload photos or screenshots</a><input type="file" id="upload" accept="image/jpeg,image/png,image/webp" multiple hidden></div>
   <div id="upload-status" class="muted" style="margin:-.4rem 0 .8rem"></div>
-  <div class="periods" id="periods">
-    <button data-months="1" class="active">This month</button>
-    <button data-months="3">3 months</button>
-    <button data-months="6">6 months</button>
-    <button data-months="12">12 months</button>
-    <button data-months="120">All</button>
-  </div>
   <div class="layout">
     <div>
       <div class="card">
-        <h2>Spending</h2>
-        <div class="grand" id="grand">&hellip;</div>
+        <h2 id="spent-title">Spending</h2>
+        <div class="averages">
+          <div><div class="v" id="avg-month">&hellip;</div><div class="muted">Monthly average</div></div>
+          <div><div class="v" id="avg-year">&hellip;</div><div class="muted">Yearly average</div></div>
+          <div><div class="v" id="avg-day">&hellip;</div><div class="muted">Average per day</div></div>
+        </div>
         <div class="muted" id="n-receipts"></div>
         <div id="chart-wrap" style="margin-top:1rem;display:none"><canvas id="chart" height="110"></canvas></div>
       </div>
       <div class="card">
-        <h2>Receipts</h2>
+        <h2 id="receipts-title">Receipts</h2>
+        <div id="filter-bar" class="actions" style="display:none;margin-bottom:.6rem"><button class="btn secondary" id="filter-clear">Show all zones</button></div>
         <table>
           <thead><tr><th>Date</th><th>Store</th><th class="num">Items</th><th class="num">Total</th><th></th></tr></thead>
           <tbody id="receipts"><tr><td colspan="5" class="muted">Loading&hellip;</td></tr></tbody>
@@ -16056,7 +16061,32 @@ _RECEIPTS_PAGE = """\\
 <script>__COMMON_JS__
 const COLORS = ['#2e7dd4','#e07820','#2db37a','#9b59b6','#e74c3c','#1abc9c','#f39c12','#34495e',
                 '#d35400','#16a085','#8e44ad','#c0392b','#27ae60','#7f8c8d','#f1c40f','#2c3e50','#e84393'];
-let months = 1, chart = null, pollTimer = null, categoryOrder = [];
+let chart = null, pollTimer = null, categoryOrder = [], summary = null, receipts = [];
+// The zone picked under "By zone", or null for all of them. Kept in the
+// address so it's still there after opening a receipt and going back.
+let filter = new URLSearchParams(location.search).get('zone') || null;
+
+function setFilter(zone) {
+  filter = zone;
+  history.replaceState(null, '', zone ? '?zone=' + encodeURIComponent(zone) : location.pathname);
+  renderReceipts();
+  if (summary) renderSummary(summary);
+}
+
+// Spending a month, by zone, over the last 12 full months (or since the first
+// receipt). This month is left out, as it isn't over. Every zone is divided by
+// the same number of months: a zone with one purchase isn't a monthly cost.
+function monthlyAverages(rows) {
+  const now = new Date(), index = m => +m.slice(0, 4) * 12 + +m.slice(5, 7) - 1;
+  const current = now.getFullYear() * 12 + now.getMonth(), amounts = {};
+  const months = Math.min(12, current - Math.min(current, ...rows.map(r => index(r.month))));
+  for (const r of rows) {
+    const used = months > 0 ? index(r.month) >= current - months && index(r.month) < current : index(r.month) === current;
+    amounts[r.category] = (amounts[r.category] || 0) + (used ? r.amount / Math.max(1, months) : 0);
+  }
+  return {months, amounts};
+}
+
 
 function colorFor(cat) {
   let i = categoryOrder.indexOf(cat);
@@ -16065,20 +16095,29 @@ function colorFor(cat) {
 }
 
 function renderSummary(s) {
-  document.getElementById('grand').textContent = money(s.grand_total);
-  document.getElementById('n-receipts').textContent =
-    `${s.n_receipts} receipt${s.n_receipts === 1 ? '' : 's'} since ${s.start}`;
-  document.getElementById('totals').innerHTML = s.totals.length ? s.totals.map(t => `<tr>
-      <td><span class="swatch" style="background:${colorFor(t.category)}"></span>${esc(t.category)}</td>
-      <td class="num muted">${s.grand_total > 0 ? Math.round(t.amount / s.grand_total * 100) + '%' : ''}</td>
-      <td class="num">${money(t.amount)}</td></tr>`).join('')
-    : '<tr><td class="muted">Nothing spent in this period.</td></tr>';
+  const {months, amounts} = monthlyAverages(s.rows);
+  const all = Object.values(amounts).reduce((a, b) => a + b, 0);
+  const perMonth = filter ? amounts[filter] || 0 : all;
+  const n = filter ? receipts.filter(r => filter in r.zones).length : s.n_receipts;
+  document.getElementById('spent-title').textContent = filter ? `Spending: ${filter}` : 'Spending';
+  document.getElementById('avg-month').textContent = money(perMonth);
+  document.getElementById('avg-year').textContent = money(perMonth * 12);
+  document.getElementById('avg-day').textContent = money(perMonth * 12 / 365.25);
+  document.getElementById('n-receipts').textContent = `${n} receipt${n === 1 ? '' : 's'}. Averaged over `
+    + (months > 1 ? `the last ${months} full months.` : months ? 'the last full month.' : 'this month so far.');
+  document.getElementById('totals').innerHTML = s.totals.length
+    ? [...s.totals].sort((x, y) => amounts[y.category] - amounts[x.category] || y.amount - x.amount).map(t => `<tr
+      data-zone="${esc(t.category)}" class="${t.category === filter ? 'selected' : ''}" tabindex="0" role="button" aria-pressed="${t.category === filter}">
+      <td><span class="swatch" style="background:${colorFor(t.category)}"></span>${esc(t.category)}
+        <div class="muted">${money(t.amount)} in all</div></td>
+      <td class="num">${money(amounts[t.category])}<div class="muted">a month</div></td></tr>`).join('')
+    : '<tr><td class="muted">No receipts yet.</td></tr>';
 
-  const monthsSeen = [...new Set(s.rows.map(r => r.month))].sort();
+  const monthsSeen = [...new Set(s.rows.filter(r => !filter || r.category === filter).map(r => r.month))].sort();
   const wrap = document.getElementById('chart-wrap');
   if (monthsSeen.length < 2) { wrap.style.display = 'none'; return; }
   wrap.style.display = '';
-  const cats = s.totals.map(t => t.category);
+  const cats = s.totals.map(t => t.category).filter(c => !filter || c === filter);
   const datasets = cats.map(cat => ({
     label: cat, backgroundColor: colorFor(cat),
     data: monthsSeen.map(m => (s.rows.find(r => r.month === m && r.category === cat) || {}).amount || 0),
@@ -16097,8 +16136,15 @@ function renderSummary(s) {
   });
 }
 
-function renderReceipts(list) {
+function renderReceipts() {
   const tbody = document.getElementById('receipts');
+  document.getElementById('receipts-title').textContent = filter ? `Receipts: ${filter}` : 'Receipts';
+  document.getElementById('filter-bar').style.display = filter ? '' : 'none';
+  const list = receipts.filter(r => !filter || filter in r.zones);
+  if (filter && !list.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">No receipts with anything in ${esc(filter)}.</td></tr>`;
+    return;
+  }
   if (!list.length) {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">No receipts yet. Take a photo of one in the app, or upload photos or screenshots here (you can also paste or drop them on the page).</td></tr>';
     return;
@@ -16113,7 +16159,7 @@ function renderReceipts(list) {
       <td>${esc(r.merchant || (r.status === 'done' ? 'Unknown store' : ''))}
           ${r.status === 'error' ? `<div class="muted err">${esc(r.error)}</div>` : ''}</td>
       <td class="num">${r.status === 'done' ? r.n_items : ''}</td>
-      <td class="num">${r.status === 'done' ? money(r.total) : ''}</td>
+      <td class="num">${filter ? `${money(r.zones[filter])}<div class="muted">of ${money(r.total)}</div>` : r.status === 'done' ? money(r.total) : ''}</td>
       <td>${badge}</td></tr>`;
   }).join('');
 }
@@ -16163,17 +16209,19 @@ async function load() {
   clearTimeout(pollTimer);
   try {
     const [s, r, p] = await Promise.all([
-      fetchJSON(`/api/receipts/summary?months=${months}`),
-      fetchJSON('/api/receipts?kind=receipt'),
+      fetchJSON('/api/receipts/summary?months=120'),
+      fetchJSON('/api/receipts?kind=receipt&zones=1&limit=1000'),
       fetchJSON('/api/products'),
     ]);
     clearNetworkError();
+    summary = s;
+    receipts = r.receipts;
     renderSummary(s);
     const unsorted = p.products.filter(x => x.zone == null && x.times_bought > 0).length;
     document.getElementById('sort-link').innerHTML = unsorted
       ? `<a href="/receipts/sort">${unsorted} product${unsorted === 1 ? '' : 's'} not sorted into a zone yet &rarr;</a>`
       : 'Every product is sorted into a zone.';
-    renderReceipts(r.receipts);
+    renderReceipts();
     // Refresh while a receipt is still being read so it flips to done/error by itself
     if (r.receipts.some(x => x.status === 'processing')) pollTimer = setTimeout(load, 3000);
   } catch (e) {
@@ -16304,13 +16352,15 @@ document.getElementById('ali-scan').addEventListener('click', async () => {
 });
 loadAli();
 
-document.getElementById('periods').addEventListener('click', e => {
-  const b = e.target.closest('button[data-months]');
-  if (!b) return;
-  months = +b.dataset.months;
-  document.querySelectorAll('#periods button').forEach(x => x.classList.toggle('active', x === b));
-  load();
+const pickZone = e => {
+  const tr = e.target.closest('tr[data-zone]');
+  if (tr) setFilter(tr.dataset.zone === filter ? null : tr.dataset.zone);
+};
+document.getElementById('totals').addEventListener('click', pickZone);
+document.getElementById('totals').addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickZone(e); }
 });
+document.getElementById('filter-clear').addEventListener('click', () => setFilter(null));
 document.getElementById('receipts').addEventListener('click', e => {
   const tr = e.target.closest('tr.receipt');
   if (tr) location.href = `/receipts/${tr.dataset.id}`;
@@ -20211,6 +20261,37 @@ def _utility_item_purchases(conn: sqlite3.Connection) -> list[dict]:
     return out
 
 
+def _zone_group_sql() -> str:
+    """The zone a receipt line (i, with its product p) is summed under; see
+    api_receipts_summary."""
+    from smart_home import receipts as _receipts
+    return (f"CASE WHEN i.product_id IS NULL THEN (CASE WHEN i.total_price < 0 THEN '{_receipts.REFUNDS_GROUP}' "
+            f"ELSE '{_receipts.SHIPPING_GROUP}' END) WHEN p.zone IS NULL THEN '{_receipts.UNSORTED}' "
+            f"WHEN p.zone = '{_receipts.NO_ZONE}' THEN '{_receipts.NO_ZONE_LABEL}' ELSE p.zone END")
+
+
+def _receipt_zones(conn: sqlite3.Connection) -> dict[int, dict[str, float]]:
+    """{receipt id: {zone: amount}}: each receipt's part of the totals in
+    api_receipts_summary, tax and all (and without utility items)."""
+    from smart_home import receipts as _receipts
+    cats = _receipts.UTILITY_ITEM_CATEGORIES
+    out: dict[int, dict[str, float]] = {}
+    for rid, zone, amount in conn.execute(
+            f"SELECT r.id, {_zone_group_sql()}, SUM(i.total_price) FROM receipt_items i "
+            f"JOIN receipts r ON r.id = i.receipt_id LEFT JOIN products p ON p.id = i.product_id "
+            f"WHERE r.status='done' AND r.kind='receipt' AND i.category NOT IN ({','.join('?' * len(cats))}) "
+            f"GROUP BY r.id, {_zone_group_sql()}", cats):
+        out.setdefault(rid, {})[zone] = round(amount, 2)
+    fuel_tax: dict[int, float] = {}
+    for p in _utility_item_purchases(conn):
+        fuel_tax[p['receipt_id']] = fuel_tax.get(p['receipt_id'], 0) + p['tax_share']
+    for rid, tax in conn.execute("SELECT id, tax FROM receipts WHERE status='done' AND kind='receipt' AND tax IS NOT NULL"):
+        tax = round(tax - fuel_tax.get(rid, 0), 2)
+        if tax:
+            out.setdefault(rid, {})[_receipts.TAX_CATEGORY] = tax
+    return out
+
+
 @app.get("/api/receipts/summary")
 def api_receipts_summary():
     """Spending per month per zone over the last N months (default 12),
@@ -20227,9 +20308,7 @@ def api_receipts_summary():
     start = _months_start(months)
     day = "COALESCE(r.purchase_date, substr(r.uploaded_at, 1, 10))"
     with _conn() as conn:
-        group = (f"CASE WHEN i.product_id IS NULL THEN (CASE WHEN i.total_price < 0 THEN '{_receipts.REFUNDS_GROUP}' "
-                 f"ELSE '{_receipts.SHIPPING_GROUP}' END) WHEN p.zone IS NULL THEN '{_receipts.UNSORTED}' "
-                 f"WHEN p.zone = '{_receipts.NO_ZONE}' THEN '{_receipts.NO_ZONE_LABEL}' ELSE p.zone END")
+        group = _zone_group_sql()
         item_rows = conn.execute(
             f"SELECT substr({day}, 1, 7) AS month, {group} AS category, SUM(i.total_price) AS amount "
             f"FROM receipt_items i JOIN receipts r ON r.id = i.receipt_id LEFT JOIN products p ON p.id = i.product_id "
