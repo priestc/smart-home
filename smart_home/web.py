@@ -4320,10 +4320,10 @@ async function loadBilled() {
             const b = bills[items[0].dataIndex];
             return b.period_start ? fmtDay(b.period_start) + ' to ' + fmtDay(b.period_end) : 'Billed ' + fmtDay(b.billing_date);
           },
-          label: item => item.raw.toLocaleString() + ' kWh',
+          label: item => item.raw.toLocaleString() + ' kWh from the grid',
           afterLabel: item => {
             const b = bills[item.dataIndex];
-            return b.amount == null ? '' : '$' + b.amount.toFixed(2) + ' (' + (100 * b.amount / b.kwh).toFixed(1) + ' cents/kWh)';
+            return (b.kwh_sent != null ? b.kwh_sent.toLocaleString() + ' kWh solar sent to the grid\\n' : '') + (b.amount == null ? '' : '$' + b.amount.toFixed(2) + (b.kwh ? ' (' + (100 * b.amount / b.kwh).toFixed(1) + ' cents/kWh)' : ''));
           },
         } },
       },
@@ -4364,7 +4364,7 @@ def api_energy_billed():
             month = (r['purchase_date'] or '')[:7]
         bills.append({'id': r['id'], 'billing_date': pdf.get('billing_date') or r['purchase_date'],
                       'period_start': start, 'period_end': end, 'month': month,
-                      'kwh': r['usage_amount'], 'amount': r['total']})
+                      'kwh': r['usage_amount'], 'kwh_sent': pdf.get('kwh_received'), 'amount': r['total']})
     bills.sort(key=lambda b: (b['month'], b['billing_date'] or ''))
     return jsonify({'bills': bills})
 
@@ -15338,6 +15338,10 @@ def api_receipt_detail(rid):
             em = conn.execute("SELECT sender, subject, received_at, body_text FROM email_bills WHERE message_id=?",
                               (r['email_id'],)).fetchone()
             r['email'] = dict(em) if em else None
+        if r['kind'] == 'bill':
+            # Each meter on an El Paso Electric bill (see epe_bill.py)
+            raw = json.loads(conn.execute("SELECT raw_json FROM receipts WHERE id=?", (rid,)).fetchone()[0] or '{}')
+            r['meters'] = ((raw or {}).get('pdf') or {}).get('sections') or []
         # default_quantity/default_unit come from the receipt-item's product and
         # apply when the line has no quantity of its own. product_lines is how
         # many receipt-items (on any receipt) point to that product.
@@ -18210,6 +18214,7 @@ _UTILITY_BILL_PAGE = """\\
       <div class="card" id="charges-card" style="display:none">
         <div class="charges-head"><h2>Charges</h2><a id="pdf-link" target="_blank" style="display:none">View the bill PDF</a></div>
         <table class="charges" id="charges"></table>
+        <table class="charges" id="meters" style="margin-top:1rem"></table>
       </div>
       <div class="card" id="edit-card">
         <h2>Correct the bill</h2>
@@ -18326,8 +18331,11 @@ function render() {
   document.getElementById('eyebrow').textContent = `${b.utility || 'Other'} bill`;
   document.getElementById('company').textContent = b.merchant || 'Unknown company';
   const figures = [`<div class="figure"><div class="v">${money(b.total)}</div><div class="l">Amount</div></div>`];
-  if (b.usage_amount != null) figures.push(`<div class="figure"><div class="v">${fmtUsage(b)}</div><div class="l">Used</div>
+  const meters = b.meters || [], sentBy = meters.filter(m => m.kwh_received != null);
+  const sent = sentBy.length ? sentBy.reduce((a, m) => a + m.kwh_received, 0) : null;
+  if (b.usage_amount != null) figures.push(`<div class="figure"><div class="v">${fmtUsage(b)}</div><div class="l">${sent != null ? 'From the grid' : 'Used'}</div>
       ${unitCost(b) ? `<div class="s">${unitCost(b)}</div>` : ''}</div>`);
+  if (sent != null) figures.push(`<div class="figure"><div class="v">${sent.toLocaleString()} kWh</div><div class="l">Solar sent to the grid</div></div>`);
   if (b.lease_fee != null) figures.push(`<div class="figure"><div class="v">${money(b.lease_fee)}</div>
       <div class="l">Tank lease</div><div class="s">${money(b.lease_fee / 12)} a month over 12 months</div></div>`);
   if (b.reconnect_fee != null) figures.push(`<div class="figure"><div class="v">${money(b.reconnect_fee)}</div>
@@ -18363,6 +18371,13 @@ function renderCharges() {
     return `<tr><td>${esc(i.description)}${detail ? `<div class="detail">${esc(detail)}</div>` : ''}</td>
       <td class="amt">${money(i.total_price)}</td></tr>`;
   }).join('') + (items.length ? `<tr class="total"><td>Total</td><td class="amt">${money(sum)}</td></tr>` : '');
+  // Each meter's part of the bill, with net metering or when the meter was exchanged
+  const meters = b.meters || [], kwh = v => v == null ? '\\u2014' : `${v.toLocaleString()} kWh`;
+  document.getElementById('meters').innerHTML = meters.length > 1 || meters.some(m => m.kwh_received != null)
+    ? meters.map(m => `<tr><td>Meter ${esc(m.meter || '')}
+        <div class="detail">${esc(m.period_start || '?')} to ${esc(m.period_end || '?')}</div>
+        <div class="detail">${kwh(m.kwh_delivered)} from the grid${m.kwh_received != null ? `, ${kwh(m.kwh_received)} sent` : ''}${m.kwh_net != null ? `, ${kwh(m.kwh_net)} net` : ''}</div></td>
+        <td class="amt">${money(m.total)}</td></tr>`).join('') : '';
 }
 
 async function load() {

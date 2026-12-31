@@ -353,7 +353,7 @@ def read_bill_pdf(conn: sqlite3.Connection, rid: int) -> None:
     adjustment) and kWh replace what the model read from the email (which can
     give the account balance, including an unpaid previous bill). A failure is recorded in
     pdf_error and leaves the bill as the email had it."""
-    row = conn.execute("SELECT email_id, utility, raw_json FROM receipts WHERE id=?", (rid,)).fetchone()
+    row = conn.execute("SELECT email_id FROM receipts WHERE id=?", (rid,)).fetchone()
     try:
         cfg = load_config()
         if not cfg:
@@ -370,6 +370,12 @@ def read_bill_pdf(conn: sqlite3.Connection, rid: int) -> None:
         msg = str(e) if isinstance(e, (GmailError, epe_bill.BillPDFError)) else f"{type(e).__name__}: {e}"
         conn.execute("UPDATE receipts SET pdf_error=? WHERE id=?", (f"Couldn't read the bill PDF: {msg}", rid))
         return
+    store_bill(conn, rid, bill, path)
+
+
+def store_bill(conn: sqlite3.Connection, rid: int, bill: dict, path: str) -> None:
+    """Record what epe_bill read from the PDF at path on bill rid."""
+    row = conn.execute("SELECT utility, raw_json FROM receipts WHERE id=?", (rid,)).fetchone()
     conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
     for pos, item in enumerate(bill["items"]):
         conn.execute("INSERT INTO receipt_items (receipt_id, position, description, total_price, category, raw_text) "

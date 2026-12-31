@@ -18,6 +18,10 @@ The PDF is turned into text with pdftotext -layout (poppler-utils) and the
 "billing charges" column is read line by line. Two layouts have been seen
 (before and after the November 2026 redesign); both put the charges in one
 column that starts at "Customer Charge" and ends at the "$ total" line.
+
+A bill can have several sections, each with its own meter, service dates,
+charges and total: the December 2026 bill has one for the net meter installed
+with the solar and one for the meter it replaced.
 """
 from __future__ import annotations
 
@@ -191,13 +195,9 @@ def _iso(mdy: str) -> str:
     return f"{y}-{m}-{d}"
 
 
-def parse_text(text: str) -> dict:
-    """The charges and figures printed on a bill, from pdftotext -layout output.
-    Raises BillPDFError when the charges can't be found or don't add up."""
-    lines = text.splitlines()
-    start = next((i for i, ln in enumerate(lines) if "Customer Charge" in ln), None)
-    if start is None:
-        raise BillPDFError("No \"Customer Charge\" line in the bill PDF; its layout may have changed")
+def _parse_charges(lines: list[str], start: int) -> tuple[list[dict], float]:
+    """The charge lines from the "Customer Charge" on line start down to that
+    section's total, and the total."""
     # Text in other columns (usage chart, messages) sits left of the charges
     col = max(0, lines[start].index("Customer Charge") - 2)
     items, total, last = [], None, None
@@ -241,10 +241,63 @@ def parse_text(text: str) -> dict:
     added = round(sum(i["amount"] for i in items), 2)
     if abs(added - total) >= 0.005:
         raise BillPDFError(f"The charges read from the PDF add up to ${added:.2f}, not the printed total ${total:.2f}")
+    return items, total
 
-    out = {"items": items, "total": total}
+
+def _kwh(label: str, text: str) -> float | None:
+    m = re.search(rf"(-?[\d,.]+)\s*kWh\s+(?:{label})\b", text)
+    return float(m[1].replace(",", "")) if m else None
+
+
+def _parse_meter(text: str) -> dict:
+    """The meter table above a section's charges."""
+    out = {"meter": None, "period_start": None, "period_end": None}
+    m = re.search(r"Start Date", text, re.I)
+    if m:
+        after = text[m.start():m.start() + 2000]
+        dates = re.findall(_DATE, after)
+        if len(dates) >= 2:
+            out["period_start"], out["period_end"] = _iso(dates[0]), _iso(dates[1])
+        m = (re.search(rf"(\S+)(?:\s+\(Exchanged\))?\s+{_DATE}\s+{_DATE}", after)
+             or re.search(r"MTR#:\s*(\w+)", text))
+        out["meter"] = m[1] if m else None
+    # DEL is energy delivered to the house; RCVD (with net metering) is what
+    # the solar sent back; NET is the first minus the second
+    out["kwh_delivered"] = _kwh("DEL", text)
+    out["kwh_received"] = _kwh("RCVD|REC", text)
+    out["kwh_net"] = _kwh("NET", text)
+    if out["kwh_received"] is None and (out["kwh_net"] is not None or re.search(r"Net Metering", text)):
+        raise BillPDFError("This is a net metering bill, but the kWh sent to the grid (RCVD) couldn't be found on it")
+    return out
+
+
+def parse_text(text: str) -> dict:
+    """The charges and figures printed on a bill, from pdftotext -layout output.
+    Raises BillPDFError when the charges can't be found or don't add up."""
+    lines = text.splitlines()
+    # Followed only by its amount: not the glossary's "Customer Charge", nor
+    # the "Customer Charge Reversal" adjustment on the September 2026 bill
+    starts = [i for i, ln in enumerate(lines) if re.search(rf"Customer Charge\s+{_AMOUNT}\s*$", ln)]
+    if not starts:
+        raise BillPDFError("No \"Customer Charge\" line in the bill PDF; its layout may have changed")
+    items, sections = [], []
+    for n, start in enumerate(starts):
+        found, total = _parse_charges(lines, start)
+        items += found
+        # A section's meter table is between the previous section's charges and its own
+        above = "\n".join(lines[starts[n - 1] if n else 0:start])
+        sections.append({**_parse_meter(above), "total": total})
+    if len(sections) == 1:
+        # The older layout may print the meter table elsewhere on the page
+        sections[0].update(_parse_meter(text))
+    total = round(sum(s["total"] for s in sections), 2)
+
+    out = {"items": items, "total": total, "sections": sections}
     m = re.search(rf"Current Billing Charges\s+({_AMOUNT})", text)
     out["current_charges"] = _money(m[1]) if m else None
+    if out["current_charges"] is not None and abs(out["current_charges"] - total) >= 0.005:
+        raise BillPDFError(f"The bill's {len(sections)} section(s) add up to ${total:.2f}, not the printed "
+                           f"current charges ${out['current_charges']:.2f}")
     # A credit or fee on the account outside the charges (e.g. (7.83) on the
     # September 2026 bill): it's part of what this bill cost, so it's added
     # as a line and to amount
@@ -256,15 +309,11 @@ def parse_text(text: str) -> dict:
     out["amount"] = round((out["current_charges"] or total) + out["adjustments"], 2)
     m = re.search(rf"Billing Date\s*:?\s+({_DATE})", text, re.I)
     out["billing_date"] = _iso(m[1]) if m else None
-    m = re.search(r"Start Date", text, re.I)
-    dates = re.findall(_DATE, text[m.start():m.start() + 2000]) if m else []
-    out["period_start"], out["period_end"] = (_iso(dates[0]), _iso(dates[1])) if len(dates) >= 2 else (None, None)
-    # DEL is energy delivered to the house; REC (with net metering) is what
-    # the solar sent back
-    m = re.search(r"([\d,.]+)\s*kWh\s+DEL\b", text)
-    out["kwh_delivered"] = float(m[1].replace(",", "")) if m else None
-    m = re.search(r"([\d,.]+)\s*kWh\s+REC\b", text)
-    out["kwh_received"] = float(m[1].replace(",", "")) if m else None
+    out["period_start"] = min((s["period_start"] for s in sections if s["period_start"]), default=None)
+    out["period_end"] = max((s["period_end"] for s in sections if s["period_end"]), default=None)
+    for k in ("kwh_delivered", "kwh_received"):
+        found = [s[k] for s in sections if s[k] is not None]
+        out[k] = sum(found) if found else None
     return out
 
 
