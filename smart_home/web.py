@@ -15064,7 +15064,8 @@ setInterval(refresh, 60 * 1000);
 # A bill read from an email has no photo either; source is 'email' and
 # email_id is the Gmail message. period_months is how many months it covers.
 # An Amazon order read from the email archive (amazon.py) has source 'amazon'
-# and email_id the archived message.
+# and email_id the archived message; an AliExpress one (aliexpress.py) has
+# source 'aliexpress'.
 _RECEIPT_COLS = ("id, uploaded_at, status, error, processed_at, merchant, purchase_date, "
                  "subtotal, tax, total, notes, image_path = '' AND email_id IS NULL AS manual, "
                  "kind, utility, usage_amount, usage_unit, source, email_id, period_months, unit_price, lease_fee, reconnect_fee, "
@@ -15072,11 +15073,13 @@ _RECEIPT_COLS = ("id, uploaded_at, status, error, processed_at, merchant, purcha
 
 
 def _receipt_json(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
-    from smart_home import receipts as _receipts, gmail as _gmail, amazon as _amazon
+    from smart_home import receipts as _receipts, gmail as _gmail, amazon as _amazon, aliexpress as _aliexpress
     r = dict(row)
     # A 'processing' row with no live worker was interrupted (e.g. by a server restart)
     if r['source'] == 'amazon':
         running = _amazon.is_rereading(r['email_id'])
+    elif r['source'] == 'aliexpress':
+        running = _aliexpress.is_rereading(r['id'])
     else:
         running = _gmail.is_rereading(r['email_id']) if r['email_id'] else _receipts.is_running(r['id'])
     if r['status'] == 'processing' and not running:
@@ -15192,6 +15195,23 @@ def api_receipts_amazon_scan():
     from smart_home import amazon as _amazon
     if not _amazon.scan_in_background(_db_path):
         return jsonify({'error': 'Already checking Amazon emails'}), 409
+    return jsonify({'ok': True, 'started': True}), 202
+
+
+@app.get("/api/receipts/aliexpress")
+def api_receipts_aliexpress():
+    from smart_home import aliexpress as _aliexpress
+    with _conn() as conn:
+        return jsonify(_aliexpress.status(conn))
+
+
+@app.post("/api/receipts/aliexpress/scan")
+def api_receipts_aliexpress_scan():
+    """Look through the email archive for AliExpress orders now, in the
+    background; the result shows in GET /api/receipts/aliexpress."""
+    from smart_home import aliexpress as _aliexpress
+    if not _aliexpress.scan_in_background(_db_path):
+        return jsonify({'error': 'Already checking AliExpress emails'}), 409
     return jsonify({'ok': True, 'started': True}), 202
 
 
@@ -15334,7 +15354,7 @@ def api_receipt_detail(rid):
         if row is None:
             return jsonify({'error': 'Receipt not found'}), 404
         r = _receipt_json(conn, row)
-        if r['email_id'] and r['source'] != 'amazon':
+        if r['email_id'] and r['source'] not in ('amazon', 'aliexpress'):
             em = conn.execute("SELECT sender, subject, received_at, body_text FROM email_bills WHERE message_id=?",
                               (r['email_id'],)).fetchone()
             r['email'] = dict(em) if em else None
@@ -15419,6 +15439,14 @@ def api_receipt_retry(rid):
                          (row['email_id'],))
             conn.commit()
             _amazon.reread_in_background(_db_path, row['email_id'])
+            return jsonify({'ok': True, 'started': True}), 202
+        if row['source'] == 'aliexpress':
+            from smart_home import aliexpress as _aliexpress
+            if _aliexpress.is_rereading(rid):
+                return jsonify({'error': 'This order is already being read'}), 409
+            conn.execute("UPDATE receipts SET status='processing' WHERE id=?", (rid,))
+            conn.commit()
+            _aliexpress.reread_in_background(_db_path, rid)
             return jsonify({'ok': True, 'started': True}), 202
         if row['email_id']:
             conn.execute("UPDATE email_bills SET status='processing', processed_at=? WHERE message_id=?",
@@ -16018,6 +16046,11 @@ _RECEIPTS_PAGE = """\\
           <input type="file" id="amazon-export" accept=".zip,.csv,application/zip,text/csv" hidden></div>
         <div id="amazon-export-status" class="muted" style="margin-top:.5rem"></div>
       </div>
+      <div class="card">
+        <h2>AliExpress orders</h2>
+        <div id="ali-status" class="muted">Loading&hellip;</div>
+        <div class="actions" style="margin-top:.6rem"><button class="btn secondary" id="ali-scan">Check emails now</button></div>
+      </div>
     </div>
   </div>
 <script>__COMMON_JS__
@@ -16233,6 +16266,44 @@ document.getElementById('amazon-scan').addEventListener('click', async () => {
 });
 loadAmazon();
 
+// AliExpress orders, read from the email archive the same way
+let aliTimer = null;
+async function loadAli() {
+  const el = document.getElementById('ali-status');
+  clearTimeout(aliTimer);
+  let d;
+  try {
+    d = await fetchJSON('/api/receipts/aliexpress');
+  } catch (e) {
+    el.innerHTML = `<span class="err">Could not load the AliExpress email status: ${esc(e.message)}</span>`;
+    return;
+  }
+  const s = d.last_scan, list = (xs, text) => '<ul>' + xs.map(x => `<li>${text(x)}</li>`).join('') + '</ul>';
+  let html = (d.scanning ? 'Checking for new AliExpress emails\\u2026 ' : '')
+    + `Read from AliExpress\\u2019s emails in the <a href="/email-archive">email archive</a>. ${d.n_imported} order${d.n_imported === 1 ? '' : 's'} imported`
+    + (s ? `; last checked ${esc(s.ts)}.` : '; not checked yet.');
+  if (s && !s.ok) html += `<div class="err">The last check failed: ${esc(s.error)}</div>`;
+  if (d.errors.length) html += `<div class="err" style="margin-top:.4rem">Couldn\\u2019t read ${d.errors.length} (tried again at each check):</div>`
+    + list(d.errors, x => `${esc(x.first_email.slice(0, 10))}, order ${esc(x.order_id)}: <span class="err">${esc(x.reason || '')}</span>`);
+  if (d.cancelled.length) html += `<div style="margin-top:.4rem">Not counted:</div>`
+    + list(d.cancelled, x => `${esc(x.first_email.slice(0, 10))}, order ${esc(x.order_id)}: ${esc(x.reason || '')}`);
+  if (s && (s.alibaba || []).length) html += `<div class="err" style="margin-top:.4rem">Alibaba.com order emails can\\u2019t be read yet; add these by hand:</div>`
+    + list(s.alibaba, x => `<a href="/email-archive/${encodeURIComponent(x.message_id)}">${esc(x.received_at.slice(0, 10))}: ${esc(x.subject)}</a>`);
+  el.innerHTML = html;
+  document.getElementById('ali-scan').disabled = d.scanning;
+  if (d.scanning) aliTimer = setTimeout(() => { loadAli(); load(); }, 4000);
+}
+document.getElementById('ali-scan').addEventListener('click', async () => {
+  document.getElementById('ali-scan').disabled = true;
+  try {
+    await fetchJSON('/api/receipts/aliexpress/scan', {method: 'POST'});
+  } catch (e) {
+    showNetworkError(`Could not check AliExpress emails: ${e.message}`);
+  }
+  loadAli();
+});
+loadAli();
+
 document.getElementById('periods').addEventListener('click', e => {
   const b = e.target.closest('button[data-months]');
   if (!b) return;
@@ -16411,7 +16482,7 @@ function render() {
     `Re-reads the ${fromEmail ? 'email' : 'photo'} and replaces all items and edits.`;
   const link = document.getElementById('email-link');
   link.style.display = fromEmail ? '' : 'none';
-  if (fromEmail) link.innerHTML = `Read from Amazon\\u2019s order confirmation. <a href="/email-archive/${encodeURIComponent(r.email_id)}">Open the email &rarr;</a>`;
+  if (fromEmail) link.innerHTML = `Read from ${r.source === 'aliexpress' ? 'AliExpress' : 'Amazon'}\\u2019s order email. <a href="/email-archive/${encodeURIComponent(r.email_id)}">Open the email &rarr;</a>`;
   if (!r.manual && !fromEmail && !img.getAttribute('src')) img.src = document.getElementById('photo-link').href = `/api/receipts/${RID}/image`;
   if (!done) return;
 

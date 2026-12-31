@@ -678,6 +678,21 @@ def open_db(path: str) -> sqlite3.Connection:
             conn.commit()
         except sqlite3.OperationalError:
             pass  # column already exists
+    # AliExpress orders found in the email archive (see aliexpress.py). status
+    # is 'processing', 'imported' (receipt_id is its receipt), 'cancelled' or
+    # 'error' (reason says why; retried each scan). n_emails is how many
+    # emails about it had been looked at.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS aliexpress_orders (
+            order_id     TEXT PRIMARY KEY,
+            first_email  TEXT NOT NULL,
+            n_emails     INTEGER NOT NULL,
+            status       TEXT NOT NULL,
+            reason       TEXT,
+            receipt_id   INTEGER,
+            processed_at TEXT
+        )
+    """)
     # Money coming in (see income.py). received_on is the day it was paid;
     # email_id is the Gmail message it was read from, NULL if entered by hand.
     conn.execute("""

@@ -150,13 +150,13 @@ def parse(msg) -> list[dict]:
     return out
 
 
-def _categories(names: list[str]) -> list[str]:
+def _categories(names: list[str], store: str = MERCHANT) -> list[str]:
     """A category for each product name (or kind of product, for a summary)."""
     if not names:
         return []
     listing = "\n".join(f"{i + 1}. {n}" for i, n in enumerate(names))
     prompt = (
-        "These are products from an Amazon order (names are cut off), or kinds of products. For a "
+        f"These are products from an {store} order (names are cut off), or kinds of products. For a "
         "personal cost-of-living tracker, give each numbered line its single best spending category, "
         f"from: {', '.join(receipts.CATEGORIES)}.\n"
         "Fuel for heating the home (wood pellets) is \"Heating Fuel\"; salt for a water softener is "

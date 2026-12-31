@@ -1,0 +1,419 @@
+"""AliExpress orders read from the local email archive (email_archive.py) and
+added to receipts, like Amazon's (amazon.py).
+
+AliExpress sends many emails about each order, with its number in the subject.
+When several orders are placed at once only one of them gets an "order
+confirmed" email, so an order is read from whichever of its emails say most.
+There are two layouts:
+  - "order confirmed", "order shipped", "awaiting confirmation" and "how did
+    it go?" list each item's name (cut short), variant and "x1", then the
+    order total. They don't give item prices.
+  - "delivery update" (and every email before 2026) has "Placed on <date>",
+    the shop, and each item's price ("US $5.22x1") too.
+The total is what was paid, with tax, shipping and discounts. An order of one
+item is one line for that amount. With several items, the lines are their
+prices, and the difference is the tax or a "Discount" line; if no email gives
+prices they're one line for the whole order, replaced once an email does.
+
+An order that's "closed" was cancelled or fully refunded, and gets no receipt
+(or loses the one it had). A dispute that ends in a partial refund puts a
+negative line on the receipt.
+
+Every order is kept in aliexpress_orders with what happened to it, so a
+receipt deleted by hand isn't brought back. scan() runs after each archive
+sync, and from /receipts.
+
+Alibaba.com (the wholesale site) had sent no order emails when this was
+written, so their layout isn't known. An email from it with an order number in
+the subject is listed on /receipts as one that can't be read.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import re
+import sqlite3
+import threading
+
+from smart_home import amazon, db, email_archive, receipts
+
+SOURCE = "aliexpress"
+MERCHANT = "AliExpress"
+START_DATE = amazon.START_DATE
+STALE_AFTER = amazon.STALE_AFTER
+
+_SUBJECT_RE = re.compile(r"\border (\d{12,20})\b", re.I)
+_CLOSED_RE = re.compile(r"\bis closed\s*$", re.I)
+_CASE_RE = re.compile(r"^Case (?:result|solution)", re.I)
+_REFUND_RE = re.compile(r"\brefund\s+([\d,]+(?:\.\d+)?)\s*USD\b", re.I)
+_PLACED_RE = re.compile(r"^Placed on (\w{3} \d{1,2}, ?\d{4})")
+_QTY_RE = re.compile(r"^x\s?(\d+)$")
+_PRICED_RE = re.compile(r"^(?:US )?\$\s?([\d,]+\.\d\d)\s?x\s?(\d+)$")
+_TOTAL_RE = re.compile(r"^(?:US )?\$\s?([\d,]+\.\d\d)$")
+# The button above the items in the layout without prices
+_BUTTONS = ("Track order", "Confirm received", "Write a review")
+# An Alibaba.com subject about a real order has its number; its ads
+# ("Your order is protected by Trade Assurance") don't
+_ALIBABA_ORDER_RE = re.compile(r"\d{9,}")
+
+
+class AliExpressError(Exception):
+    pass
+
+
+_now = amazon._now
+
+
+def _num(s: str) -> float:
+    return float(s.replace(",", ""))
+
+
+def parse(msg) -> dict:
+    """{placed_on, total, items: [{name, variant, quantity, each}]} from an
+    order email; each (the price of one) is None in the layout without prices.
+    Raises AliExpressError if the items or total can't be read."""
+    lines = [ln for ln in amazon._html_lines(msg) if ln != "."]
+    if not lines:
+        raise AliExpressError("The email has no HTML part to read")
+    end = next((i for i, ln in enumerate(lines) if ln == "Order total"), None)
+    if end is None or end + 1 >= len(lines):
+        raise AliExpressError("No order total in the email")
+    m = _TOTAL_RE.match(lines[end + 1])
+    if not m:
+        raise AliExpressError(f"The order total isn't in dollars: {lines[end + 1]!r}")
+    out = {"placed_on": None, "total": _num(m[1]), "items": []}
+    placed = next((i for i, ln in enumerate(lines[:end]) if _PLACED_RE.match(ln)), None)
+    if placed is not None:
+        day = _PLACED_RE.match(lines[placed])[1].replace(", ", ",")
+        out["placed_on"] = datetime.datetime.strptime(day, "%b %d,%Y").date().isoformat()
+        start, stop = placed + 2, next((i for i, ln in enumerate(lines[:end]) if ln == "Order ID"), end)  # +2: the shop
+    else:
+        button = next((i for i, ln in enumerate(lines[:end]) if ln in _BUTTONS), None)
+        if button is None:
+            raise AliExpressError("Couldn't find the items in the email; its layout may have changed")
+        start, stop = button + 1, end
+    pending: list[str] = []
+    for ln in lines[start:stop]:
+        priced, qty = _PRICED_RE.match(ln), _QTY_RE.match(ln)
+        if not priced and not qty:
+            pending.append(ln)
+            continue
+        if not pending:
+            raise AliExpressError(f"No product name before {ln!r}")
+        out["items"].append({"name": pending[0].rstrip(". \u2026"), "variant": " ".join(pending[1:]).rstrip(". \u2026") or None,
+                             "quantity": int((priced or qty)[2 if priced else 1]),
+                             "each": _num(priced[1]) if priced else None})
+        pending = []
+    if pending or not out["items"]:
+        raise AliExpressError(f"Couldn't read the items: {' / '.join(lines[start:stop])[:200]}")
+    return out
+
+
+def _itemized(order: dict) -> bool:
+    """Whether each item's cost is known (one item costs the whole total)."""
+    return len(order["items"]) == 1 or all(it["each"] is not None for it in order["items"])
+
+
+def _message(db_path: str, message_id: str):
+    found = email_archive.get_message(db_path, message_id)
+    if not found:
+        raise AliExpressError("The email is no longer in the archive")
+    return email_archive.parse(found[1])
+
+
+def _best(db_path: str, emails: list[dict]) -> tuple[dict, str]:
+    """(order, message id) from the email that says most about the order."""
+    read, errors, placed = [], [], None
+    for em in emails:
+        if _CLOSED_RE.search(em["subject"]) or _CASE_RE.match(em["subject"]):
+            continue
+        try:
+            order = parse(_message(db_path, em["message_id"]))
+        except AliExpressError as e:
+            errors.append(f"{em['subject']}: {e}")
+            continue
+        placed = placed or order["placed_on"]
+        read.append((order, em["message_id"]))
+    if not read:
+        raise AliExpressError("; ".join(errors[:2]) or "None of the order's emails list its items")
+    order, mid = max(read, key=lambda r: (_itemized(r[0]), sum(len(i["name"]) + len(i["variant"] or "") for i in r[0]["items"])))
+    return dict(order, placed_on=placed or emails[0]["received_at"][:10]), mid
+
+
+def _refund(db_path: str, emails: list[dict]) -> float | None:
+    """The refund a dispute ended with, from the last email that gives one."""
+    amount = None
+    for em in emails:
+        if _CASE_RE.match(em["subject"]):
+            m = _REFUND_RE.search("\n".join(amazon._html_lines(_message(db_path, em["message_id"]))))
+            amount = _num(m[1]) if m else amount
+    return amount
+
+
+def _name(it: dict) -> str:
+    return it["name"] + (f" ({it['variant']})" if it["variant"] else "")
+
+
+def _lines(order: dict) -> tuple[list[dict], float | None, str]:
+    """(lines, tax, what to note about them)"""
+    items, total = order["items"], order["total"]
+    if len(items) == 1:
+        return ([{"name": _name(items[0]), "quantity": items[0]["quantity"], "price": total}], None,
+                "The price is what was paid, with any tax, shipping and discount.")
+    if not _itemized(order):
+        return ([{"name": " + ".join(_name(it) for it in items), "quantity": None, "price": total}], None,
+                "The emails so far don't give each item's price, so this line is the whole order.")
+    lines = [{"name": _name(it), "quantity": it["quantity"], "price": round(it["each"] * it["quantity"], 2)} for it in items]
+    left = round(total - sum(ln["price"] for ln in lines), 2)
+    if left < 0:
+        return lines + [{"name": "Discount", "quantity": None, "price": left}], None, "The discount is the total minus the items."
+    return lines, left, "Tax is the total minus the items (shipping, if any, is in it too)."
+
+
+def _set(conn: sqlite3.Connection, oid: str, status: str, reason: str | None, **more) -> None:
+    fields = {"status": status, "reason": reason, "processed_at": _now(), **more}
+    conn.execute(f"UPDATE aliexpress_orders SET {', '.join(f'{k}=?' for k in fields)} WHERE order_id=?",
+                 (*fields.values(), oid))
+
+
+def _cancel(conn: sqlite3.Connection, oid: str, rid: int | None, reason: str) -> None:
+    if rid is not None:
+        conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
+        conn.execute("DELETE FROM receipts WHERE id=?", (rid,))
+        db.prune_products(conn)
+        reason += "; its receipt was removed"
+    _set(conn, oid, "cancelled", reason, receipt_id=None)
+
+
+def _add_refund(conn: sqlite3.Connection, rid: int, amount: float) -> None:
+    """A partial refund: a negative line, taken off the total."""
+    r = conn.execute("SELECT raw_json FROM receipts WHERE id=?", (rid,)).fetchone()
+    pos, category = conn.execute("SELECT MAX(position) + 1, category FROM receipt_items WHERE receipt_id=?", (rid,)).fetchone()
+    conn.execute("INSERT INTO receipt_items (receipt_id, position, description, total_price, category) "
+                 "VALUES (?, ?, 'Refund', ?, ?)", (rid, pos or 0, -amount, category or "Other"))
+    conn.execute("UPDATE receipts SET subtotal=ROUND(COALESCE(subtotal, 0) - ?, 2), total=ROUND(COALESCE(total, 0) - ?, 2), "
+                 "raw_json=? WHERE id=?", (amount, amount, json.dumps(dict(json.loads(r["raw_json"]), refunded=amount)), rid))
+
+
+def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[dict]) -> None:
+    """Read one order from its emails (oldest first) into a receipt, replacing
+    the one it had, and record the outcome on its aliexpress_orders row.
+    Raises on failure (also recorded there and on the receipt)."""
+    from smart_home import categories
+    rid = _receipt_id(conn, oid)
+    groceries: list[int] = []
+    try:
+        if any(_CLOSED_RE.search(em["subject"]) for em in emails):
+            _cancel(conn, oid, rid, "AliExpress closed the order (cancelled or refunded)")
+            return
+        order, mid = _best(db_path, emails)
+        refund = _refund(db_path, emails)
+        if refund and refund >= order["total"] - 0.01:
+            _cancel(conn, oid, rid, "The order was refunded in full")
+            return
+        lines, tax, note = _lines(order)
+        found = iter(amazon._categories([ln["name"] for ln in lines if ln["price"] >= 0], MERCHANT))
+        cats: list[str] = []
+        for ln in lines:
+            cats.append(next(found) if ln["price"] >= 0 else cats[0])
+        combined = not _itemized(order)
+        fields = dict(uploaded_at=emails[0]["received_at"], status="done", error=None, processed_at=_now(), image_path="",
+                      media_type="", merchant=MERCHANT, purchase_date=order["placed_on"],
+                      subtotal=round(sum(ln["price"] for ln in lines), 2), tax=tax, total=order["total"],
+                      notes=f"From AliExpress's emails (order {oid}). {note}",
+                      raw_json=json.dumps(dict(order, orders=[oid], combined=combined)), kind="receipt",
+                      source=SOURCE, email_id=mid)
+        if rid is None:
+            rid = conn.execute(f"INSERT INTO receipts ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
+                               tuple(fields.values())).lastrowid
+        else:
+            conn.execute(f"UPDATE receipts SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), rid))
+            conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (rid,))
+        for i, (ln, cat) in enumerate(zip(lines, cats)):
+            product = ln["price"] >= 0 and not combined
+            key = receipts.name_key(ln["name"], None) if product else None
+            pid = db.match_product(conn, key, ln["name"]) if key else None
+            qty = ln["quantity"] if (ln["quantity"] or 1) > 1 else None
+            conn.execute(
+                "INSERT INTO receipt_items (receipt_id, position, description, quantity, unit, total_price, category, "
+                "raw_text, name_key, product_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (rid, i, ln["name"], qty, "ea" if qty else None, ln["price"], cat, ln["name"] if key else None, key, pid))
+        if refund:
+            _add_refund(conn, rid, refund)
+        db.prune_products(conn)
+        _set(conn, oid, "imported", None, receipt_id=rid)
+        groceries = categories.unsorted_groceries(conn, rid)
+    except Exception as e:
+        msg = str(e) if isinstance(e, (AliExpressError, amazon.AmazonError)) else f"{type(e).__name__}: {e}"
+        conn.rollback()
+        _set(conn, oid, "error", msg)
+        if rid is not None:
+            conn.execute("UPDATE receipts SET status='error', error=?, processed_at=? WHERE id=?", (msg, _now(), rid))
+        raise
+    finally:
+        conn.commit()
+    categories.categorize_groceries_in_background(db_path, groceries)
+
+
+def _receipt_id(conn: sqlite3.Connection, oid: str) -> int | None:
+    """The order's receipt, if it has one that still exists."""
+    r = conn.execute("SELECT r.id FROM aliexpress_orders o JOIN receipts r ON r.id = o.receipt_id WHERE o.order_id=?",
+                     (oid,)).fetchone()
+    return r[0] if r else None
+
+
+def _update(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[dict]) -> bool:
+    """Apply what has arrived since an order was imported: closed, refunded,
+    or the item prices it was missing. Returns whether anything changed."""
+    rid = _receipt_id(conn, oid)
+    if rid is None:
+        return False  # deleted by hand
+    raw = json.loads(conn.execute("SELECT raw_json FROM receipts WHERE id=?", (rid,)).fetchone()[0] or "{}")
+    if any(_CLOSED_RE.search(em["subject"]) for em in emails):
+        _cancel(conn, oid, rid, "AliExpress closed the order (cancelled or refunded)")
+        return True
+    refund = None if raw.get("refunded") else _refund(db_path, emails)
+    if refund and refund >= raw["total"] - 0.01:
+        _cancel(conn, oid, rid, "The order was refunded in full")
+        return True
+    if raw.get("combined"):
+        n = conn.execute("SELECT COUNT(*) FROM receipt_items WHERE receipt_id=?", (rid,)).fetchone()[0]
+        # Not if it was split up by hand
+        if n == 1 and _itemized(_best(db_path, emails)[0]):
+            read_order(conn, db_path, oid, emails)
+            return True
+    if refund:
+        _add_refund(conn, rid, refund)
+        return True
+    return False
+
+
+def _orders(db_path: str) -> tuple[dict[str, list[dict]], list[dict]]:
+    """({order id: its emails, oldest first}, Alibaba.com order emails)"""
+    index = email_archive.open_index(db_path)
+    try:
+        def find(where: str) -> list[dict]:
+            return [dict(r) for r in index.execute(
+                f"SELECT message_id, received_at, subject FROM messages WHERE {where} AND received_at >= ? "
+                "AND deleted_at IS NULL ORDER BY received_at", (START_DATE,))]
+        found = find("(sender LIKE '%transaction@notice.aliexpress.com%' OR sender LIKE '%AEBuyer%Services@aliexpress.com%')")
+        alibaba = [r for r in find("sender LIKE '%alibaba.com%'") if _ALIBABA_ORDER_RE.search(r["subject"])]
+    finally:
+        index.close()
+    orders: dict[str, list[dict]] = {}
+    for r in found:
+        if m := _SUBJECT_RE.search(r["subject"]):
+            orders.setdefault(m[1], []).append(r)
+    return orders, alibaba
+
+
+_lock = threading.Lock()
+
+
+def scan(db_path: str) -> dict:
+    """Import orders not seen yet, retry ones that failed and apply new emails
+    about the rest. Returns {ok, ts, n_new, n_errors, alibaba[, error]}; also
+    saved as the setting aliexpress_scan for /receipts to show."""
+    with _lock:
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        n_new = n_errors = 0
+        alibaba: list[dict] = []
+        try:
+            orders, alibaba = _orders(db_path)
+            stale = (datetime.datetime.now() - STALE_AFTER).strftime("%Y-%m-%d %H:%M:%S")
+            for oid, emails in orders.items():
+                row = conn.execute("SELECT status, processed_at, n_emails FROM aliexpress_orders WHERE order_id=?", (oid,)).fetchone()
+                try:
+                    if row and row["status"] == "imported":
+                        if len(emails) > row["n_emails"]:
+                            n_new += _update(conn, db_path, oid, emails)
+                            conn.execute("UPDATE aliexpress_orders SET n_emails=? WHERE order_id=?", (len(emails), oid))
+                            conn.commit()
+                        continue
+                    if row is None:
+                        # The other process (web server or monitor) may be scanning too
+                        claimed = conn.execute(
+                            "INSERT OR IGNORE INTO aliexpress_orders (order_id, first_email, n_emails, status, processed_at) "
+                            "VALUES (?, ?, ?, 'processing', ?)",
+                            (oid, emails[0]["received_at"], len(emails), _now())).rowcount
+                    else:
+                        claimed = row["status"] == "error" or (row["status"] == "processing" and row["processed_at"] < stale)
+                        if claimed:
+                            conn.execute("UPDATE aliexpress_orders SET status='processing', processed_at=?, n_emails=? "
+                                         "WHERE order_id=?", (_now(), len(emails), oid))
+                    conn.commit()
+                    if claimed:
+                        read_order(conn, db_path, oid, emails)
+                        n_new += 1
+                except Exception as e:
+                    n_errors += 1
+                    conn.rollback()
+                    if row and row["status"] == "imported":  # read_order records its own
+                        _set(conn, oid, "error", f"{type(e).__name__}: {e}")
+                        conn.commit()
+            result = {"ok": True, "ts": _now(), "n_new": n_new, "n_errors": n_errors, "alibaba": alibaba}
+        except Exception as e:
+            result = {"ok": False, "ts": _now(), "error": f"{type(e).__name__}: {e}", "n_new": n_new,
+                      "n_errors": n_errors, "alibaba": alibaba}
+        conn.execute("INSERT INTO settings (key, value) VALUES ('aliexpress_scan', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(result),))
+        conn.commit()
+        conn.close()
+        return result
+
+
+def status(conn: sqlite3.Connection) -> dict:
+    """The last scan, and the orders that were cancelled or couldn't be read."""
+    row = conn.execute("SELECT value FROM settings WHERE key='aliexpress_scan'").fetchone()
+    found = [dict(r) for r in conn.execute("SELECT order_id, first_email, status, reason FROM aliexpress_orders "
+                                           "ORDER BY first_email DESC")]
+    return {"last_scan": json.loads(row[0]) if row else None, "scanning": _lock.locked(),
+            "n_imported": sum(o["status"] == "imported" for o in found),
+            "cancelled": [o for o in found if o["status"] == "cancelled"],
+            "errors": [o for o in found if o["status"] == "error"]}
+
+
+def scan_in_background(db_path: str) -> bool:
+    """Start scan() unless one is running. Returns whether it started."""
+    if _lock.locked():
+        return False
+
+    def _bg():
+        r = scan(db_path)  # the result, errors included, is shown on /receipts
+        if not r["ok"]:
+            print(f"AliExpress email scan failed: {r['error']}", flush=True)
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return True
+
+
+_rereading: set[int] = set()
+
+
+def is_rereading(receipt_id: int) -> bool:
+    return receipt_id in _rereading
+
+
+def reread_in_background(db_path: str, receipt_id: int) -> None:
+    _rereading.add(receipt_id)
+
+    def _bg():
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT order_id FROM aliexpress_orders WHERE receipt_id=?", (receipt_id,)).fetchone()
+            emails = _orders(db_path)[0].get(row["order_id"]) if row else None
+            if not emails:
+                raise AliExpressError("The order's emails are no longer in the archive")
+            read_order(conn, db_path, row["order_id"], emails)
+        except Exception as e:
+            print(f"Re-reading AliExpress receipt {receipt_id} failed: {e}", flush=True)
+            conn.rollback()
+            conn.execute("UPDATE receipts SET status='error', error=? WHERE id=?", (str(e), receipt_id))
+            conn.commit()
+        finally:
+            conn.close()
+            _rereading.discard(receipt_id)
+
+    threading.Thread(target=_bg, daemon=True).start()
