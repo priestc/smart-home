@@ -19,6 +19,10 @@ An order that's "closed" was cancelled or fully refunded, and gets no receipt
 (or loses the one it had). A dispute that ends in a partial refund puts a
 negative line on the receipt.
 
+Two orders from 2023 are priced in euros. Their amounts are converted at the
+European Central Bank's rate for the day of the order (from RATES_URL), which
+the receipt's notes say, as the card may have been charged a little differently.
+
 The emails also show each item's picture. It's fetched from AliExpress's image
 servers and becomes the product's photo, unless the product already has one.
 
@@ -45,7 +49,8 @@ from smart_home import amazon, db, email_archive, gmail, product_photos, receipt
 
 SOURCE = "aliexpress"
 MERCHANT = "AliExpress"
-START_DATE = amazon.START_DATE
+# Every order in the archive: the first was in September 2023
+START_DATE = "2023-01-01"
 STALE_AFTER = amazon.STALE_AFTER
 
 _SUBJECT_RE = re.compile(r"\border (\d{12,20})\b", re.I)
@@ -54,8 +59,11 @@ _CASE_RE = re.compile(r"^Case (?:result|solution)", re.I)
 _REFUND_RE = re.compile(r"\brefund\s+([\d,]+(?:\.\d+)?)\s*USD\b", re.I)
 _PLACED_RE = re.compile(r"^Placed on (\w{3} \d{1,2}, ?\d{4})")
 _QTY_RE = re.compile(r"^x\s?(\d+)$")
-_PRICED_RE = re.compile(r"^(?:US )?\$\s?([\d,]+\.\d\d)\s?x\s?(\d+)$")
-_TOTAL_RE = re.compile(r"^(?:US )?\$\s?([\d,]+\.\d\d)$")
+# "US $5.22x1", "€ 2,36x1" (with a decimal comma), "$6.03", "€2.47"
+_PRICE = r"(?:US )?([$\u20ac])\s?([\d.,]*\d[.,]\d\d)"
+_PRICED_RE = re.compile(rf"^{_PRICE}\s?x\s?(\d+)$")
+_TOTAL_RE = re.compile(rf"^{_PRICE}$")
+RATES_URL = "https://api.frankfurter.dev/v1/"
 # The button above the items in the layout without prices
 _BUTTONS = ("Track order", "Confirm received", "Write a review")
 # An Alibaba.com subject about a real order has its number; its ads
@@ -127,11 +135,34 @@ _now = amazon._now
 
 
 def _num(s: str) -> float:
-    return float(s.replace(",", ""))
+    """'1,234.50' or '1.234,50' -> 1234.5 (the last separator is the decimal one)"""
+    whole, dec = re.fullmatch(r"([\d.,]*?)(?:[.,](\d{1,2}))?", s).groups()
+    return float(f"{re.sub('[.,]', '', whole)}.{dec or 0}")
+
+
+def _euro_rate(day: str) -> float:
+    """Dollars per euro on a day (the last banking day before it)."""
+    try:
+        resp = httpx.get(f"{RATES_URL}{day}", params={"base": "EUR", "symbols": "USD"}, timeout=30, follow_redirects=True)
+        if resp.status_code != 200:
+            raise AliExpressError(f"Couldn't get the euro's exchange rate for {day}: HTTP {resp.status_code}")
+        return float(resp.json()["rates"]["USD"])
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        raise AliExpressError(f"Couldn't get the euro's exchange rate for {day}: {type(e).__name__}: {e}")
+
+
+def _in_dollars(order: dict) -> dict:
+    """The order with its amounts in dollars; one in euros also gets euros
+    (the printed total) and rate."""
+    if order["currency"] == "$":
+        return order
+    rate = _euro_rate(order["placed_on"])
+    return dict(order, currency="$", euros=order["total"], rate=rate, total=round(order["total"] * rate, 2),
+                items=[dict(it, each=None if it["each"] is None else round(it["each"] * rate, 2)) for it in order["items"]])
 
 
 def parse(msg) -> dict:
-    """{placed_on, total, items: [{name, variant, quantity, each, image}]} from
+    """{placed_on, currency, total, items: [{name, variant, quantity, each, image}]} from
     an order email; each (the price of one) is None in the layout without
     prices, and image None if there's no picture above the name.
     Raises AliExpressError if the items or total can't be read."""
@@ -143,8 +174,8 @@ def parse(msg) -> dict:
         raise AliExpressError("No order total in the email")
     m = _TOTAL_RE.match(lines[end + 1])
     if not m:
-        raise AliExpressError(f"The order total isn't in dollars: {lines[end + 1]!r}")
-    out = {"placed_on": None, "total": _num(m[1]), "items": []}
+        raise AliExpressError(f"The order total isn't in dollars or euros: {lines[end + 1]!r}")
+    out = {"placed_on": None, "currency": m[1], "total": _num(m[2]), "items": []}
     placed = next((i for i, ln in enumerate(lines[:end]) if _PLACED_RE.match(ln)), None)
     if placed is not None:
         day = _PLACED_RE.match(lines[placed])[1].replace(", ", ",")
@@ -166,8 +197,8 @@ def parse(msg) -> dict:
         if not pending:
             raise AliExpressError(f"No product name before {ln!r}")
         out["items"].append({"name": pending[0].rstrip(". \u2026"), "variant": " ".join(pending[1:]).rstrip(". \u2026") or None,
-                             "quantity": int((priced or qty)[2 if priced else 1]),
-                             "each": _num(priced[1]) if priced else None, "image": image})
+                             "quantity": int(priced[3] if priced else qty[1]),
+                             "each": _num(priced[2]) if priced else None, "image": image})
         pending, image = [], None
     if pending or not out["items"]:
         raise AliExpressError(f"Couldn't read the items: {' / '.join(lines[start:stop])[:200]}")
@@ -272,6 +303,7 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
             _cancel(conn, oid, rid, "AliExpress closed the order (cancelled or refunded)")
             return
         order, mid = _best(db_path, emails)
+        order = _in_dollars(order)
         refund = _refund(db_path, emails)
         if refund and refund >= order["total"] - 0.01:
             _cancel(conn, oid, rid, "The order was refunded in full")
@@ -281,6 +313,9 @@ def read_order(conn: sqlite3.Connection, db_path: str, oid: str, emails: list[di
         cats: list[str] = []
         for ln in lines:
             cats.append(next(found) if ln["price"] >= 0 else cats[0])
+        if "rate" in order:
+            note += (f" Converted from \u20ac{order['euros']:.2f} at the day's rate (${order['rate']:.4f} per euro); "
+                     "your card may have been charged a little differently.")
         combined = not _itemized(order)
         fields = dict(uploaded_at=emails[0]["received_at"], status="done", error=None, processed_at=_now(), image_path="",
                       media_type="", merchant=MERCHANT, purchase_date=order["placed_on"],
