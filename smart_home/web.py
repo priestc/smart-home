@@ -17790,6 +17790,9 @@ _UTILITIES_PAGE = """\\
     .swatch { display: inline-block; width: .7rem; height: .7rem; border-radius: 2px; margin-right: .5rem; vertical-align: middle; }
     tr.bill { cursor: pointer; }
     tr.bill:hover td { background: #f7fafc; }
+    #totals tr[data-utility] { cursor: pointer; }
+    #totals tr[data-utility]:hover td { background: #f7fafc; }
+    #totals tr.selected td { background: #fdf1e6; font-weight: 600; }
     .form { display: grid; grid-template-columns: 1fr 1fr; gap: .7rem; }
     .form label { display: block; font-size: .72rem; color: #7a90a8; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; margin-bottom: .25rem; }
     .form input, .form select { width: 100%; }
@@ -17813,13 +17816,14 @@ _UTILITIES_PAGE = """\\
   <div class="layout">
     <div>
       <div class="card">
-        <h2>Spent on utilities</h2>
+        <h2 id="spent-title">Spent on utilities</h2>
         <div class="grand" id="grand">&hellip;</div>
         <div class="muted" id="n-bills"></div>
         <div id="chart-wrap" style="margin-top:1rem;display:none"><canvas id="chart" height="110"></canvas></div>
       </div>
       <div class="card">
-        <h2>Bills</h2>
+        <h2 id="bills-title">Bills</h2>
+        <div id="filter-bar" class="actions" style="display:none;margin-bottom:.6rem"><button class="btn secondary" id="filter-clear">Show all utilities</button></div>
         <table>
           <thead><tr><th>Billing date</th><th>Utility</th><th>Company</th><th class="num">Usage</th><th class="num">Cost per unit</th><th class="num">Amount</th></tr></thead>
           <tbody id="bills"><tr><td colspan="6" class="muted">Loading&hellip;</td></tr></tbody>
@@ -17879,16 +17883,30 @@ _UTILITIES_PAGE = """\\
     </div>
   </div>
 <script>__COMMON_JS____UTILITY_JS__
-let months = 12, chart = null, bills = [], spans = {}, fuel = [];
+let months = 12, chart = null, bills = [], spans = {}, fuel = [], summary = null;
+// The utility picked under "By utility", or null for all of them. Kept in the
+// address so it's still there after opening a bill and going back.
+let filter = new URLSearchParams(location.search).get('utility') || null;
+
+function setFilter(u) {
+  filter = u;
+  history.replaceState(null, '', u ? '?utility=' + encodeURIComponent(u) : location.pathname);
+  renderBills();
+  if (summary) renderSummary(summary);
+}
 
 function renderSummary(s) {
-  document.getElementById('grand').textContent = money(s.grand_total);
-  const monthsSeen = [...new Set(s.rows.map(r => r.month))].sort();
-  const avg = monthsSeen.length > 1 ? ` \\u00b7 ${money(s.grand_total / monthsSeen.length)} a month on average` : '';
-  document.getElementById('n-bills').textContent = `${s.n_bills} bill${s.n_bills === 1 ? '' : 's'} since ${s.start}${avg}`;
+  const shown = s.totals.filter(t => !filter || t.utility === filter);
+  const spent = filter ? shown.reduce((a, t) => a + t.amount, 0) : s.grand_total;
+  const nBills = filter ? shown.reduce((a, t) => a + t.n_bills, 0) : s.n_bills;
+  document.getElementById('spent-title').textContent = `Spent on ${filter || 'utilities'}`;
+  document.getElementById('grand').textContent = money(spent);
+  const monthsSeen = [...new Set(s.rows.filter(r => !filter || r.utility === filter).map(r => r.month))].sort();
+  const avg = monthsSeen.length > 1 ? ` \\u00b7 ${money(spent / monthsSeen.length)} a month on average` : '';
+  document.getElementById('n-bills').textContent = `${nBills} bill${nBills === 1 ? '' : 's'} since ${s.start}${avg}`;
   document.getElementById('totals').innerHTML = s.totals.length ? s.totals.map(t => {
     const latest = bills.find(b => b.status === 'done' && (b.utility || 'Other') === t.utility);
-    return `<tr>
+    return `<tr data-utility="${esc(t.utility)}" class="${t.utility === filter ? 'selected' : ''}" tabindex="0" role="button" aria-pressed="${t.utility === filter}">
       <td><span class="swatch" style="background:${UTILITY_COLORS[t.utility] || '#34495e'}"></span>${esc(t.utility)}
         ${latest ? `<div class="muted">Last: ${money(latest.total)}${latest.usage_amount != null ? ' for ' + fmtUsage(latest) : ''}</div>` : ''}</td>
       <td class="num muted">${t.n_bills} bill${t.n_bills === 1 ? '' : 's'}</td>
@@ -17898,7 +17916,7 @@ function renderSummary(s) {
   const wrap = document.getElementById('chart-wrap');
   if (monthsSeen.length < 2) { wrap.style.display = 'none'; return; }
   wrap.style.display = '';
-  const datasets = s.totals.map(t => ({
+  const datasets = shown.map(t => ({
     label: t.utility, backgroundColor: UTILITY_COLORS[t.utility] || '#34495e',
     data: monthsSeen.map(m => (s.rows.find(r => r.month === m && r.utility === t.utility) || {}).amount || 0),
   }));
@@ -17918,6 +17936,8 @@ function renderSummary(s) {
 
 function renderBills() {
   const tbody = document.getElementById('bills');
+  document.getElementById('bills-title').textContent = filter ? `${filter} bills` : 'Bills';
+  document.getElementById('filter-bar').style.display = filter ? '' : 'none';
   if (!bills.length && !fuel.length) {
     tbody.innerHTML = '<tr><td colspan="6" class="muted">No bills yet.</td></tr>';
     return;
@@ -17925,8 +17945,9 @@ function renderBills() {
   // Utilities from store receipts (wood pellets, softener salt), among the bills by date
   const day = b => b.purchase_date || b.uploaded_at.slice(0, 10);
   const rows = [...bills.map(b => ({day: day(b), b})), ...fuel.map(f => ({day: f.day, f}))]
+    .filter(({b, f}) => !filter || ((b || f).utility || 'Other') === filter)
     .sort((x, y) => y.day.localeCompare(x.day));
-  tbody.innerHTML = rows.map(({b, f}) => f ? `<tr class="bill" data-receipt="${f.receipt_id}">
+  tbody.innerHTML = !rows.length ? `<tr><td colspan="6" class="muted">No ${esc(filter)} bills.</td></tr>` : rows.map(({b, f}) => f ? `<tr class="bill" data-receipt="${f.receipt_id}">
       <td>${esc(f.day)}</td>
       <td><span class="swatch" style="background:${UTILITY_COLORS[f.utility] || UTILITY_COLORS.Other}"></span>${esc(f.utility)}</td>
       <td>${esc(f.merchant || '')}<div class="muted">${esc(f.items || '')}</div></td>
@@ -17960,6 +17981,7 @@ async function load() {
     bills = list.receipts;
     spans = s.spans || {};
     fuel = s.fuel_purchases || [];
+    summary = s;
     renderBills();
     renderSummary(s);
   } catch (e) {
@@ -17967,6 +17989,16 @@ async function load() {
   }
 }
 
+const totalsEl = document.getElementById('totals');
+const pickUtility = e => {
+  const tr = e.target.closest('tr[data-utility]');
+  if (tr) setFilter(tr.dataset.utility === filter ? null : tr.dataset.utility);
+};
+totalsEl.addEventListener('click', pickUtility);
+totalsEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickUtility(e); }
+});
+document.getElementById('filter-clear').addEventListener('click', () => setFilter(null));
 document.getElementById('periods').addEventListener('click', e => {
   const b = e.target.closest('button[data-months]');
   if (!b) return;
