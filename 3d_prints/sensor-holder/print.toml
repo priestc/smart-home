@@ -1,0 +1,19 @@
+# Picked up by 3D Studio (http://3dstudio.lan). Raise `revision` for each new print.
+title = "Outdoor sensor holder"
+kind = "test"
+revision = 1
+material = "PETG"
+notes = """
+One holder, to test the fit. Use SUNLU PETG bone white: a dark holder would warm the sensor in the sun.
+Afterwards press ten 5x2 magnets into the floor, each flipped the other way from its neighbours, with a drop of super glue on each. Let it dry before the sensor goes in."""
+
+[settings]
+layer_height = 0.2
+walls = 3
+infill = 30
+infill_pattern = "gyroid"
+
+[[parts]]
+name = "Sensor holder"
+file = "sensor_holder.stl"
+count = 1
