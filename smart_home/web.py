@@ -17827,6 +17827,8 @@ _UTILITIES_PAGE = """\\
           <thead><tr><th>Billing date</th><th>Utility</th><th>Company</th><th class="num">Usage</th><th class="num">Cost per unit</th><th class="num">Amount</th></tr></thead>
           <tbody id="bills"><tr><td colspan="6" class="muted">Loading&hellip;</td></tr></tbody>
         </table>
+        <div id="pager" class="actions" style="display:none;margin-top:.8rem"><button class="btn secondary" id="page-prev">Newer</button>
+          <span class="muted" id="page-info"></span><button class="btn secondary" id="page-next">Older</button></div>
         <div class="muted" style="margin-top:.8rem">Photograph a paper bill with the app&rsquo;s receipt camera; it&rsquo;s recognized as a bill and shows up here. Wood pellets and water softener salt on a store receipt count here too, with their share of the tax. A bill that covers several months is spread over them. A propane bill is spread day by day until the next one; the latest is spread at the rate earlier deliveries were used, and finalized when the next bill comes.</div>
       </div>
       <div class="card">
@@ -17883,13 +17885,27 @@ _UTILITIES_PAGE = """\\
   </div>
 <script>__COMMON_JS____UTILITY_JS__
 let chart = null, bills = [], spans = {}, fuel = [], summary = null;
-// The utility picked under "By utility", or null for all of them. Kept in the
-// address so it's still there after opening a bill and going back.
-let filter = new URLSearchParams(location.search).get('utility') || null;
+const BILLS_PER_PAGE = 20;
+// The utility picked under "By utility", or null for all of them, and the page
+// of the bills list (from 1). Kept in the address so they're still there after
+// opening a bill and going back.
+const query = new URLSearchParams(location.search);
+let filter = query.get('utility') || null, page = Math.max(1, parseInt(query.get('page'), 10) || 1);
 
+function saveAddress() {
+  const q = [filter && 'utility=' + encodeURIComponent(filter), page > 1 && 'page=' + page].filter(Boolean).join('&');
+  history.replaceState(null, '', q ? '?' + q : location.pathname);
+}
+function setPage(n) {
+  page = n;
+  renderBills();
+  saveAddress();
+  document.getElementById('bills-title').scrollIntoView({block: 'nearest'});
+}
 function setFilter(u) {
   filter = u;
-  history.replaceState(null, '', u ? '?utility=' + encodeURIComponent(u) : location.pathname);
+  page = 1;
+  saveAddress();
   renderBills();
   if (summary) renderSummary(summary);
 }
@@ -17959,15 +17975,23 @@ function renderBills() {
   const tbody = document.getElementById('bills');
   document.getElementById('bills-title').textContent = filter ? `${filter} bills` : 'Bills';
   document.getElementById('filter-bar').style.display = filter ? '' : 'none';
+  document.getElementById('pager').style.display = 'none';
   if (!bills.length && !fuel.length) {
     tbody.innerHTML = '<tr><td colspan="6" class="muted">No bills yet.</td></tr>';
     return;
   }
   // Utilities from store receipts (wood pellets, softener salt), among the bills by date
   const day = b => b.purchase_date || b.uploaded_at.slice(0, 10);
-  const rows = [...bills.map(b => ({day: day(b), b})), ...fuel.map(f => ({day: f.day, f}))]
+  const all = [...bills.map(b => ({day: day(b), b})), ...fuel.map(f => ({day: f.day, f}))]
     .filter(({b, f}) => !filter || ((b || f).utility || 'Other') === filter)
     .sort((x, y) => y.day.localeCompare(x.day));
+  const pages = Math.max(1, Math.ceil(all.length / BILLS_PER_PAGE));
+  page = Math.min(page, pages);
+  const from = (page - 1) * BILLS_PER_PAGE, rows = all.slice(from, from + BILLS_PER_PAGE);
+  document.getElementById('pager').style.display = pages > 1 ? '' : 'none';
+  document.getElementById('page-info').textContent = `${from + 1}\\u2013${from + rows.length} of ${all.length}`;
+  document.getElementById('page-prev').disabled = page <= 1;
+  document.getElementById('page-next').disabled = page >= pages;
   tbody.innerHTML = !rows.length ? `<tr><td colspan="6" class="muted">No ${esc(filter)} bills.</td></tr>` : rows.map(({b, f}) => f ? `<tr class="bill" data-receipt="${f.receipt_id}">
       <td>${esc(f.day)}</td>
       <td><span class="swatch" style="background:${UTILITY_COLORS[f.utility] || UTILITY_COLORS.Other}"></span>${esc(f.utility)}</td>
@@ -18020,6 +18044,8 @@ totalsEl.addEventListener('click', pickUtility);
 totalsEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickUtility(e); }
 });
+document.getElementById('page-prev').addEventListener('click', () => setPage(page - 1));
+document.getElementById('page-next').addEventListener('click', () => setPage(page + 1));
 document.getElementById('filter-clear').addEventListener('click', () => setFilter(null));
 const EMAIL_RESULTS = {imported: 'Added', skipped: 'Skipped', error: 'Failed', processing: 'Reading\\u2026'};
 let emailTimer = null;
