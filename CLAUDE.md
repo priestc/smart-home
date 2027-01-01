@@ -57,3 +57,7 @@ Never silently swallow errors. Whenever something goes wrong — a failed networ
 - **AJAX / fetch calls**: show an error banner or message on the page if the request fails or returns a non-2xx status. Do not let `.catch()` or `try/catch` blocks silently do nothing.
 - **Backend errors**: return meaningful error responses; don't swallow exceptions and return empty or stale data.
 - **UI state**: if data can't be loaded, show an error state rather than leaving the UI blank or in a loading spinner forever.
+
+## 3D prints
+
+All 3D prints for this project (sensor holder, relay enclosure, softener cap) are in the 3D Studio repo (`~/Documents/GitHub/3dstudio`, `priestc/3dstudio`), in `3d_prints/` and `designs/`. Put new ones there, not here.
