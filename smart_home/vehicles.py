@@ -114,6 +114,8 @@ CLIP_WINDOWS = {
     "false_left": (3.0, 27.0),   # a 'left' later found erroneous (see _retract_false_left)
     "returned":   (27.0, 3.0),
 }
+# A bike is slower: from the garage to past the mailbox, and back.
+BIKE_CLIP_WINDOWS = {"left": (10.0, 75.0), "returned": (45.0, 30.0)}
 
 # --- Cross-checks against the driveway (driveway_alert.py's episodes) ---------
 # The truck can only really leave or come back by driving through the driveway's
@@ -788,7 +790,7 @@ def save_pending_event_clips(conn, log=print) -> int:
     saved. Errors are logged (never swallowed) and leave clip_path NULL so the
     event is retried on the next sweep."""
     rows = conn.execute(
-        "SELECT id, ts, camera, zone, event FROM vehicle_events "
+        "SELECT id, ts, camera, zone, event, vehicle FROM vehicle_events "
         "WHERE clip_path IS NULL ORDER BY ts"
     ).fetchall()
     saved = 0
@@ -799,7 +801,8 @@ def save_pending_event_clips(conn, log=print) -> int:
         except (ValueError, TypeError):
             log(f"[vehicles] event {r['id']} has unparseable ts {r['ts']!r}; no clip")
             continue
-        pre, post = _clip_window(r["event"])
+        pre, post = ((BIKE_CLIP_WINDOWS.get(r["event"]) if r["vehicle"] == "bike" else None)
+                     or _clip_window(r["event"]))
         end = ev_dt + datetime.timedelta(seconds=post)
         if (now - end).total_seconds() < 15:
             continue  # trailing buffer not fully recorded/flushed yet

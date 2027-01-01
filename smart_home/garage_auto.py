@@ -179,6 +179,9 @@ def departing_car(conn, cfg: dict, ep_start: float, ep_end: float) -> tuple[dict
         (_now_str(ep_start - TRUCK_WINDOW_S), _now_str(ep_end + TRUCK_WINDOW_S))).fetchone()
     if truck:
         return None, f"the truck left at {truck['t']}"
+    from smart_home import bike_watch
+    if bike_watch.rode_between(ep_start - DEPART_LINK_S, ep_end):
+        return None, "it was the bike"
     until, opened, car = max(cands, key=lambda x: x[0])
     why = f"{car['door']} opened {opened}, " + ("still open" if until == hi else f"closed {until}")
     others = [c["door"] for _, _, c in cands if c is not car]

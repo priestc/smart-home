@@ -9011,7 +9011,8 @@ def garage_page():
 # Vehicles: each vehicle's comings and goings (vehicle_events left/returned)
 # ---------------------------------------------------------------------------
 
-_VEHICLE_LABELS = {"truck": "F-150 Truck", "DB11": "Aston Martin DB11", "GV80": "Genesis GV80"}
+_VEHICLE_LABELS = {"truck": "F-150 Truck", "DB11": "Aston Martin DB11", "GV80": "Genesis GV80",
+                   "bike": "Bike"}
 
 
 def _fmt_span(seconds: float) -> str:
