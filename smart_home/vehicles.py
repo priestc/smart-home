@@ -789,9 +789,11 @@ def save_pending_event_clips(conn, log=print) -> int:
     that lacks one and whose trailing buffer has fully elapsed. Returns the count
     saved. Errors are logged (never swallowed) and leave clip_path NULL so the
     event is retried on the next sweep."""
+    from smart_home.bike_watch import BY_HAND_NOTE
     rows = conn.execute(
         "SELECT id, ts, camera, zone, event, vehicle FROM vehicle_events "
-        "WHERE clip_path IS NULL ORDER BY ts"
+        "WHERE clip_path IS NULL AND COALESCE(notes, '') != ? ORDER BY ts",
+        (BY_HAND_NOTE,)          # its time is when the button was pressed: nothing to see
     ).fetchall()
     saved = 0
     now = datetime.datetime.now()

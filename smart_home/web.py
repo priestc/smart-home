@@ -9078,6 +9078,33 @@ def api_vehicles():
     return jsonify(out)
 
 
+@app.post("/api/vehicles/bike/returned")
+def api_bike_returned():
+    """The user says the bike is home (it came back without being ridden in).
+    Ends the ride, so the garage door won't be opened for it."""
+    import datetime
+    from smart_home import bike_watch
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")      # a double click must not log it twice
+        last = conn.execute(
+            "SELECT event FROM vehicle_events WHERE vehicle=? AND event IN ('left','returned') "
+            "ORDER BY COALESCE(corrected_ts, ts) DESC, id DESC LIMIT 1",
+            (bike_watch.VEHICLE,)).fetchone()
+        if last is None or last["event"] != "left":
+            return jsonify({"error": "the bike is already home"}), 409
+        try:
+            bike_watch.STATE_FILE.unlink(missing_ok=True)
+        except OSError as e:
+            return jsonify({"error": f"could not end the ride: {e}"}), 500
+        conn.execute(
+            "INSERT INTO vehicle_events (ts, camera, zone, vehicle, event, vehicle_type, notes) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (now, "window", "driveway", bike_watch.VEHICLE, "returned", "bicycle",
+             bike_watch.BY_HAND_NOTE))
+    return jsonify({"ok": True, "ts": now})
+
+
 _VEHICLES_PAGE = """\
 <!DOCTYPE html>
 <html lang="en">
@@ -9101,6 +9128,10 @@ _VEHICLES_PAGE = """\
     .state.unknown { color: #7a90a8; background: #f0f4f8; }
     .timer { font-size: .85rem; font-weight: 600; min-height: 1.2em; color: #4a6080; }
     .detail { font-size: .72rem; color: #aabbc8; max-width: 240px; text-align: center; }
+    .returned { border: 0; background: #2e7dd4; color: #fff; border-radius: 8px; padding: .6rem 1.1rem;
+                font-size: .9rem; font-weight: 600; cursor: pointer; }
+    .returned:disabled { opacity: .6; cursor: default; }
+    .err { font-size: .8rem; color: #c0392b; max-width: 240px; text-align: center; }
     .history { margin-top: 2rem; }
     .history h2 { font-size: 1rem; font-weight: 700; margin-bottom: .8rem; letter-spacing: -.01em; }
     .filters { display: flex; gap: .4rem; margin-bottom: .8rem; flex-wrap: wrap; }
@@ -9193,9 +9224,29 @@ function renderHistory() {
        `<button class="${filter === v.vehicle ? 'on' : ''}" onclick="setFilter('${esc(v.vehicle)}')">${esc(v.label)}</button>`)].join('');
 }
 function setFilter(v) { filter = v; renderHistory(); }
+let returning = false, returnError = '';
+async function bikeReturned() {
+  returning = true; returnError = ''; renderCards();
+  try {
+    const r = await fetch('/api/vehicles/bike/returned', {method: 'POST'});
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || `HTTP ${r.status} ${r.statusText}`);
+    }
+  } catch (e) { returnError = `Could not mark the bike returned: ${e.message}`; }
+  returning = false; renderCards();
+  load().catch(() => {});
+}
 async function load() {
   vehicles = await fetchJSON('/api/vehicles');
   if (!vehicles.some(v => v.events.length)) document.getElementById('empty').style.display = '';
+  renderCards();
+  if (vehicles.some(v => v.events.length)) {
+    document.getElementById('history').style.display = '';
+    renderHistory();
+  }
+}
+function renderCards() {
   document.getElementById('cards').innerHTML = vehicles.map(v => `
     <div class="card">
       <div class="name">${esc(v.label)}</div>
@@ -9203,11 +9254,10 @@ async function load() {
       <div class="state ${esc(v.status)}">${esc(v.status.toUpperCase())}</div>
       <div class="timer" id="timer-${esc(v.vehicle)}"></div>
       ${v.detail ? `<div class="detail">${esc(v.detail)}</div>` : ''}
+      ${v.vehicle === 'bike' && v.status === 'away' ? `<button class="returned" onclick="bikeReturned()"
+         ${returning ? 'disabled' : ''}>${returning ? 'Saving\\u2026' : 'Bike returned'}</button>` : ''}
+      ${v.vehicle === 'bike' && returnError ? `<div class="err" role="alert">${esc(returnError)}</div>` : ''}
     </div>`).join('');
-  if (vehicles.some(v => v.events.length)) {
-    document.getElementById('history').style.display = '';
-    renderHistory();
-  }
   tick();
 }
 load();

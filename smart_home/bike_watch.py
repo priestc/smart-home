@@ -16,7 +16,8 @@ one picture, the departure photos beside the arriving rider. Only if it says
 that's the same rider is that same door opened.
 
 State is in STATE_FILE so a service restart mid-ride doesn't lose it.
-Deleting that file ends the ride without opening anything.
+Deleting that file (the "Bike returned" button on /vehicles does) ends the ride
+without opening anything.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from smart_home import push as _push
 SNAP_DIR = Path.home() / "camera-recordings" / "bike"
 STATE_FILE = SNAP_DIR / "state.json"
 VEHICLE = "bike"
+BY_HAND_NOTE = "marked returned by hand"    # the "Bike returned" button on /vehicles
 
 DOOR_POLL_S     = 3
 DOOR_OPEN_MAX_S = 1200    # a door that opened longer ago than this isn't for this ride
