@@ -9,9 +9,11 @@ must then go out of the top of the driveway (by the mailbox). The door that
 opened last is closed, and a 'left' vehicle_event is logged for 'bike' with the
 rider's clothes, helmet and bike colours. Photos of the rider are kept.
 
-Returning: only while the bike is away, in daylight. A cyclist coming down the
-driveway is compared with the departure photos and description; only if the
-model says it is the same rider is that same door opened.
+Returning: only while the bike is away, in daylight. Every new picture costs the
+model ~5 s, about half the ride down the driveway, so whatever moves down it is
+first followed by pixels alone; once it's well onto the driveway the model gets
+one picture, the departure photos beside the arriving rider. Only if it says
+that's the same rider is that same door opened.
 
 State is in STATE_FILE so a service restart mid-ride doesn't lose it.
 """
@@ -40,14 +42,14 @@ MIN_BLOB        = 12      # moving pixels (quarter-size frame) in the biggest bl
 TOP_MARGIN      = 0.02    # this close to the top of the driveway counts as out
 GONE_S          = 4       # nothing moving for this long after that = gone past the mailbox
 TRACK_LOST_S    = 90      # a rider not seen this long went back in
-HEAT_RATE       = 0.02    # how fast a pixel is learned to be always moving (grass in wind)
+HEAT_RATE       = 0.005   # how fast a pixel is learned to be always moving (grass in wind)
 HEAT_MAX        = 0.07    # pixels moving more than about this share of the time are ignored
-ARRIVE_MAX_Y    = 0.75    # a returning rider is first looked for above this line
+ARRIVE_START_Y  = 0.53    # a returning rider first shows up above this line
+ARRIVE_LOST_S   = 5
 RETURN_MIN_Y    = 0.50    # the rider must be this far down our driveway: close enough to compare
 HORIZON_Y       = 0.42    # where things on the driveway shrink to nothing
 FAST_TRIES      = 40      # after this many frames without a cyclist (wind, shadows),
 SLOW_TRY_S      = 3       # only ask the model this often
-DOWN_WINDOW_S   = 60      # how far back to look for the rider coming down the driveway
 REARM_S         = 120     # quiet period after a ride starts or ends
 MIN_AWAY_S      = 60
 MAX_AWAY_S      = 12 * 3600
@@ -80,12 +82,25 @@ _LOOK_PROMPT = (
 _SAME = {
     "type": "object",
     "properties": {
+        "right_is_cyclist": {"type": "boolean"},
+        "coat_color": {"type": "string"},
+        "pants_color": {"type": "string"},
+        "helmet_color": {"type": "string"},
+        "bike_color": {"type": "string"},
         "same_rider": {"type": "boolean"},
         "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
         "reason": {"type": "string"},
     },
-    "required": ["same_rider", "confidence", "reason"],
+    "required": ["right_is_cyclist", "coat_color", "pants_color", "helmet_color", "bike_color",
+                 "same_rider", "confidence", "reason"],
 }
+_SAME_PROMPT = (
+    "Three security-camera pictures side by side. LEFT and MIDDLE: a cyclist leaving home earlier "
+    "today, wearing: {wearing}. RIGHT: whatever is coming up the driveway now. Look only at the "
+    "RIGHT picture first: is there a person on a bicycle in it, and what color are THEIR coat, "
+    "pants, helmet and bicycle ('unclear' if you can't see)? Then decide if it is the same rider in "
+    "the same clothes. A different coat color means it is NOT the same rider. Ignore pose, "
+    "direction, size and lighting. Keep the reason under 15 words. Answer in JSON.")
 
 
 def _ask(images: list[bytes], prompt: str, schema: dict) -> dict:
@@ -138,6 +153,7 @@ class BikeWatch:
         self.track: list[tuple[float, float, float]] = []      # the confirmed rider: (t, x, feet y)
         self.queue: deque = deque(maxlen=6)
         self.looks: list[dict] = []
+        self.arriving: list[list] = []     # tracks coming down: [[(t, x, feet y), ...], ...]
         self.tries = 0
         self.last_try = 0.0
         self.asking = False
@@ -215,9 +231,9 @@ class BikeWatch:
                          (float(xs.min()) / w, float(ys.min()) / h, float(xs.max()) / w, feet))))
         return [b for _, b in sorted(out, key=lambda o: -o[0])[:4]]
 
-    def _follow(self, now: float, blobs: list):
-        """The blob that continues the confirmed rider's track, if any."""
-        t, x, y = self.track[-1]
+    def _follow(self, now: float, blobs: list, track: list):
+        """The blob that continues a track, if any."""
+        t, x, y = track[-1]
         reach = (0.04 + 0.3 * max(0.0, y - HORIZON_Y)) * min(4.0, max(1.0, now - t))
         near = [(((b[0] - x) ** 2 + (b[1] - y) ** 2) ** 0.5, b) for b in blobs]
         near = [n for n in near if n[0] <= reach]
@@ -258,8 +274,11 @@ class BikeWatch:
                                     "The garage door won't open by itself for this ride any more")
             self._save(None)
             return
+        if away:
+            self._watch_return(now, blobs, jpg, away)
+            return
         if self.track:
-            b = self._follow(now, blobs)
+            b = self._follow(now, blobs, self.track)
             if b is not None:
                 self.track.append((now, b[0], b[1]))
             elif now - self.track[-1][0] > TRACK_LOST_S:
@@ -267,8 +286,7 @@ class BikeWatch:
                 self._reset()
                 return
         else:
-            cand = [x for x in blobs if not away or x[1] <= ARRIVE_MAX_Y]
-            b = cand[0] if cand else None
+            b = blobs[0] if blobs else None
             if b is None and self.tries and now - self.last_try > 30:
                 self.tries = 0
         if b is not None and (self.track or self.tries < FAST_TRIES or now - self.last_try >= SLOW_TRY_S):
@@ -279,9 +297,9 @@ class BikeWatch:
             self.queue.clear()
             self.tries += 1
             self.last_try = now
-            threading.Thread(target=self._look, args=(self.pass_id, item, away),
+            threading.Thread(target=self._look, args=(self.pass_id, item),
                              name="bike-look", daemon=True).start()
-        if not away and self.track:
+        if self.track:
             t, _, y = self.track[-1]
             went_up = max(p[2] for p in self.track) - y > 0.03
             near_top = y <= self.top + TOP_MARGIN + 0.03 and now - t >= GONE_S
@@ -290,8 +308,23 @@ class BikeWatch:
             if went_up and (near_top or faded):
                 self._leave(door)
 
+    def _watch_return(self, now: float, blobs: list, jpg: bytes, away: dict) -> None:
+        self.arriving = [t for t in self.arriving if now - t[-1][0] <= ARRIVE_LOST_S]
+        for tr in self.arriving:
+            b = self._follow(now, blobs, tr)
+            if b is None:
+                continue
+            blobs = [x for x in blobs if x is not b]
+            tr.append((now, b[0], b[1]))
+            if (len(tr) >= 3 and b[1] >= RETURN_MIN_Y and b[1] - min(p[2] for p in tr) > 0.02
+                    and not self.asking):
+                self.asking = True
+                threading.Thread(target=self._compare, args=(now, b, jpg, away),
+                                 name="bike-compare", daemon=True).start()
+        self.arriving += [[(now, b[0], b[1])] for b in blobs if b[1] <= ARRIVE_START_Y]
+
     # --- model ---
-    def _look(self, pass_id: int, item, away: dict | None) -> None:
+    def _look(self, pass_id: int, item) -> None:
         t, b, jpg = item
         try:
             img = self._crop(jpg, b[2])
@@ -308,8 +341,6 @@ class BikeWatch:
             self.looks.append(look)
             if not self.track or t > self.track[-1][0]:
                 self.track.append((t, b[0], b[1]))
-            if away:
-                self._compare(look, img, away)
         except Exception as e:                # keep watching; tell the user once per pass
             self.log(f"[bike] model check failed: {type(e).__name__}: {e}")
             if self.tries <= 1:
@@ -318,20 +349,29 @@ class BikeWatch:
             if pass_id == self.pass_id:
                 self.asking = False
 
-    def _compare(self, look: dict, img: bytes, away: dict) -> None:
-        ys = [y for t, _, y in list(self.track) if t >= look["t"] - DOWN_WINDOW_S]
-        came_down = ys and look["y"] - min(ys) > 0.02
-        if not came_down or look["y"] < RETURN_MIN_Y:
-            return
-        refs = [Path(p).read_bytes() for p in away["photos"]]
-        res = _ask(refs + [img], (
-            f"The first {len(refs)} picture(s) show a cyclist leaving home earlier today, wearing: "
-            f"{away['wearing']}. The LAST picture shows a cyclist arriving now. Compare the colors of "
-            "the coat, pants, helmet and bicycle. Is the last one the same rider in the same clothes? "
-            "The view and direction differ, so ignore pose, size and lighting. Answer in JSON."), _SAME)
-        self.log(f"[bike] same rider? {res['same_rider']} ({res['confidence']}): {res['reason'][:200]}")
-        if res["same_rider"] and res["confidence"] != "low":
-            self._return(look, res, away)
+    def _compare(self, t: float, b, jpg: bytes, away: dict) -> None:
+        import cv2
+        import numpy as np
+        try:
+            img = self._crop(jpg, b[2])
+            refs = [Path(p).read_bytes() for p in away["photos"]]
+            refs = (refs * 2)[:2]
+            row = [cv2.resize(cv2.imdecode(np.frombuffer(x, np.uint8), cv2.IMREAD_COLOR), (512, 512),
+                              interpolation=cv2.INTER_AREA) for x in refs + [img]]
+            sheet = cv2.imencode(".jpg", np.hstack(row), [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
+            (SNAP_DIR / f"{datetime.datetime.fromtimestamp(t):%Y%m%d-%H%M%S}-arriving.jpg").write_bytes(sheet)
+            res = _ask([sheet], _SAME_PROMPT.format(wearing=away["wearing"]), _SAME)
+            same = res["right_is_cyclist"] and res["same_rider"] and res["confidence"] != "low"
+            self.log(f"[bike] {_ts(t)} ({b[0]:.2f}, {b[1]:.2f}) "
+                     f"{'same rider' if same else 'NOT the rider'} ({res['confidence']}, cyclist "
+                     f"{res['right_is_cyclist']}): {describe(res)}; {res['reason'][:160]}")
+            if same:
+                self._return(dict(res, t=t), res, away)
+        except Exception as e:                # keep watching; surface it
+            self.log(f"[bike] return check failed: {type(e).__name__}: {e}")
+            _push.send_notification("Bike return check failed", f"{type(e).__name__}: {e}")
+        finally:
+            self.asking = False
 
     # --- acting ---
     def _save(self, state: dict | None) -> None:
