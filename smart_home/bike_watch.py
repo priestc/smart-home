@@ -16,6 +16,7 @@ one picture, the departure photos beside the arriving rider. Only if it says
 that's the same rider is that same door opened.
 
 State is in STATE_FILE so a service restart mid-ride doesn't lose it.
+Deleting that file ends the ride without opening anything.
 """
 from __future__ import annotations
 
@@ -262,6 +263,10 @@ class BikeWatch:
             self.night = is_night(self.cam, gray)
         if self.night or now < self.quiet_until:
             return
+        if self.act and self.state and not STATE_FILE.exists():
+            # Ended by hand: the bike came home another way (e.g. in the truck).
+            self.log("[bike] ride ended by hand; the door won't be opened for it")
+            self.state = None
         away = self.state
         door = away["door"] if away else self._ride_door(now)
         if door is None or (away and now - away["at"] < MIN_AWAY_S):
@@ -375,13 +380,11 @@ class BikeWatch:
 
     # --- acting ---
     def _save(self, state: dict | None) -> None:
-        self.state = state
-        if not self.act:
-            return
-        if state is None:
-            STATE_FILE.unlink(missing_ok=True)
-        else:
+        if self.act and state is not None:
             STATE_FILE.write_text(json.dumps(state, indent=2))
+        self.state = state
+        if self.act and state is None:
+            STATE_FILE.unlink(missing_ok=True)
 
     def _event(self, event: str, ts: str, notes: str) -> None:
         from smart_home.db import open_db
