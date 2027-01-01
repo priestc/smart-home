@@ -40,7 +40,9 @@ MIN_BLOB        = 12      # moving pixels (quarter-size frame) in the biggest bl
 TOP_MARGIN      = 0.02    # this close to the top of the driveway counts as out
 GONE_S          = 4       # nothing moving for this long after that = gone past the mailbox
 TRACK_LOST_S    = 90      # a rider not seen this long went back in
-MODEL_TRIES     = 25      # frames shown to the model per pass
+FAST_TRIES      = 40      # after this many frames without a cyclist (wind, shadows),
+SLOW_TRY_S      = 3       # only ask the model this often
+DOWN_WINDOW_S   = 60      # how far back to look for the rider coming down the driveway
 REARM_S         = 120     # quiet period after a ride starts or ends
 MIN_AWAY_S      = 60
 MAX_AWAY_S      = 12 * 3600
@@ -132,6 +134,7 @@ class BikeWatch:
         self.queue: deque = deque(maxlen=6)
         self.looks: list[dict] = []
         self.tries = 0
+        self.last_try = 0.0
         self.asking = False
 
     def _load(self) -> dict | None:
@@ -210,8 +213,8 @@ class BikeWatch:
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2 - side * 0.08
         a, b = int(min(max(0, cx - side / 2), W - side)), int(min(max(0, cy - side / 2), H - side))
         c = img[b:b + int(side), a:a + int(side)]
-        if side < 640:
-            c = cv2.resize(c, (640, 640), interpolation=cv2.INTER_CUBIC)
+        # Always 640: bigger crops took the model 5-9 s instead of 1 s.
+        c = cv2.resize(c, (640, 640), interpolation=cv2.INTER_CUBIC if side < 640 else cv2.INTER_AREA)
         return cv2.imencode(".jpg", c, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
 
     def feed(self, now: float, gray, jpg: bytes) -> None:
@@ -237,7 +240,7 @@ class BikeWatch:
             return
         if b is not None:
             self.track.append((now, b[0], b[1]))
-            if self.tries < MODEL_TRIES:
+            if self.looks or self.tries < FAST_TRIES or now - self.last_try >= SLOW_TRY_S:
                 self.queue.append((now, b, jpg))
         elif self.track and now - self.track[-1][0] > TRACK_LOST_S:
             self._reset()
@@ -247,6 +250,7 @@ class BikeWatch:
             item = max(self.queue, key=lambda q: q[1][1])     # the closest view waiting
             self.queue.clear()
             self.tries += 1
+            self.last_try = now
             threading.Thread(target=self._look, args=(self.pass_id, item, away),
                              name="bike-look", daemon=True).start()
         if not away and self.looks and self.track:
@@ -285,7 +289,8 @@ class BikeWatch:
                 self.asking = False
 
     def _compare(self, look: dict, img: bytes, away: dict) -> None:
-        came_down = self.track and self.track[-1][2] - min(p[2] for p in self.track) > 0.02
+        ys = [y for t, _, y in list(self.track) if t >= look["t"] - DOWN_WINDOW_S]
+        came_down = ys and look["y"] - min(ys) > 0.02
         if not came_down:
             return
         refs = [Path(p).read_bytes() for p in away["photos"]]
