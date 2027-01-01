@@ -40,6 +40,11 @@ MIN_BLOB        = 12      # moving pixels (quarter-size frame) in the biggest bl
 TOP_MARGIN      = 0.02    # this close to the top of the driveway counts as out
 GONE_S          = 4       # nothing moving for this long after that = gone past the mailbox
 TRACK_LOST_S    = 90      # a rider not seen this long went back in
+HEAT_RATE       = 0.02    # how fast a pixel is learned to be always moving (grass in wind)
+HEAT_MAX        = 0.07    # pixels moving more than about this share of the time are ignored
+ARRIVE_MAX_Y    = 0.75    # a returning rider is first looked for above this line
+RETURN_MIN_Y    = 0.50    # the rider must be this far down our driveway: close enough to compare
+HORIZON_Y       = 0.42    # where things on the driveway shrink to nothing
 FAST_TRIES      = 40      # after this many frames without a cyclist (wind, shadows),
 SLOW_TRY_S      = 3       # only ask the model this often
 DOWN_WINDOW_S   = 60      # how far back to look for the rider coming down the driveway
@@ -114,7 +119,7 @@ class BikeWatch:
         self.top = min(y for _, y in drive) if drive else None
         if self.top is None:
             log(f"[bike] camera {cam['name']!r} has no 'driveway' zone; bike watch is off")
-        self.mask = self.prev = None
+        self.mask = self.prev = self.heat = None
         self.doors: dict[str, dict] = {}
         self.quiet_until = 0.0
         self.night = False
@@ -130,7 +135,7 @@ class BikeWatch:
 
     def _reset(self) -> None:
         self.pass_id = getattr(self, "pass_id", 0) + 1
-        self.track: list[tuple[float, float, float]] = []      # (t, x, feet y)
+        self.track: list[tuple[float, float, float]] = []      # the confirmed rider: (t, x, feet y)
         self.queue: deque = deque(maxlen=6)
         self.looks: list[dict] = []
         self.tries = 0
@@ -176,8 +181,9 @@ class BikeWatch:
         return max(c)[1] if c else None
 
     # --- frames ---
-    def _blob(self, gray):
-        """(x, feet y, box) of the biggest thing moving on the driveway, normalized."""
+    def _blobs(self, gray) -> list:
+        """[(x, feet y, box), ...] of what's moving on the driveway, normalized,
+        biggest for its distance first. Grass that keeps swaying is ignored."""
         import cv2
         import numpy as np
         small = cv2.resize(gray, (gray.shape[1] // 4, gray.shape[0] // 4), interpolation=cv2.INTER_AREA)
@@ -187,21 +193,35 @@ class BikeWatch:
             for p in self.polys:
                 cv2.fillPoly(m, [np.array([[int(x * w), int(y * h)] for x, y in p], np.int32)], 1)
             self.mask = cv2.dilate(m, np.ones((9, 9), np.uint8))
+            self.heat = np.zeros((h, w), np.float32)
         prev, self.prev = self.prev, small
         if prev is None:
-            return None
+            return []
         d = ((cv2.absdiff(small, prev) > PIX) & (self.mask > 0)).astype(np.uint8)
-        joined = cv2.dilate(d, np.ones((7, 7), np.uint8))
-        n, lab = cv2.connectedComponents(joined)
-        if n < 2:
-            return None
+        always = self.heat > HEAT_MAX
+        near = cv2.dilate(d, np.ones((5, 5), np.uint8))
+        self.heat += HEAT_RATE * (near - self.heat)
+        d[always] = 0
+        n, lab = cv2.connectedComponents(cv2.dilate(d, np.ones((7, 7), np.uint8)))
         counts = np.bincount(lab[d > 0], minlength=n)
-        k = int(counts.argmax())
-        if counts[k] < MIN_BLOB:
-            return None
-        ys, xs = np.nonzero((lab == k) & (d > 0))
-        return (float(xs.mean()) / w, float(ys.max()) / h,
-                (xs.min() / w, ys.min() / h, xs.max() / w, ys.max() / h))
+        out = []
+        for k in range(1, n):
+            if counts[k] < MIN_BLOB:
+                continue
+            ys, xs = np.nonzero((lab == k) & (d > 0))
+            feet = float(ys.max()) / h
+            out.append((counts[k] / max(0.02, feet - HORIZON_Y) ** 2,
+                        (float(xs.mean()) / w, feet,
+                         (float(xs.min()) / w, float(ys.min()) / h, float(xs.max()) / w, feet))))
+        return [b for _, b in sorted(out, key=lambda o: -o[0])[:4]]
+
+    def _follow(self, now: float, blobs: list):
+        """The blob that continues the confirmed rider's track, if any."""
+        t, x, y = self.track[-1]
+        reach = (0.04 + 0.3 * max(0.0, y - HORIZON_Y)) * min(4.0, max(1.0, now - t))
+        near = [(((b[0] - x) ** 2 + (b[1] - y) ** 2) ** 0.5, b) for b in blobs]
+        near = [n for n in near if n[0] <= reach]
+        return min(near, key=lambda n: n[0])[1] if near else None
 
     def _crop(self, jpg: bytes, box) -> bytes:
         import cv2
@@ -221,15 +241,15 @@ class BikeWatch:
         if self.top is None:
             return
         from smart_home.driveway_alert import is_night
-        b = self._blob(gray)
-        if b is None and not self.track:
+        blobs = self._blobs(gray)
+        if not blobs and not self.track:
             self.night = is_night(self.cam, gray)
         if self.night or now < self.quiet_until:
             return
         away = self.state
         door = away["door"] if away else self._ride_door(now)
         if door is None or (away and now - away["at"] < MIN_AWAY_S):
-            if self.track:
+            if self.track or self.tries:
                 self._reset()
             return
         if away and now - away["at"] > MAX_AWAY_S:
@@ -238,22 +258,30 @@ class BikeWatch:
                                     "The garage door won't open by itself for this ride any more")
             self._save(None)
             return
-        if b is not None:
-            self.track.append((now, b[0], b[1]))
-            if self.looks or self.tries < FAST_TRIES or now - self.last_try >= SLOW_TRY_S:
-                self.queue.append((now, b, jpg))
-        elif self.track and now - self.track[-1][0] > TRACK_LOST_S:
-            self._reset()
-            return
+        if self.track:
+            b = self._follow(now, blobs)
+            if b is not None:
+                self.track.append((now, b[0], b[1]))
+            elif now - self.track[-1][0] > TRACK_LOST_S:
+                self.log("[bike] lost sight of the rider; starting over")
+                self._reset()
+                return
+        else:
+            cand = [x for x in blobs if not away or x[1] <= ARRIVE_MAX_Y]
+            b = cand[0] if cand else None
+            if b is None and self.tries and now - self.last_try > 30:
+                self.tries = 0
+        if b is not None and (self.track or self.tries < FAST_TRIES or now - self.last_try >= SLOW_TRY_S):
+            self.queue.append((now, b, jpg))
         if self.queue and not self.asking:
             self.asking = True
-            item = max(self.queue, key=lambda q: q[1][1])     # the closest view waiting
+            item = self.queue[-1]
             self.queue.clear()
             self.tries += 1
             self.last_try = now
             threading.Thread(target=self._look, args=(self.pass_id, item, away),
                              name="bike-look", daemon=True).start()
-        if not away and self.looks and self.track:
+        if not away and self.track:
             t, _, y = self.track[-1]
             went_up = max(p[2] for p in self.track) - y > 0.03
             near_top = y <= self.top + TOP_MARGIN + 0.03 and now - t >= GONE_S
@@ -278,6 +306,8 @@ class BikeWatch:
             _sightings.append(t)
             look.update(t=t, y=b[1], img=img)
             self.looks.append(look)
+            if not self.track or t > self.track[-1][0]:
+                self.track.append((t, b[0], b[1]))
             if away:
                 self._compare(look, img, away)
         except Exception as e:                # keep watching; tell the user once per pass
@@ -291,7 +321,7 @@ class BikeWatch:
     def _compare(self, look: dict, img: bytes, away: dict) -> None:
         ys = [y for t, _, y in list(self.track) if t >= look["t"] - DOWN_WINDOW_S]
         came_down = ys and look["y"] - min(ys) > 0.02
-        if not came_down:
+        if not came_down or look["y"] < RETURN_MIN_Y:
             return
         refs = [Path(p).read_bytes() for p in away["photos"]]
         res = _ask(refs + [img], (
